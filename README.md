@@ -353,10 +353,7 @@ reference labels. `chunk` controls the query batch size without changing the ref
 `max_batches` limits pending prediction batches, leaving other rows null; subsequent calls
 reuse completed predictions. Keep the inputs and fitted tools unchanged when resuming.
 Fitted references stay in memory; fit the same reference again when restoring a new predictor.
-The doer encodes the retained reference labels as one-hot rows in sorted class-name order.
-When fitting a prediction tool directly, pass a `(num_vectors, num_classes)` target tensor
-with exactly one 1 per row. Prediction columns follow the same order as the target columns.
-For an already fitted custom tool, supply `classes` in that order.
+For an already fitted custom tool, supply `classes` in its output column order.
 Distributed prediction is currently unsupported.
 
 # Installation

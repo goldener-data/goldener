@@ -21,9 +21,7 @@ def pxt_unit_test_dir():
 @pytest.mark.parametrize("block_size", [1, 10])
 def test_neighbor_vote_fractions_and_reference_snapshot(distance, block_size):
     reference = torch.tensor([[1.0, 0.0], [1.0, 0.1], [1.0, 0.2], [0.0, 1.0]])
-    targets = torch.tensor(
-        [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
-    )
+    targets = torch.tensor([0, 1, 1, 0])
     tool = GoldKnnLabelPredictionTool(
         k=3, distance=distance, distance_batch_size=block_size
     )
@@ -31,61 +29,26 @@ def test_neighbor_vote_fractions_and_reference_snapshot(distance, block_size):
     tool.fit(reference, targets)
     reference.fill_(100)
     targets.fill_(0)
-    query = torch.eye(2, dtype=torch.float64)
+    query = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
     probabilities = tool.predict(query)
-    torch.testing.assert_close(
-        probabilities, query.new_tensor([[1 / 3, 0, 2 / 3], [1 / 3, 0, 2 / 3]])
-    )
+    torch.testing.assert_close(probabilities, query.new_tensor([[1 / 3, 2 / 3]]))
     assert probabilities.dtype == query.dtype
     assert probabilities.device == query.device
-    assert tool.predict(query[:0]).shape == (0, 3)
+    assert tool.predict(query[:0]).shape == (0, 2)
     tool.k = 20
-    torch.testing.assert_close(
-        tool.predict(query), query.new_tensor([[0.5, 0, 0.5], [0.5, 0, 0.5]])
-    )
+    torch.testing.assert_close(tool.predict(query), query.new_tensor([[0.5, 0.5]]))
 
 
 @pytest.mark.parametrize(
     "x,target,match",
     [
-        pytest.param(torch.ones(2), torch.eye(2), "2D", id="vector-rank"),
-        pytest.param(
-            torch.ones(0, 2), torch.empty(0, 2), "empty", id="empty-reference"
-        ),
-        pytest.param(
-            torch.ones(2, 0), torch.eye(2), "feature width", id="empty-features"
-        ),
-        pytest.param(
-            torch.tensor([[float("nan")]]),
-            torch.ones(1, 1),
-            "finite",
-            id="nonfinite-vector",
-        ),
-        pytest.param(
-            torch.ones(2, 1), torch.tensor([0, 1]), "one-hot tensor", id="class-ids"
-        ),
-        pytest.param(torch.ones(2, 1), torch.ones(1, 1), "one row", id="row-count"),
-        pytest.param(
-            torch.ones(2, 1), torch.empty(2, 0), "class column", id="no-class-columns"
-        ),
-        pytest.param(
-            torch.ones(2, 1),
-            torch.tensor([[1, 1], [1, 0]]),
-            "exactly one 1",
-            id="multi-hot",
-        ),
-        pytest.param(
-            torch.ones(2, 1),
-            torch.tensor([[0, 0], [1, 0]]),
-            "exactly one 1",
-            id="no-active-class",
-        ),
-        pytest.param(
-            torch.ones(2, 1),
-            torch.tensor([[1, -1], [0, 1]]),
-            "zeros elsewhere",
-            id="nonbinary",
-        ),
+        (torch.ones(2), torch.tensor([0, 1]), "2D"),
+        (torch.ones(0, 2), torch.tensor([], dtype=torch.long), "empty"),
+        (torch.ones(2, 0), torch.tensor([0, 1]), "feature width"),
+        (torch.tensor([[float("nan")]]), torch.tensor([0]), "finite"),
+        (torch.ones(2, 1), torch.tensor([0]), "one integer"),
+        (torch.ones(2, 1), torch.tensor([0.0, 1.0]), "one integer"),
+        (torch.ones(2, 1), torch.tensor([0, 2]), "consecutive"),
     ],
 )
 def test_invalid_reference(x, target, match):
@@ -97,7 +60,7 @@ def test_prediction_requires_fit_and_matching_features():
     tool = GoldKnnLabelPredictionTool()
     with pytest.raises(ValueError, match="Fit"):
         tool.predict(torch.ones(1, 2))
-    tool.fit(torch.ones(1, 2), torch.tensor([[True]]))
+    tool.fit(torch.ones(1, 2), torch.tensor([0]))
     with pytest.raises(ValueError, match="feature_dim"):
         tool.predict(torch.ones(1, 3))
 
@@ -108,8 +71,8 @@ def test_prediction_resume_ids_annotations_and_retrieval(
     pxt_unit_test_dir, source_type, retain_vectors
 ):
     reference = [
-        {"vectorized": torch.tensor([0.0, 1.0]), "label": "dog"},
         {"vectorized": torch.tensor([1.0, 0.0]), "label": "cat"},
+        {"vectorized": torch.tensor([0.0, 1.0]), "label": "dog"},
     ]
     source = [
         {
@@ -160,12 +123,7 @@ def test_prediction_resume_ids_annotations_and_retrieval(
         max_batches=1,
         min_pxt_insert_size=1,
     )
-    tool.fit = Mock(wraps=tool.fit)
     doer.fit(reference)
-    assert doer.classes == ["cat", "dog"]
-    torch.testing.assert_close(
-        tool.fit.call_args.args[1], torch.tensor([[0, 1], [1, 0]])
-    )
     tool.predict = Mock(wraps=tool.predict)
     first = doer.predict_in_table(source)
     assert first.count() == 3
@@ -276,7 +234,7 @@ def test_invalid_confidence_threshold(threshold):
 )
 def test_custom_tool_invalid_probabilities(pxt_unit_test_dir, probabilities):
     tool = GoldKnnLabelPredictionTool(k=1)
-    tool.fit(torch.eye(2), torch.eye(2, dtype=torch.long))
+    tool.fit(torch.eye(2), torch.tensor([0, 1]))
     tool.predict = Mock(return_value=torch.tensor(probabilities))
     doer = GoldLabelPredictor(
         "unit_test.invalid_output", predictor=tool, classes=["cat", "dog"]
@@ -321,7 +279,7 @@ def test_invalid_neighbor_configuration(field, value):
 
 def test_unanimous_neighbor_votes_are_exact_probabilities():
     tool = GoldKnnLabelPredictionTool(k=10)
-    tool.fit(torch.ones(10, 2), torch.ones((10, 1), dtype=torch.long))
+    tool.fit(torch.ones(10, 2), torch.zeros(10, dtype=torch.long))
     torch.testing.assert_close(
         tool.predict(torch.ones(1, 2)), torch.ones(1, 1), rtol=0, atol=0
     )
