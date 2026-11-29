@@ -444,7 +444,38 @@ class TestGoldTorchModuleDensityWeighingTool:
             ),
             expected[[2, 0, 2]],
         )
-        assert tool.weigh_batch(x, x[:0]).shape == (0,)
+
+        class Unreachable(torch.nn.Module):
+            def forward(self, x):
+                raise AssertionError("module must not run on empty batches")
+
+        empty_tool = GoldTorchModuleDensityWeighingTool(Unreachable())
+        assert empty_tool.weigh_batch(x, x[:0]).shape == (0,)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
+    def test_queries_are_cast_to_the_module_dtype_and_scores_back(self, dtype):
+        module = torch.nn.Sequential(
+            torch.nn.Linear(2, 1), torch.nn.Flatten(0), torch.nn.Softplus()
+        )
+        x = torch.randn(4, 2, dtype=dtype)
+
+        scores = GoldTorchModuleDensityWeighingTool(module).weigh(x)
+
+        assert scores.dtype == dtype
+        assert scores.shape == (4,)
+        with torch.no_grad():
+            expected = module(x.float()).to(dtype)
+        torch.testing.assert_close(scores, expected)
+
+    @pytest.mark.parametrize("value", [1e-10, 1e10], ids=["underflow", "overflow"])
+    def test_rejects_scores_that_leave_the_valid_range_in_the_query_dtype(self, value):
+        class Fixed(torch.nn.Module):
+            def forward(self, x):
+                return torch.full((len(x),), value, dtype=torch.float32)
+
+        tool = GoldTorchModuleDensityWeighingTool(Fixed())
+        with pytest.raises(ValueError, match="not representable"):
+            tool.weigh(torch.ones(3, 2, dtype=torch.float16))
 
     def test_module_only_sees_query_rows_and_keeps_its_mode(self):
         seen = []
