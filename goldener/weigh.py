@@ -11,6 +11,9 @@ those scores for later retrieval.
   distance, an absolute distance floor, and a configurable exponent. Supplied
   sample ids exclude every reference from the query sample. Omitted ids drop one
   nearest reference.
+- `GoldTorchModuleDensityWeighingTool` implements the interface with a trained
+  torch `Module` that maps each query row to a positive finite score. The module
+  sees only the query rows, never the reference population or sample ids.
 - `GoldDensityWeigher` orchestrates scoring of Dataset or PixelTable inputs and
   persists raw scores per vector. Its `exclude_same_sample` attribute decides
   whether stored sample ids are passed to the weighing tool. Its
@@ -409,6 +412,121 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
             )
         masked = distances.masked_fill(~eligible, torch.inf)
         return masked.topk(self.k, largest=False, dim=1).values.mean(dim=1)
+
+
+class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
+    """Score vectors with an already trained torch `Module`.
+
+    The module receives the query rows, shaped `(batch_size, feature_dim)`, and
+    must return one positive finite floating score per row, shaped `(batch_size,)`.
+    The reference population `x` and the sample ids are only checked for shape
+    and are never passed to the module, so every query is scored on its own.
+    The tool does not train the module, move it between devices, or change its
+    train/eval mode. Scoring runs under `torch.no_grad()`. Randomness inside the
+    module, such as dropout in train mode, is not captured by this tool.
+
+    Attributes:
+        module: The trained torch module that computes the scores.
+        device: Torch device the query rows are moved to before calling the
+            module. The module must already live on that device. Defaults to CPU;
+            returned scores retain the query tensor's dtype and device.
+    """
+
+    def __init__(
+        self, module: torch.nn.Module, device: torch.device | str = "cpu"
+    ) -> None:
+        """Wrap a trained module as a density weighing tool.
+
+        Args:
+            module: Trained torch module mapping `(batch_size, feature_dim)` rows
+                to `(batch_size,)` positive finite scores.
+            device: Device for the query rows. The module must already be there.
+                Defaults to CPU.
+
+        Raises:
+            ValueError: If `module` is not a `torch.nn.Module`.
+        """
+        super().__init__(device)
+        if not isinstance(module, torch.nn.Module):
+            raise ValueError("module must be a torch.nn.Module.")
+        self.module = module
+
+    def weigh(
+        self, x: torch.Tensor, sample_idx: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Return the module score for every input vector.
+
+        Args:
+            x: Finite floating tensor shaped `(num_vectors, feature_dim)`, with
+                positive feature width.
+            sample_idx: Optional sample id per row, shaped `(num_vectors,)`. It is
+                validated but not used for scoring.
+
+        Returns:
+            Scores shaped `(num_vectors,)`, in input row order, with the input
+            tensor's dtype and device.
+
+        Raises:
+            ValueError: If `x` is not a finite floating 2D tensor with positive
+                feature width, `sample_idx` is not one integer per row, or the
+                module output is not one positive finite floating score per row.
+        """
+        return self.weigh_batch(
+            x, x, sample_idx=sample_idx, batch_sample_idx=sample_idx
+        )
+
+    def weigh_batch(
+        self,
+        x: torch.Tensor,
+        batch: torch.Tensor,
+        sample_idx: torch.Tensor | None = None,
+        batch_sample_idx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return the module score for every query row.
+
+        Args:
+            x: Finite floating reference tensor shaped `(num_vectors, feature_dim)`.
+                It is only validated; the module never sees it.
+            batch: Finite floating query tensor shaped `(batch_size, feature_dim)`,
+                with the same feature width as `x`. Order and duplicates are kept.
+            sample_idx: Optional sample id per reference row. Provide it together
+                with `batch_sample_idx`. It is validated but not used.
+            batch_sample_idx: Optional sample id per query row, shaped
+                `(batch_size,)`. It is validated but not used.
+
+        Returns:
+            Scores shaped `(batch_size,)`, with the query tensor's dtype and
+            device. An empty query batch returns an empty tensor without calling
+            the module.
+
+        Raises:
+            ValueError: If either input is not a finite floating 2D tensor with
+                positive feature width, feature widths differ, the sample ids are
+                invalid, or the module output is not one positive finite floating
+                score per query row.
+        """
+        validate_vectorized_input(x, "GoldTorchModuleDensityWeighingTool")
+        validate_vectorized_input(batch, "GoldTorchModuleDensityWeighingTool batch")
+        if batch.shape[1] != x.shape[1]:
+            raise ValueError("batch must have the same feature width as x.")
+        self._resolve_sample_indices(len(x), len(batch), sample_idx, batch_sample_idx)
+        if len(batch) == 0:
+            return batch.new_empty((0,))
+
+        with torch.no_grad():
+            scores = self.module(batch.to(self.device))
+        if (
+            not isinstance(scores, torch.Tensor)
+            or scores.shape != (len(batch),)
+            or not scores.is_floating_point()
+            or not torch.isfinite(scores).all()
+            or (scores <= 0).any()
+        ):
+            raise ValueError(
+                "Module output must be one positive finite floating score per "
+                f"query row, shaped ({len(batch)},)."
+            )
+        return scores.to(batch)
 
 
 class GoldDensityWeigher(GoldDoerWithTable):
