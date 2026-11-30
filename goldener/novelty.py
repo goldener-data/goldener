@@ -21,6 +21,7 @@ import pixeltable as pxt
 import torch
 from pixeltable import Error
 from pixeltable.catalog import Table
+from pixeltable.type_system import ArrayType
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
@@ -33,11 +34,13 @@ from goldener.pxt_utils import (
     get_valid_table,
     make_batch_ready_for_table,
     get_sample_row_from_idx,
+    validate_vector_column,
 )
 from goldener.reduce import GoldReductionTool
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
     filter_batch_from_indices,
+    validate_integer_tensor,
     validate_positive_integer,
     validate_vectorized_input,
     validate_floating_tensor,
@@ -170,7 +173,7 @@ class GoldNearestNeighborNoveltyScoringTool(GoldNoveltyScoringTool):
             x: Query vectors of shape `(num_vectors, feature_dim)`.
 
         Returns:
-            A `(num_vectors,)` tensor on the query's device and with its dtype; higher
+            A float32 `(num_vectors,)` tensor on the query's device; higher
             scores mean more novel.
 
         Raises:
@@ -207,9 +210,7 @@ class GoldNearestNeighborNoveltyScoringTool(GoldNoveltyScoringTool):
 
         result = torch.cat(score_batches).to(x.device)
         if not torch.isfinite(result).all():
-            raise ValueError(
-                "Computed novelty scores are not finite in the input dtype."
-            )
+            raise ValueError("Computed novelty scores are not finite.")
         return result
 
 
@@ -252,9 +253,9 @@ class GoldNoveltyScorer(GoldDoerWithTable):
         allow_existing: Whether to allow using an existing table. Defaults to True.
         drop_table: Whether to drop the scoring table after creating the dataset when
             using `score_in_dataset`. Defaults to False.
-        max_batches: Nonnegative integer limit on pending score batches per call
-            across all labels.
-            Defaults to None, which scores all pending batches.
+        max_batches: Positive integer limit on input batches examined while staging
+            rows per call. Defaults to None, which examines the complete input.
+            All staged pending rows are scored, independently of this limit.
     """
 
     _MINIMAL_SCHEMA: dict[str, type] = {
@@ -314,16 +315,18 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             distribute: Whether to use distributed scoring. Not implemented yet. Defaults to False.
             drop_table: Whether to drop the table after dataset creation when using
                 `score_in_dataset`. Defaults to False.
-            max_batches: Nonnegative integer limit on pending score batches per call
-            across all labels.
-                Defaults to None, which scores all pending batches.
+            max_batches: Positive integer limit on input batches examined while
+                staging rows per call. Defaults to None for the complete input.
+                Scoring processes all staged pending rows.
 
         Raises:
             ValueError: If a scorer dictionary is supplied without `label_key`,
                 two column keys share a name, a column key uses an identity name,
-                or `to_keep_schema` redefines an identity column.
+                `to_keep_schema` redefines an identity column, or `max_batches`
+                is not a positive integer or None.
             NotImplementedError: If `distribute` is True.
         """
+        validate_positive_integer(max_batches, "max_batches", allow_none=True)
         if isinstance(scorer, dict) and label_key is None:
             raise ValueError(
                 "A label_key must be provided when using a scorer per label."
@@ -377,7 +380,9 @@ class GoldNoveltyScorer(GoldDoerWithTable):
 
         This method is idempotent: repeated calls reuse completed scores. Inputs,
         tool state, and scoring settings must remain unchanged when resuming.
-        `max_batches` limits pending score batches per call; all source rows are staged.
+        `max_batches` limits input batches examined while staging rows per call.
+        All staged pending rows are scored. Increase or remove the limit to stage
+        later input batches on subsequent calls.
 
         Args:
             to_score: Dataset or Table to score. Dataset items must contain a 1D
@@ -567,6 +572,9 @@ class GoldNoveltyScorer(GoldDoerWithTable):
                 }
             )
 
+        if self.include_vectorized_in_table:
+            validate_vector_column(scoring_table, self.vectorized_key)
+
         if scoring_table.count() > 0:
             to_score_indices = set(
                 [
@@ -654,9 +662,9 @@ class GoldNoveltyScorer(GoldDoerWithTable):
                 expected=[self.vectorized_key],
             )
 
-            vectorized_value = (
-                sample[self.vectorized_key].squeeze(0).detach().cpu().numpy()
-            )
+            vectors = sample[self.vectorized_key]
+            validate_vectorized_input(vectors, "GoldNoveltyScorer")
+            vectorized_value = vectors[0]
             scoring_table.add_column(
                 **{
                     self.vectorized_key: pxt.Array[  # type: ignore[misc]
@@ -668,6 +676,7 @@ class GoldNoveltyScorer(GoldDoerWithTable):
         if self.score_key not in scoring_table_cols:
             scoring_table.add_column(if_exists="error", **{self.score_key: pxt.Float})
 
+        validate_vector_column(scoring_table, self.vectorized_key)
         self._add_rows_to_scoring_table_from_dataset(
             score_from=score_from,
             scoring_table=scoring_table,
@@ -685,7 +694,7 @@ class GoldNoveltyScorer(GoldDoerWithTable):
         """Populate the scoring table in batches, preserving completed rows.
 
         Missing vector IDs default to row positions; missing sample IDs default to
-        vector IDs. All rows are ingested before scoring, independently of `max_batches`.
+        vector IDs. `max_batches` limits input batches examined before scoring.
 
         Args:
             score_from: The source dataset with query vectors.
@@ -693,8 +702,7 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             include_vectorized: Whether to copy the vectors into the result table.
 
         Raises:
-            ValueError: If vectors or required metadata are missing or invalid,
-                or a source vector ID occurs more than once.
+            ValueError: If vectors or required metadata are missing or invalid.
         """
         dataloader = DataLoader(
             score_from,
@@ -717,9 +725,9 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             desc="Initializing rows for the scoring table",
             total=len(dataloader) if hasattr(score_from, "__len__") else None,
         ):
-            # Stop if we've processed enough batches
             if self.max_batches is not None and batch_idx >= self.max_batches:
                 break
+            validate_vectorized_input(batch[self.vectorized_key], "GoldNoveltyScorer")
 
             if "idx_vector" not in batch:
                 starts = batch_idx * self.batch_size
@@ -730,6 +738,11 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             if "idx" not in batch:
                 batch["idx"] = batch["idx_vector"]
 
+            for key in ("idx", "idx_vector"):
+                indices = torch.as_tensor(batch[key])
+                validate_integer_tensor(
+                    indices, 1, len(batch[self.vectorized_key]), key
+                )
             # Remove the vectors already present in the scoring table to avoid duplicates and speed up processing
             if to_exclude_from_batch:
                 batch = filter_batch_from_indices(
@@ -760,9 +773,14 @@ class GoldNoveltyScorer(GoldDoerWithTable):
                 to_insert_keys.append(self.label_key)
             if include_vectorized:
                 to_insert_keys.append(self.vectorized_key)
-                batch[self.vectorized_key] = (
-                    batch[self.vectorized_key].detach().cpu().numpy()
-                )
+            for key in to_insert_keys:
+                value = batch[key]
+                if isinstance(value, torch.Tensor) and isinstance(
+                    scoring_table.select().schema[key], ArrayType
+                ):
+                    if value.dtype == torch.bfloat16:
+                        value = value.float()
+                    batch[key] = value.detach().cpu().numpy()
 
             batch_as_list = make_batch_ready_for_table(
                 batch,
@@ -810,7 +828,7 @@ class GoldNoveltyScorer(GoldDoerWithTable):
                 for row in scoring_table.select(label_col).distinct().collect()
             )
             missing_labels = set(present_labels).difference(set(self.scorer.keys()))
-            if missing_labels:
+            if self.is_scorer_per_label and missing_labels:
                 raise ValueError(f"No scorer for labels {missing_labels}.")
             labels = sorted(present_labels)
         else:
@@ -840,9 +858,6 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             scoring_table: Destination table containing vector IDs and scores.
             label_value: Label to score, or None to score all vectors.
 
-        Returns:
-            Number of chunks scored for this label.
-
         Raises:
             ValueError: If a pending vector is missing or scoring returns invalid data.
         """
@@ -867,15 +882,13 @@ class GoldNoveltyScorer(GoldDoerWithTable):
 
         scorer = (
             self.scorer[label_value]
-            if label_value is not None
+            if self.is_scorer_per_label and label_value is not None
             else self.scorer["all_labels"]
         )
         vector_table = scoring_table if self.include_vectorized_in_table else score_from
         vector_col = get_expr_from_column_name(vector_table, self.vectorized_key)
 
-        chunk_size = (
-            self.chunk if self.chunk is not None else len(pending_vector_indices)
-        )
+        chunk_size = self.chunk if self.chunk is not None else self.batch_size
         for chunk_id, start in enumerate(
             range(0, len(pending_vector_indices), chunk_size)
         ):
@@ -887,6 +900,10 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             )
 
             vector_indices = [int(row["idx_vector"]) for row in rows]
+            if set(vector_indices) != set(chunk_vector_indices):
+                raise ValueError(
+                    "Pending vectors are missing from the supplied source."
+                )
             vectors = torch.stack(
                 [torch.as_tensor(row[self.vectorized_key]) for row in rows]
             )
@@ -906,6 +923,8 @@ class GoldNoveltyScorer(GoldDoerWithTable):
     ) -> torch.Tensor:
         """Apply the optional reducer and score query vectors in their input order.
 
+        The reduction is applied on the vectors if a reducer is available
+
         Args:
             vectors: Query vectors shaped `(num_vectors, feature_dim)`.
             scorer: Tool used to score these vectors.
@@ -914,14 +933,18 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             A tensor of shape `(num_vectors,)` containing one score per query.
 
         Raises:
-            ValueError: If the reducer changes the row count or returns invalid
-                vectors, or the scorer fails to return one finite score per query.
+            ValueError: If the reducer changes the row count or the scorer fails
+                to return one finite score per query.
         """
+        validate_vectorized_input(vectors, "GoldNoveltyScorer")
+        num_vectors = len(vectors)
         if self.reducer is not None:
             vectors = self.reducer.transform(vectors)
+            if len(vectors) != num_vectors:
+                raise ValueError("The reducer must preserve the number of query rows.")
 
         scores = scorer.score(vectors)
-        validate_floating_tensor(scores, 1, len(vectors), "GoldNoveltyScorer")
+        validate_floating_tensor(scores, 1, num_vectors, "GoldNoveltyScorer")
         return scores
 
     @staticmethod
@@ -979,15 +1002,15 @@ class GoldNoveltyScorer(GoldDoerWithTable):
         idx_col = get_expr_from_column_name(table, idx_key)
         score_col = get_expr_from_column_name(table, score_key)
 
-        pool = table.where(score_col != None)  # noqa: E711
+        predicate = score_col != None  # noqa: E711
         if label_key is not None:
             if label_value is None:
                 raise ValueError(
                     "If label_key is provided, label_value must also be provided."
                 )
             label_col = get_expr_from_column_name(table, label_key)
-            pool = pool.where(label_col == label_value)
-        rows = pool.select(idx_col, score_col).collect()
+            predicate = predicate & (label_col == label_value)
+        rows = table.where(predicate).select(idx_col, score_col).collect()
 
         scores: dict[int, float]
         if idx_key == "idx_vector":

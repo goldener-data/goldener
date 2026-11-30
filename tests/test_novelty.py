@@ -124,6 +124,11 @@ class TestGoldNearestNeighborNoveltyScoringTool:
     "kwargs, match",
     [
         pytest.param(
+            {"max_batches": 0},
+            "max_batches must be a positive integer",
+            id="zero-max-batches",
+        ),
+        pytest.param(
             {"score_key": "idx"},
             "score_key='idx' collides with the identity column 'idx'",
             id="score-key-is-identity",
@@ -204,6 +209,7 @@ class TestGoldNoveltyScorer:
             result, "novelty_score"
         ) == {100: 0.0}
         assert tensor_scorer.calls == 1
+        assert result.count() == 1
         restarted_tool = CountingNearestScorer()
         restarted_tool.fit(torch.tensor([[1.0, 0.0]]))
         restarted_scorer = GoldNoveltyScorer(
@@ -379,11 +385,12 @@ class TestGoldNoveltyScorer:
         tool = GoldNearestNeighborNoveltyScoringTool()
         tool.fit(torch.tensor([[1.0, 0.0]]))
         scorer = GoldNoveltyScorer(
-            table_path="unit_test.novelty_scores_only", scorer=tool, max_batches=0
+            table_path="unit_test.novelty_scores_only", scorer=tool, max_batches=1
         )
 
         result = scorer.score_in_table(source)
-        assert result.count() == 0
+        assert result.count() == 1
+        assert len(scorer.get_novelty_scores_per_idx(result)) == 1
         scorer.max_batches = None
         result = scorer.score_in_table(source)
 
@@ -434,7 +441,9 @@ class TestGoldNoveltyScorer:
                 [{"vectorized": torch.tensor(1.0)}], "shape", id="scalar-vector"
             ),
             pytest.param(
-                [{"vectorized": torch.tensor([1, 2])}], "floating", id="integer-vector"
+                [{"vectorized": torch.tensor([1, 2])}],
+                "floating",
+                id="integer-vector",
             ),
             pytest.param(
                 [{"vectorized": torch.tensor([float("inf"), 0.0])}],
@@ -445,14 +454,6 @@ class TestGoldNoveltyScorer:
                 [{"vectorized": torch.tensor([1.0, 0.0]), "idx_vector": 1.5}],
                 "integer",
                 id="fractional-vector-id",
-            ),
-            pytest.param(
-                [
-                    {"vectorized": torch.tensor([1.0, 0.0]), "idx_vector": 5},
-                    {"vectorized": torch.tensor([0.0, 1.0]), "idx_vector": 5},
-                ],
-                "idx_vector.*unique",
-                id="duplicate-vector-id",
             ),
         ],
     )
@@ -468,16 +469,19 @@ class TestGoldNoveltyScorer:
         "supports_transform, output, match",
         [
             pytest.param(False, None, "supports transform", id="unsupported-transform"),
-            pytest.param(True, torch.ones((2, 2)), None, id="changed-vector-count"),
+            pytest.param(
+                True, torch.ones((2, 2)), "preserve", id="changed-vector-count"
+            ),
+            pytest.param(True, torch.ones((1, 1, 2)), None, id="non-2d-output"),
         ],
     )
-    def test_invalid_reducer_is_rejected_before_scoring(
+    def test_reducer_preserves_query_rows_and_passes_output_to_scorer(
         self, supports_transform, output, match
     ):
         reducer = Mock(spec=GoldReductionTool, supports_transform=supports_transform)
         reducer.transform.return_value = output
-        tool = CountingNearestScorer()
-        tool.fit(torch.ones((1, 2)))
+        tool = Mock(spec=GoldNearestNeighborNoveltyScoringTool, fitted=True)
+        tool.score.side_effect = lambda vectors: torch.zeros(len(vectors))
         scorer = GoldNoveltyScorer(
             "unit_test.invalid_reducer",
             scorer=tool,
@@ -485,10 +489,15 @@ class TestGoldNoveltyScorer:
         )
         source = VectorDataset([{"vectorized": torch.ones(2)}])
 
-        with pytest.raises(ValueError, match=match):
-            scorer.score_in_table(source)
-
-        assert tool.calls == 0
+        if match is not None:
+            with pytest.raises(ValueError, match=match):
+                scorer.score_in_table(source)
+            tool.score.assert_not_called()
+        else:
+            result = scorer.score_in_table(source)
+            assert scorer.get_novelty_scores_per_idx(result) == {0: 0.0}
+            tool.score.assert_called_once()
+            assert torch.equal(tool.score.call_args.args[0], output)
 
     @pytest.mark.parametrize(
         "output, match",

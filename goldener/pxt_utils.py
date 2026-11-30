@@ -41,6 +41,28 @@ def get_expr_from_column_name(table: Table, column_name: str) -> Expr:
     return getattr(table, column_name)
 
 
+def validate_vector_column(table: Table, column_name: str) -> None:
+    """Require a one-dimensional stored vector array with positive width.
+
+    Args:
+        table: PixelTable table containing the vector column.
+        column_name: Name of the column storing one vector per row.
+
+    Raises:
+        ValueError: If the column is not an array with a one-dimensional shape,
+            or its feature width is zero. An unspecified feature width is allowed.
+        KeyError: If the column does not exist in the table schema.
+    """
+    column_type = table.select().schema[column_name]
+    if (
+        not isinstance(column_type, ArrayType)
+        or column_type.shape is None
+        or len(column_type.shape) != 1
+        or column_type.shape[0] == 0
+    ):
+        raise ValueError("The vector column has an incompatible shape.")
+
+
 def create_pxt_dirs_for_path(table_path: str) -> None:
     """Create necessary PixelTable directories for a given table path.
 
