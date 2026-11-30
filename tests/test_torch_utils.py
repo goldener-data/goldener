@@ -315,12 +315,9 @@ class TestShuffleList:
         assert out == [42]
 
 
-class TestUniqueDataset:
-    def test_keeps_dataset_and_identifier(self):
-        dataset = [{"data": torch.zeros(2)}]
-        identified = UniqueDataset(dataset, "dataset-a")
-
-        assert identified.dataset is dataset
-        assert identified.dataset_id == "dataset-a"
-        with pytest.raises(ValueError, match="dataset_id must be a non-empty string"):
-            UniqueDataset([], "")
+@pytest.mark.parametrize(
+    "dataset_id", [pytest.param("", id="empty"), pytest.param(1, id="non-string")]
+)
+def test_unique_dataset_rejects_invalid_id(dataset_id):
+    with pytest.raises(ValueError, match="dataset_id must be a non-empty string"):
+        UniqueDataset([], dataset_id)

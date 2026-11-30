@@ -1,15 +1,17 @@
 from functools import partial
 
+import numpy as np
 import pixeltable as pxt
 import pytest
 import torch
+from torch.utils.data import Subset
 
 from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
 from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
 from goldener.embed import GoldTorchEmbeddingTool, GoldTorchEmbeddingToolConfig
 from goldener.select import GoldGreedyKCenterSelectionTool, GoldSelector
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.torch_utils import UniqueDataset, collate_keeping_sequences_as_sequences
 from goldener.vectorize import GoldTensorVectorizationTool, GoldVectorizer
 from goldener.weigh import GoldDensityWeigher
 
@@ -192,6 +194,112 @@ def test_doer_id_is_unique_per_type_stable_and_read_only():
     assert first.doer_id != other.doer_id
     with pytest.raises(AttributeError):
         first.doer_id = "other"
+
+
+@pytest.fixture
+def result_table_path():
+    pxt.create_dir("unit_test", if_exists="ignore")
+    yield "unit_test.doer"
+    pxt.drop_dir("unit_test", force=True)
+
+
+def _run_result_doer(doer, source, as_dataset=False):
+    if isinstance(doer, GoldDescriptor):
+        method = doer.describe_in_dataset if as_dataset else doer.describe_in_table
+    else:
+        method = doer.vectorize_in_dataset if as_dataset else doer.vectorize_in_table
+    return method(source)
+
+
+@pytest.mark.parametrize(
+    "doer_type", [GoldDescriptor, GoldVectorizer], ids=lambda cls: cls.__name__
+)
+@pytest.mark.parametrize("source_kind", ["dataset", "table"])
+def test_result_table_validates_input_and_resumes(
+    result_table_path, doer_type, source_kind
+):
+    rows = [
+        {"idx": idx, "data": torch.full((2, 2, 2), float(idx + 1))} for idx in range(2)
+    ]
+    doer = _table_doer(doer_type)(data_key="data", max_batches=1)
+    if source_kind == "dataset":
+        dataset = Subset(rows, [0, 1])
+        source = UniqueDataset(dataset, "dataset-a")
+        different_source = UniqueDataset(dataset, "dataset-b")
+        expected_id, expected_type = "dataset-a", "Subset"
+    else:
+        as_array = [{"idx": row["idx"], "data": row["data"].numpy()} for row in rows]
+        source = pxt.create_table("unit_test.source", source=as_array[:1])
+        different_source = pxt.create_table("unit_test.other_source", source=as_array)
+        expected_id = f"{source._id}_{source.get_metadata()['version']}"
+        expected_type = "pixeltable.Table"
+
+    table = _run_result_doer(doer, source)
+    batch_count = table.count()
+    assert batch_count > 0
+    entry = table.get_metadata()["custom_metadata"]["goldener"][doer.doer_id]
+    assert entry["input_id"] == expected_id
+    assert entry["input_type"] == expected_type
+
+    if source_kind == "table":
+        source.insert(as_array[1:])
+    reopened_doer = _table_doer(doer_type)(data_key="data")
+    assert _run_result_doer(reopened_doer, source).count() == 2 * batch_count
+    with pytest.raises(ValueError, match="created from input"):
+        _run_result_doer(reopened_doer, different_source)
+    if source_kind == "table":
+        with pytest.raises(ValueError, match="created from input"):
+            _run_result_doer(
+                reopened_doer, UniqueDataset(Subset(rows, [0, 1]), expected_id)
+            )
+
+
+@pytest.mark.parametrize(
+    "first_type", [GoldDescriptor, GoldVectorizer], ids=lambda cls: cls.__name__
+)
+def test_doers_share_result_table_and_preserve_metadata(result_table_path, first_type):
+    table = pxt.create_table(
+        result_table_path,
+        schema={"idx": pxt.Required[pxt.Int], "idx_vector": pxt.Required[pxt.Int]},
+        primary_key="idx_vector",
+        custom_metadata={
+            "project": "test",
+            "goldener": {"other": {"input_id": "other"}},
+        },
+    )
+    descriptor = _table_doer(GoldDescriptor)(vectorizer=GoldTensorVectorizationTool())
+    vectorizer = _table_doer(GoldVectorizer)(data_key="data")
+    stages = [
+        (descriptor, descriptor.description_key),
+        (vectorizer, vectorizer.vectorized_key),
+    ]
+    if first_type is GoldVectorizer:
+        stages.reverse()
+
+    sources = [
+        pxt.create_table(
+            f"unit_test.source_{value}",
+            source=[{"idx": 0, "data": np.full((2, 2, 2), value, dtype=np.float32)}],
+        )
+        for value in (1, 2)
+    ]
+    for (doer, _), source in zip(stages, sources):
+        assert _run_result_doer(doer, source)._id == table._id
+
+    metadata = pxt.get_table(result_table_path).get_metadata()["custom_metadata"]
+    assert metadata["project"] == "test"
+    assert metadata["goldener"]["other"] == {"input_id": "other"}
+    rows = list(table.collect())
+    assert len({row["idx_vector"] for row in rows}) == len(rows) == 8
+    for value, ((doer, column), source) in enumerate(zip(stages, sources), start=1):
+        entry = metadata["goldener"][doer.doer_id]
+        assert entry["input_id"] == f"{source._id}_{source.get_metadata()['version']}"
+        assert entry["output_key"] == column
+        dataset = _run_result_doer(doer, source, as_dataset=True)
+        assert len(dataset) == 4
+        assert all(np.array_equal(row[column], np.full(2, value)) for row in dataset)
+
+    assert table.count() == 8
 
 
 def test_table_doer_merges_reserved_keys_with_schema():

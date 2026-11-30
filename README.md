@@ -119,6 +119,11 @@ selected = GoldSelector.get_selection_indices(
 
 ```
 
+Use the same `UniqueDataset` ID to resume description or vectorization for the
+same indexed samples. Give a changed dataset a new ID and result table.
+PixelTable inputs are identified automatically. A descriptor that stores vectors
+and a vectorizer can share a compatible result table through separate output columns.
+
 By default, `GoldSelector` uses `GoldGreedyKernelPointsSelectionTool`, which relies on Coreax. Coreax is not
 installed on Windows, so on Windows replace the `GoldSelector` above with one that uses another selection tool:
 
@@ -144,6 +149,7 @@ from goldener import (
     GoldSplitter,
     GoldDescriptor,
     GoldSelector,
+    UniqueDataset,
 )
 
 # Reuse the descriptor from smart sampling (vectorizer included).
@@ -159,7 +165,7 @@ gs = GoldSplitter(
     selector=gselector,
 )
 
-split_table = gs.split_in_table(dataset)
+split_table = gs.split_in_table(UniqueDataset(dataset, "my-dataset-v1"))
 splits = GoldSplitter.get_split_indices(
     split_table, selection_key="selected", idx_key="idx"
 )
@@ -179,6 +185,7 @@ from goldener import (
     GoldClusterizer,
     GoldSKLearnClusteringTool,
     GoldDescriptor,
+    UniqueDataset,
 )
 from sklearn.cluster import KMeans
 
@@ -193,7 +200,7 @@ gcluster = GoldClusterizer(
     vectorized_key=gd.description_key,
 )
 
-description = gd.describe_in_table(dataset)
+description = gd.describe_in_table(UniqueDataset(dataset, "my-dataset-v1"))
 clustered_table = gcluster.cluster_in_table(description, n_clusters=n_clusters)
 
 for cluster_id in range(n_clusters):
@@ -236,7 +243,7 @@ can hurt how well a model learns to recognize the underrepresented cases.
 Goldener proposes a batch sampler grouping data into groups of similar content, and then drawing samples so each batch is spread across clusters as evenly as possible.
 
 ```python
-from goldener import GoldClusterizedBatchSampler, GoldClusterizer, GoldDescriptor
+from goldener import GoldClusterizedBatchSampler, GoldClusterizer, GoldDescriptor, UniqueDataset
 
 # Reuse the descriptor and clusterizer from earlier examples.
 # Keep vectorized_key aligned with gd.description_key on the clusterizer.
@@ -245,7 +252,7 @@ gd = GoldDescriptor(...)
 gc = GoldClusterizer(...)
 
 batch_sampler = GoldClusterizedBatchSampler(
-    dataset=my_dataset,
+    dataset=UniqueDataset(my_dataset, "training-v1"),
     batch_size=32,
     clusterizer=gc,
     descriptor=gd,
@@ -271,11 +278,12 @@ from goldener import (
     GoldDescriptor,
     GoldTensorVectorizationTool,
     GoldVectorizer,
+    UniqueDataset,
 )
 
 # Explicit vectorization stage: descriptor embeddings -> vectorized column.
 # dataset, and embedder settings inside GoldDescriptor(...), are user-supplied.
-described = GoldDescriptor(...).describe_in_table(dataset)
+described = GoldDescriptor(...).describe_in_table(UniqueDataset(dataset, "my-dataset-v1"))
 vectors = GoldVectorizer(
     table_path="my_table_for_vectorization",
     vectorizer=GoldTensorVectorizationTool(),

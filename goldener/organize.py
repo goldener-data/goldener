@@ -13,7 +13,6 @@ from typing import Sequence
 from typing import Iterator
 
 import torch
-from pixeltable.catalog import Table
 from torch.utils.data import Dataset, Sampler, Subset
 from torch import Generator
 from goldener.describe import GoldDescriptor
@@ -107,7 +106,7 @@ class GoldClusterizedBatchSampler(Sampler):
 
     def __init__(
         self,
-        dataset: Dataset,
+        dataset: Dataset | UniqueDataset,
         batch_size: int,
         clusterizer: GoldClusterizer,
         n_clusters: int | None = None,
@@ -121,7 +120,10 @@ class GoldClusterizedBatchSampler(Sampler):
         """Initialize the batch sampler based on clustering results.
 
         Args:
-            dataset: dataset to sample from.
+            dataset: PyTorch dataset to sample from. Wrap it in `UniqueDataset`
+                with a stable ID when using a descriptor or vectorizer. Pass the
+                underlying dataset to the DataLoader. For a `Subset`, each
+                sample's `idx` must refer to its position in the base dataset.
             batch_size: batch size specifying the size of each batch. Fix the number of clusters if
                 n_clusters is None.
             clusterizer: clusterizer to cluster the data into clusters.
@@ -139,6 +141,11 @@ class GoldClusterizedBatchSampler(Sampler):
             generator: optional generator to manage the random shuffling.
                 If None, a new generator will be created with a random seed.
             strategy: strategy to apply when a cluster is exhausted. See ExhaustedClusterStrategy for more details.
+
+        Raises:
+            ValueError: If preprocessing receives an unwrapped dataset or the
+                input conflicts with result table metadata, if clustering returns
+                no samples, or if cluster sizes differ with `force_same_size=True`.
         """
         self.shuffle = shuffle
         self.generator = generator
@@ -148,37 +155,23 @@ class GoldClusterizedBatchSampler(Sampler):
 
         # clusterize the dataset
         logger.info("Computing the clusters for the GoldClusterizedBatchSampler")
-        if descriptor is not None and not isinstance(dataset, UniqueDataset):
+        samples = dataset.dataset if isinstance(dataset, UniqueDataset) else dataset
+        if isinstance(dataset, UniqueDataset):
+            source = (
+                descriptor.describe_in_table(dataset)
+                if descriptor is not None
+                else dataset
+            )
+            if vectorizer is not None:
+                source = vectorizer.vectorize_in_table(source)
+            vectorized = samples if isinstance(source, UniqueDataset) else source
+        elif descriptor is not None or vectorizer is not None:
             raise ValueError(
-                "When a descriptor is provided, the dataset must be wrapped in a "
-                "UniqueDataset with a stable identifier. Do not synthesize the ID "
-                "from the table path, as this makes different datasets indistinguishable."
-            )
-        description: Dataset | Table
-        if descriptor is not None:
-            # Runtime check above guarantees dataset is UniqueDataset here;
-            # mypy narrowing is limited since the parameter type is Dataset.
-            description = descriptor.describe_in_table(
-                dataset  # type: ignore[arg-type]
+                "Wrap dataset inputs in UniqueDataset with a stable identifier "
+                "when using a descriptor or vectorizer."
             )
         else:
-            description = dataset
-
-        vectorized_table: Dataset | Table
-        if vectorizer is not None:
-            vectorized_input = (
-                description
-                if isinstance(description, Table)
-                else UniqueDataset(description, vectorizer.table_path)
-            )
-            vectorized_table = vectorizer.vectorize_in_table(vectorized_input)
-        else:
-            vectorized_table = description
-        vectorized = (
-            vectorized_table.dataset
-            if isinstance(vectorized_table, UniqueDataset)
-            else vectorized_table
-        )
+            vectorized = samples
         if n_clusters is None:
             n_clusters = batch_size
         clusterized = clusterizer.cluster_in_table(vectorized, n_clusters)
@@ -196,10 +189,10 @@ class GoldClusterizedBatchSampler(Sampler):
             )
             for cluster_idx in range(n_clusters)
         }
-        if isinstance(dataset, Subset):
+        if isinstance(samples, Subset):
             indices_per_cluster = get_indices_per_cluster_for_subset(
                 indices_per_cluster,
-                dataset.indices,
+                samples.indices,
             )
 
         self._indices_per_cluster = {

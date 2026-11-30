@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from functools import partial
 from logging import getLogger
 
-from pixeltable import Error, Query
+from pixeltable import Query
 from torch.utils.data import RandomSampler, Dataset, DataLoader
 from tqdm import tqdm
 from typing_extensions import assert_never
@@ -38,15 +38,10 @@ from goldener.select import GoldSelectionTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     count_computed_elements,
-    get_valid_table,
     get_sample_row_from_idx,
     get_expr_from_column_name,
     make_batch_ready_for_table,
-    check_pxt_table_has_primary_key,
-    get_max_value_in_column,
-    get_input_identity,
-    make_goldener_metadata,
-    validate_goldener_metadata,
+    _write_goldener_results,
 )
 from goldener.torch_utils import (
     collate_keeping_sequences_as_sequences,
@@ -519,7 +514,7 @@ class GoldTensorVectorizationTool:
 class GoldVectorizer(GoldDoerWithTable):
     """Extract and flatten vectors from dataset samples and store results in a PixelTable table.
 
-    The GoldVectorizer processes a dataset or PixelTable table to extract and flatten vectors using a
+    The GoldVectorizer processes a `UniqueDataset` or PixelTable table to extract and flatten vectors using a
     `GoldTensorVectorizationTool`. The computed vectors are stored in a local PixelTable table
     (specified by `table_path`) so that the vectorization process is idempotent: calling the
     same operation multiple times will not duplicate or recompute vectors that are already
@@ -528,12 +523,11 @@ class GoldVectorizer(GoldDoerWithTable):
     Assuming all the data will not fit in memory, the dataset is processed in batches.
     All torch tensors will be converted to numpy arrays before saving.
 
-    The vectorization can operate in a sequential (single-process) mode or a
-    distributed mode (not implemented). The table schema is created/validated automatically and will include
-    minimal indexing columns (`idx`, `idx_vector`) required to link vectors back to
-    their originating samples.
+    The table schema includes `idx` for the source sample and `idx_vector`
+    for the individual vector. Distributed processing is unsupported.
 
     Attributes:
+        doer_id: Stable identifier of this doer type in result table metadata.
         table_path: Path to the PixelTable table where vectorized outputs will be stored locally.
         vectorizer: GoldTensorVectorizationTool instance for transforming batched inputs into vectors.
         collate_fn: Optional function to collate dataset samples into batches composed of
@@ -640,7 +634,6 @@ class GoldVectorizer(GoldDoerWithTable):
             estimation_time_batch_count, "estimation_time_batch_count"
         )
         self.estimation_time_batch_count = estimation_time_batch_count
-        self._table_custom_metadata: dict[str, Any] = {}
         super().__init__(
             allow_existing=allow_existing,
             drop_table=drop_table,
@@ -687,25 +680,28 @@ class GoldVectorizer(GoldDoerWithTable):
         This is a convenience wrapper that runs `vectorize_in_table` to populate
         (or resume populating) the PixelTable table, then wraps the table into a
         `GoldPxtTorchDataset` for downstream consumption. If `drop_table` is True,
-        the table will be removed after the dataset is created.
+        the entire table will be removed after the dataset is created. If the
+        table is shared, the dataset contains only rows with this doer's results.
 
         Args:
-            to_vectorize: UniqueDataset or Table to be vectorized. Wrap a Dataset in
-                `UniqueDataset` to identify it when reusing an intermediary table.
-                A Table should contain both `idx` and `data_key` columns.
+            to_vectorize: A `UniqueDataset` with a stable caller-supplied ID, or a
+                PixelTable table with `idx` and `data_key` columns. After collation,
+                dataset batches must contain the input at `data_key`.
             restrict_to: Optional set of sample indices (`idx`) to restrict the
-                vectorization to. If provided, only the selected samples will be vectorized.
+                vectorization to. This restricts new computation. Results from previous calls are retained.
 
         Returns:
             A GoldPxtTorchDataset containing at least the vectorized data in the `vectorized_key` key
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) keys as well.
+        Raises:
+            ValueError: If input or table validation fails in `vectorize_in_table`.
         """
         vectorized_table = self.vectorize_in_table(
             to_vectorize,
             restrict_to=restrict_to,
         )
 
-        vectorized_dataset = GoldPxtTorchDataset(vectorized_table, keep_cache=True)
+        vectorized_dataset = self._result_dataset(vectorized_table, self.vectorized_key)
 
         if self.drop_table:
             pxt.drop_table(vectorized_table)
@@ -723,68 +719,43 @@ class GoldVectorizer(GoldDoerWithTable):
         using the `GoldTensorVectorizationTool` instance and stores them in a PixelTable table specified by `table_path`.
         The resulting vectors are stored in the column specified by `vectorized_key`.
 
-        This method is idempotent (i.e., failure proof), meaning that if it is called
-        multiple times on the same dataset or table, it will not duplicate or recompute the vectorization
-        already present in the PixelTable table.
+        Repeated calls with the same input reuse completed samples. Different doer types can share a
+        result table when their primary keys and retained columns are compatible
+        and they use separate output columns. Table inputs are matched by table ID
+        across versions. Use a fresh result table if processed input rows change.
 
         Args:
-            to_vectorize: UniqueDataset or Table to be vectorized. Wrap a Dataset in
-                `UniqueDataset` to identify it when reusing an intermediary table.
-                A Table should contain both `idx` and `data_key` columns.
+            to_vectorize: A `UniqueDataset` with a stable caller-supplied ID, or a
+                PixelTable table with `idx` and `data_key` columns. After collation,
+                dataset batches must contain the input at `data_key`.
             restrict_to: Optional set of sample indices (`idx`) to restrict the
-                vectorization to. If provided, only the selected samples will be vectorized.
+                vectorization to. This restricts new computation. Results from previous calls are retained.
 
         Returns:
             A PixelTable Table containing at least the vectorized data in the `vectorized_key` column
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) columns as well.
-                Its metadata records the doer and input identifiers.
+                Its metadata records the doer and input. In a shared table,
+                this doer's results have a non-null `vectorized_key`.
 
         Raises:
             ValueError: If `allow_existing` is False and the table at `table_path` already exists,
                 if an existing vectorized table is missing the required `idx_vector` primary key,
-                or if that table was created by another doer or another identified input.
+                or if input validation or result-table schema or metadata validation fails.
         """
 
-        input_id, input_type = get_input_identity(to_vectorize)
+        primary_key = "idx_vector"
+        vectorized_table = self._get_result_table(
+            to_vectorize, primary_key, self.vectorized_key
+        )
         input_data = (
             to_vectorize.dataset
             if isinstance(to_vectorize, UniqueDataset)
             else to_vectorize
         )
-        self._table_custom_metadata = make_goldener_metadata(
-            self.doer_id, input_id, input_type
-        )
 
-        # If the computation was already started or already done, we resume from there
-        logger.info(f"Loading the existing vectorized table from {self.table_path}")
-        try:
-            old_vectorized_table = pxt.get_table(
-                self.table_path,
-                if_not_exists="ignore",
-            )
-        except Error:
-            logger.info(f"No existing vectorized table from {self.table_path}")
-            old_vectorized_table = None
-
-        # vectorized table are expected to have a primary key allowing to idempotent updates
-        if old_vectorized_table is not None:
-            check_pxt_table_has_primary_key(old_vectorized_table, set(["idx_vector"]))
-
-        if not self.allow_existing and old_vectorized_table is not None:
-            raise ValueError(
-                f"Table at path {self.table_path} already exists and "
-                "allow_existing is set to False."
-            )
-
-        # get the table and dataset to execute the vectorize pipeline
         to_vectorize_dataset: Dataset | GoldPxtTorchDataset
         if isinstance(input_data, Table):
-            vectorized_table = self._vectorized_table_from_table(
-                to_vectorize=input_data,
-                old_vectorized_table=old_vectorized_table,
-                input_id=input_id,
-                input_type=input_type,
-            )
+            self._init_vectorized_column_from_table(input_data, vectorized_table)
 
             if vectorized_table.count() > 0 and "idx" in input_data.columns():
                 source_for_indices: Table | Query = input_data
@@ -798,14 +769,16 @@ class GoldVectorizer(GoldDoerWithTable):
                     .distinct()
                     .collect()
                 }
-                already_vectorized = set(
-                    [
-                        row["idx"]
-                        for row in vectorized_table.select(vectorized_table.idx)
-                        .distinct()
-                        .collect()
-                    ]
+                output = get_expr_from_column_name(
+                    vectorized_table, self.vectorized_key
                 )
+                already_vectorized = {
+                    row["idx"]
+                    for row in vectorized_table.where(output != None)  # noqa: E711
+                    .select(vectorized_table.idx)
+                    .distinct()
+                    .collect()
+                }
                 if not to_vectorize_indices.difference(already_vectorized):
                     logger.info(
                         f"Vectorized table already fully filled out from {self.table_path}"
@@ -815,12 +788,7 @@ class GoldVectorizer(GoldDoerWithTable):
             to_vectorize_dataset = GoldPxtTorchDataset(input_data)
         else:
             to_vectorize_dataset = input_data
-            vectorized_table = self._vectorized_table_from_dataset(
-                input_data,
-                old_vectorized_table,
-                input_id=input_id,
-                input_type=input_type,
-            )
+            self._init_vectorized_column_from_dataset(input_data, vectorized_table)
 
         if self.distribute:
             vectorized = self._distributed_vectorize(
@@ -839,32 +807,10 @@ class GoldVectorizer(GoldDoerWithTable):
 
         return vectorized
 
-    def _vectorized_table_from_table(
-        self,
-        to_vectorize: Table,
-        old_vectorized_table: Table | None,
-        *,
-        input_id: str,
-        input_type: str,
-    ) -> Table:
-        """Create or validate the vectorized table schema from a PixelTable table.
-
-        This private method sets up the table structure and adds the vectorized column
-        with the appropriate array type based on the vectorizer's output shape.
-
-        Args:
-            to_vectorize: The source PixelTable table to vectorize.
-            old_vectorized_table: Existing vectorized table if resuming, or None.
-            input_id: Identifier of the current input.
-            input_type: Type name of the current input.
-
-        Returns:
-            The vectorized table with proper schema.
-        """
-        vectorized_table = self._get_vectorized_valid_table(
-            old_vectorized_table, input_id=input_id, input_type=input_type
-        )
-
+    def _init_vectorized_column_from_table(
+        self, to_vectorize: Table, vectorized_table: Table
+    ) -> None:
+        """Infer the output column type from the table when needed."""
         if self.vectorized_key not in vectorized_table.columns():
             logger.info(f"Add the Vectorized column in {self.table_path}")
             sample = get_sample_row_from_idx(
@@ -876,41 +822,18 @@ class GoldVectorizer(GoldDoerWithTable):
                 sample[self.data_key],
             ).vectors[0]
             vectorized_table.add_column(
+                if_exists="ignore",
                 **{
                     self.vectorized_key: pxt.Array[  # type: ignore[misc]
                         vectorized.shape, pxt.Float
                     ]
-                }
+                },
             )
 
-        return vectorized_table
-
-    def _vectorized_table_from_dataset(
-        self,
-        to_vectorize: Dataset,
-        old_vectorized_table: Table | None,
-        *,
-        input_id: str,
-        input_type: str,
-    ) -> Table:
-        """Create or validate the vectorized table schema from a PyTorch Dataset.
-
-        This private method sets up the table structure and adds the vectorized column
-        with the appropriate array type based on the vectorizer's output shape.
-
-        Args:
-            to_vectorize: The source PyTorch Dataset to vectorize.
-            old_vectorized_table: Existing vectorized table if resuming, or None.
-            input_id: Identifier of the current input.
-            input_type: Type name of the current input.
-
-        Returns:
-            The vectorized table with proper schema.
-        """
-        vectorized_table = self._get_vectorized_valid_table(
-            old_vectorized_table, input_id=input_id, input_type=input_type
-        )
-
+    def _init_vectorized_column_from_dataset(
+        self, to_vectorize: Dataset, vectorized_table: Table
+    ) -> None:
+        """Infer the output column type from the dataset when needed."""
         if self.vectorized_key not in vectorized_table.columns():
             logger.info(f"Add the Vectorized column in {self.table_path}")
             sample = get_dataset_sample_dict(
@@ -932,43 +855,13 @@ class GoldVectorizer(GoldDoerWithTable):
                 .numpy()
             )
             vectorized_table.add_column(
+                if_exists="ignore",
                 **{
                     self.vectorized_key: pxt.Array[  # type: ignore[misc]
                         vectorized.shape, pxt.Float
                     ]
-                }
+                },
             )
-
-        return vectorized_table
-
-    def _get_vectorized_valid_table(
-        self,
-        old_vectorized_table: Table | None,
-        *,
-        input_id: str,
-        input_type: str,
-    ) -> Table:
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        if old_vectorized_table is not None:
-            validate_goldener_metadata(
-                old_vectorized_table,
-                self.table_path,
-                self.doer_id,
-                input_id,
-                input_type,
-            )
-
-        return get_valid_table(
-            table=old_vectorized_table
-            if old_vectorized_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-            custom_metadata=self._table_custom_metadata,
-        )
 
     def _distributed_vectorize(
         self,
@@ -1106,12 +999,8 @@ class GoldVectorizer(GoldDoerWithTable):
 
         ready_to_insert: list[dict[str, Any]] = []
 
-        start_idx = (
-            0
-            if vectorized_table.count() == 0
-            else get_max_value_in_column(vectorized_table, vectorized_table.idx_vector)
-            + 1
-        )
+        start_idx = 0
+        primary_key = "idx_vector"
 
         for batch_idx, batch in tqdm(
             enumerate(dataloader),
@@ -1135,11 +1024,15 @@ class GoldVectorizer(GoldDoerWithTable):
 
             ready_to_insert.extend(batch_as_list)
             if len(ready_to_insert) >= self.min_pxt_insert_size:
-                vectorized_table.batch_update(ready_to_insert, if_not_exists="insert")
+                _write_goldener_results(
+                    vectorized_table, ready_to_insert, self.vectorized_key, primary_key
+                )
                 ready_to_insert = []
 
         if ready_to_insert:
-            vectorized_table.batch_update(ready_to_insert, if_not_exists="insert")
+            _write_goldener_results(
+                vectorized_table, ready_to_insert, self.vectorized_key, primary_key
+            )
 
         return vectorized_table
 
