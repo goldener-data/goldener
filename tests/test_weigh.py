@@ -57,6 +57,10 @@ class TrackingReducer(GoldReductionTool):
     def __init__(self):
         self.inputs = []
 
+    @property
+    def supports_transform(self) -> bool:
+        return True
+
     def transform(self, x):
         self.inputs.append(x.clone())
         return x[:, :1] * 2

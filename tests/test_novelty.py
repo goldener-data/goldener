@@ -42,6 +42,10 @@ class OffsetReducer(GoldReductionToolWithFit):
         self.fit_calls = 0
         self.offset = None
 
+    @property
+    def supports_transform(self) -> bool:
+        return True
+
     def fit(self, x):
         self.fit_calls += 1
         self.offset = x.mean(dim=0)
