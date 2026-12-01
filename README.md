@@ -131,6 +131,36 @@ gs = GoldSelector(
 )
 ```
 
+## Scoring novel vectors against a reference
+
+New data does not always resemble the data already known by a model or a team. Some samples show situations that
+were never seen before, some come from a shifted distribution, and some are simply mislabeled. Finding them by hand
+in a large batch of new data is slow and error prone.
+
+Goldener can score how novel each new sample is compared to a reference set, such as the training set, previously
+reviewed data, or data known to be correctly annotated. The higher the score, the less the sample resembles the
+reference. These scores can be used to prioritize annotation or review, to detect out-of-distribution data or drift
+in production, or to check annotations by comparing the samples of each label to a reference of the same label.
+
+`GoldNoveltyScorer` compares the new and reference samples using their embeddings. Scores are stored per vector;
+when a sample has multiple vectors, retrieving scores by sample `idx` keeps its highest vector score by default.
+
+```python
+from goldener import GoldNearestNeighborNoveltyScoringTool, GoldNoveltyScorer
+
+# reference_vectors is a 2D tensor and new_vectors is a PixelTable table,
+# both produced with the same embedding model and vectorization settings.
+tool = GoldNearestNeighborNoveltyScoringTool()
+tool.fit(reference_vectors)
+scorer = GoldNoveltyScorer(table_path="my_table_for_novelty", scorer=tool)
+score_table = scorer.score_in_table(new_vectors)
+
+# Up to 50 samples, from the most novel to the least novel.
+most_novel = GoldNoveltyScorer.get_novelty_scores_per_idx(
+    score_table, idx_key="idx", k=50
+)
+```
+
 ## Splitting annotated data in train and validation sets
 
 Goldener can split data between the train and validation sets ensuring that the training set is containing
