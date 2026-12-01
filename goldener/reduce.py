@@ -36,9 +36,9 @@ class GoldReductionTool(ABC):
     """
 
     @property
+    @abstractmethod
     def supports_transform(self) -> bool:
         """Whether this reducer can transform new rows using a fitted mapping."""
-        return True
 
     @abstractmethod
     def transform(self, x: torch.Tensor) -> torch.Tensor:
@@ -95,6 +95,11 @@ class GoldTorchModuleReductionTool(GoldReductionTool):
             reducer: The torch Module to use for dimensionality reduction.
         """
         self.reducer = reducer
+
+    @property
+    def supports_transform(self) -> bool:
+        """Whether this reducer can transform new rows using a fitted mapping."""
+        return True
 
     def transform(self, x: torch.Tensor) -> torch.Tensor:
         """Transform the 2D vectors using the fitted dimensionality reduction model.

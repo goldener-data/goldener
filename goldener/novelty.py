@@ -182,11 +182,11 @@ class GoldNearestNeighborNoveltyScoringTool(GoldNoveltyScoringTool):
         if not self.fitted:
             raise ValueError("Fit the novelty scorer before calling score.")
 
-        assert self._reference_bank is not None
         validate_vectorized_input(x, "GoldNoveltyScoringTool")
 
         if x.shape[0] == 0:
             raise ValueError("The novelty query must not be empty.")
+        assert self._reference_bank is not None
         if x.shape[1] != self._reference_bank.shape[1]:
             raise ValueError(
                 "Query feature_dim must match the fitted reference feature_dim."
