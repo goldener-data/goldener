@@ -202,7 +202,8 @@ intermediate results so operations can resume without recomputing completed work
 
 - Subclass `GoldReductionTool` for `transform(x)`; subclass
   `GoldReductionToolWithFit` when also implementing `fit(x)` and `fit_transform(x)`.
-- Call the inherited `_validate_input` for 2D `(num_vectors, feature_dim)` inputs.
+- Call `validate_vectorized_input` directly for 2D `(num_vectors, feature_dim)`
+  inputs and require positive feature width.
   Return transformed tensors with the same row correspondence.
 - When required, detach and move inputs to CPU for NumPy conversion;
   restore the input device and dtype on transformed outputs. Preserve the warning
