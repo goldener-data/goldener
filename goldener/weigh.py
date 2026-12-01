@@ -144,6 +144,30 @@ class GoldDensityWeighingTool(ABC):
         if batch.shape[1] != x.shape[1]:
             raise ValueError("batch must have the same feature width as x.")
 
+    @staticmethod
+    def _validate_scores(scores: object, batch_size: int, tool_name: str) -> None:
+        """Validate the scores a tool got from a user-provided module.
+
+        Args:
+            scores: Value returned by the module.
+            batch_size: Number of query rows scored.
+            tool_name: Tool name used in the error message.
+
+        Raises:
+            ValueError: If `scores` is not a floating tensor shaped
+                `(batch_size,)` with only finite, strictly positive values.
+        """
+        if (
+            not isinstance(scores, torch.Tensor)
+            or scores.shape != (batch_size,)
+            or not scores.is_floating_point()
+            or not bool(torch.isfinite(scores).all() and (scores > 0).all())
+        ):
+            raise ValueError(
+                f"{tool_name} module output must be one positive finite floating "
+                f"score per query row, shaped ({batch_size},)."
+            )
+
     def _resolve_sample_indices(
         self,
         num_references: int,
@@ -443,16 +467,17 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
     as BatchNorm use batch statistics and update their running statistics, so
     scores depend on the batch composition and the module's buffers change. The
     tool does not train the module, move it between devices, or change its
-    train/eval mode. Scoring runs under `torch.no_grad()`. Query rows are cast to
-    the dtype of the module's first floating parameter before the call, when the
-    module has one, and the scores are cast back to the query dtype. Randomness
-    inside the module, such as dropout in train mode, is not captured by this tool.
+    train/eval mode. Scoring runs under `torch.no_grad()`. The query rows are
+    passed to the module as given: the caller aligns the dtype of the module and
+    of the data. Randomness inside the module, such as dropout in train mode, is
+    not captured by this tool.
 
     Attributes:
         module: The trained torch module that computes the scores.
         device: Torch device the query rows are moved to before calling the
-            module. The module must already live on that device. Defaults to CPU;
-            returned scores retain the query tensor's dtype and device.
+            module. The module must already live on that device. Defaults to CPU.
+            Returned scores have the dtype the module returned and the query
+            tensor's device.
     """
 
     def __init__(
@@ -486,8 +511,8 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
                 validated but not used for scoring.
 
         Returns:
-            Scores shaped `(num_vectors,)`, in input row order, with the input
-            tensor's dtype and device.
+            Scores shaped `(num_vectors,)`, in input row order, with the dtype
+            the module returned and the input tensor's device.
 
         Raises:
             ValueError: If `x` is not a finite floating 2D tensor with positive
@@ -518,9 +543,9 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
                 `(batch_size,)`. It is validated but not used.
 
         Returns:
-            Scores shaped `(batch_size,)`, with the query tensor's dtype and
-            device. An empty query batch returns an empty tensor without calling
-            the module.
+            Scores shaped `(batch_size,)`, with the dtype the module returned and
+            the query tensor's device. An empty query batch returns an empty
+            tensor without calling the module.
 
         Raises:
             ValueError: If either input is not a finite floating 2D tensor with
@@ -533,43 +558,10 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
         if len(batch) == 0:
             return batch.new_empty((0,))
 
-        module_dtype = next(
-            (
-                parameter.dtype
-                for parameter in self.module.parameters()
-                if parameter.is_floating_point()
-            ),
-            batch.dtype,
-        )
         with torch.no_grad():
-            scores = self.module(batch.to(device=self.device, dtype=module_dtype))
-        if (
-            not isinstance(scores, torch.Tensor)
-            or scores.shape != (len(batch),)
-            or not scores.is_floating_point()
-            or not self._are_valid_scores(scores)
-        ):
-            raise ValueError(self._invalid_scores_message(len(batch)))
-        scores = scores.detach().to(batch)
-        if not self._are_valid_scores(scores):
-            raise ValueError(
-                f"{self._invalid_scores_message(len(batch))} The scores are not "
-                f"representable as positive finite values in dtype {batch.dtype}."
-            )
-        return scores
-
-    @staticmethod
-    def _are_valid_scores(scores: torch.Tensor) -> bool:
-        """Return whether all scores are finite and strictly positive."""
-        return bool(torch.isfinite(scores).all() and (scores > 0).all())
-
-    @staticmethod
-    def _invalid_scores_message(batch_size: int) -> str:
-        """Return the error message for module scores that break the contract."""
-        return (
-            "Module output must be one positive finite floating score per "
-            f"query row, shaped ({batch_size},)."
-        )
+            scores = self.module(batch.to(self.device))
+        self._validate_scores(scores, len(batch), "GoldTorchModuleDensityWeighingTool")
+        return scores.detach().to(batch.device)
 
 
 class GoldDensityWeigher(GoldDoerWithTable):
