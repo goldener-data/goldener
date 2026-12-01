@@ -212,7 +212,7 @@ intermediate results so operations can resume without recomputing completed work
 ### Clustering tools (`goldener/clusterize.py`)
 
 - Implement `GoldClusteringTool.fit(x, n_clusters)` and `predict(x)`, validating 2D
-  inputs with `_validate_input`. `fit` returns assignments, not the estimator itself;
+  inputs with `validate_vectorized_input`. `fit` returns assignments, not the estimator itself;
   assignments are a 1D tensor with one cluster index per input row.
 - when required the tool converts inputs via detached CPU NumPy arrays, and returns labels with `torch.from_numpy`.
   Do not assume it has the reduction adapter's device/dtype restoration contract.
@@ -221,7 +221,7 @@ intermediate results so operations can resume without recomputing completed work
 
 - Implement `GoldSelectionTool.select(x, k, anchors=None) -> list[int]`. Results are
   row positions in `x`, not selected vectors or original dataset IDs.
-- Use `_validate_input` for 2D inputs and preserve the optional 2D anchors contract
+- Use `validate_vectorized_input` for 2D inputs and preserve the optional 2D anchors contract
   with matching feature width. Preserve each algorithm's bounds and anchor behavior.
 - Reuse `DistanceType`/`distance_func` for configurable distances where applicable.
   Preserve each implementation's seed/generator controls rather than adding global
