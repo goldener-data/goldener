@@ -452,30 +452,38 @@ class TestGoldTorchModuleDensityWeighingTool:
         empty_tool = GoldTorchModuleDensityWeighingTool(Unreachable())
         assert empty_tool.weigh_batch(x, x[:0]).shape == (0,)
 
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
-    def test_queries_are_cast_to_the_module_dtype_and_scores_back(self, dtype):
+    def test_queries_reach_the_module_unchanged_and_scores_keep_its_dtype(self):
         module = torch.nn.Sequential(
             torch.nn.Linear(2, 1), torch.nn.Flatten(0), torch.nn.Softplus()
-        )
-        x = torch.randn(4, 2, dtype=dtype)
+        ).double()
+        x = torch.randn(4, 2, dtype=torch.float64)
 
         scores = GoldTorchModuleDensityWeighingTool(module).weigh(x)
 
-        assert scores.dtype == dtype
-        assert scores.shape == (4,)
+        assert scores.dtype == torch.float64
         with torch.no_grad():
-            expected = module(x.float()).to(dtype)
-        torch.testing.assert_close(scores, expected)
+            torch.testing.assert_close(scores, module(x))
+        # the caller aligns dtypes: a float32 query on a float64 module is the module's error
+        with pytest.raises(RuntimeError):
+            GoldTorchModuleDensityWeighingTool(module).weigh(x.float())
 
-    @pytest.mark.parametrize("value", [1e-10, 1e10], ids=["underflow", "overflow"])
-    def test_rejects_scores_that_leave_the_valid_range_in_the_query_dtype(self, value):
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            torch.zeros(3),
+            torch.full((3,), torch.nan),
+            torch.ones(3, 1),
+            torch.ones(3, dtype=torch.long),
+        ],
+        ids=["zero", "nan", "wrong_shape", "not_floating"],
+    )
+    def test_rejects_scores_that_break_the_output_contract(self, bad):
         class Fixed(torch.nn.Module):
             def forward(self, x):
-                return torch.full((len(x),), value, dtype=torch.float32)
+                return bad
 
-        tool = GoldTorchModuleDensityWeighingTool(Fixed())
-        with pytest.raises(ValueError, match="not representable"):
-            tool.weigh(torch.ones(3, 2, dtype=torch.float16))
+        with pytest.raises(ValueError, match="positive finite floating score"):
+            GoldTorchModuleDensityWeighingTool(Fixed()).weigh(torch.ones(3, 2))
 
     def test_module_only_sees_query_rows_and_keeps_its_mode(self):
         seen = []
