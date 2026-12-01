@@ -133,29 +133,32 @@ gs = GoldSelector(
 
 ## Scoring novel vectors against a reference
 
-Suppose you receive a new batch of product photos labeled “damaged” and need to check the labels before adding
-the photos to your training set. Use previously reviewed photos with the same label as a reference and prioritize
-new photos that look least like those examples.
+New data does not always resemble the data already known by a model or a team. Some samples show situations that
+were never seen before, some come from a shifted distribution, and some are simply mislabeled. Finding them by hand
+in a large batch of new data is slow and error prone.
 
-`GoldNoveltyScorer` compares the new and reviewed photos using their embeddings. If a photo has multiple vectors, retrieving scores by `idx` returns the highest vector score for that photo.
+Goldener can score how novel each new sample is compared to a reference set, such as the training set, previously
+reviewed data, or data known to be correctly annotated. The higher the score, the less the sample resembles the
+reference. These scores can be used to prioritize annotation or review, to detect out-of-distribution data or drift
+in production, or to check annotations by comparing the samples of each label to a reference of the same label.
+
+`GoldNoveltyScorer` compares the new and reference samples using their embeddings. Scores are stored per vector;
+when a sample has multiple vectors, retrieving scores by sample `idx` keeps its highest vector score by default.
 
 ```python
 from goldener import GoldNearestNeighborNoveltyScoringTool, GoldNoveltyScorer
 
-# reviewed_embeddings is a 2D tensor and new_vectors is a PixelTable table,
-# produced with the same embedding model and GoldVectorizer settings.
+# reference_vectors is a 2D tensor and new_vectors is a PixelTable table,
+# both produced with the same embedding model and vectorization settings.
 tool = GoldNearestNeighborNoveltyScoringTool()
-# Fit the tool on a 2D tensor of reviewed embeddings before creating the scorer.
-tool.fit(reviewed_embeddings)
-scorer = GoldNoveltyScorer(
-    table_path="damage_annotation_scores", scorer=tool, chunk=256
-)
+tool.fit(reference_vectors)
+scorer = GoldNoveltyScorer(table_path="my_table_for_novelty", scorer=tool)
 score_table = scorer.score_in_table(new_vectors)
-# Review up to 50 new photos, starting with the most unusual.
-sample_scores = scorer.get_novelty_scores_per_idx(
-    score_table, idx_key="idx", k=50, best=True
+
+# Up to 50 samples, from the most novel to the least novel.
+most_novel = GoldNoveltyScorer.get_novelty_scores_per_idx(
+    score_table, idx_key="idx", k=50
 )
-review_ids = list(sample_scores)
 ```
 
 ## Splitting annotated data in train and validation sets
