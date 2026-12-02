@@ -14,7 +14,7 @@ from pixeltable.catalog import Table
 
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
-    _register_goldener_metadata,
+    _check_goldener_metadata,
     get_expr_from_column_name,
     check_pxt_table_has_primary_key,
     get_input_identity,
@@ -193,7 +193,7 @@ class GoldDoerWithTable(GoldDoer):
 
         check_pxt_table_has_primary_key(existing, {primary_key})
         table = get_valid_table(existing, minimal_schema)
-        _register_goldener_metadata(
+        _check_goldener_metadata(
             table, self.table_path, self.doer_id, entry, set(self.to_keep_schema or {})
         )
         return table

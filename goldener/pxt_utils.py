@@ -437,69 +437,45 @@ def _validate_goldener_entry(
         )
 
 
-def _register_goldener_metadata(
+def _check_goldener_metadata(
     table: Table,
     table_path: str,
     doer_id: str,
     entry: dict[str, str],
     kept_columns: set[str],
 ) -> None:
-    """Validate or add a doer's entry while preserving existing table metadata."""
+    """Check a loaded table's metadata for a doer without modifying the table.
 
-    @retry_loop(tbl=table._tbl_version_path, for_write=True)
-    def register() -> None:
-        handle = table._tbl_version_path.tbl_version
-        if handle is None or handle.is_snapshot:
-            raise ValueError(f"Table at {table_path} must be writable.")
-        version = handle.get()
-        metadata = version.custom_metadata
-        if metadata is None:
-            metadata = {}
-        if not isinstance(metadata, dict):
-            raise ValueError(f"Table at {table_path} must have object custom metadata.")
-        entries = metadata.get("goldener", {})
-        if not isinstance(entries, dict):
-            raise ValueError(f"Table at {table_path} has invalid Goldener metadata.")
+    The doer's entry is stored when its table is created. Reopening a table only
+    validates that stored entry against the requested input and output.
+    """
+    metadata = table.get_metadata()["custom_metadata"] or {}
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Table at {table_path} must have object custom metadata.")
+    entries = metadata.get("goldener", {})
+    if not isinstance(entries, dict):
+        raise ValueError(f"Table at {table_path} has invalid Goldener metadata.")
 
-        output_key = entry["output_key"]
-        other_outputs = {
-            column
-            for key, other in entries.items()
-            if key != doer_id
-            and isinstance(other, dict)
-            and isinstance(column := other.get("output_key"), str)
-        }
-        if kept_columns & other_outputs or output_key in other_outputs:
-            raise ValueError(
-                f"Table at {table_path} has result columns registered to another doer "
-                "that overlap this doer's output or kept columns."
-            )
+    output_key = entry["output_key"]
+    other_outputs = {
+        column
+        for key, other in entries.items()
+        if key != doer_id
+        and isinstance(other, dict)
+        and isinstance(column := other.get("output_key"), str)
+    }
+    if kept_columns & other_outputs or output_key in other_outputs:
+        raise ValueError(
+            f"Table at {table_path} has result columns registered to another doer "
+            "that overlap this doer's output or kept columns."
+        )
 
-        if doer_id in entries:
-            current = entries[doer_id]
-            _validate_goldener_entry(current, entry, table_path, doer_id)
-            if "output_key" in current:
-                return
-            entry_to_store = {**current, "output_key": output_key}
-        else:
-            if output_key in table.columns():
-                output = get_expr_from_column_name(table, output_key)
-                if table.where(output != None).count():  # noqa: E711
-                    raise ValueError(
-                        f"Table at {table_path} has results in {output_key!r} "
-                        "without Goldener metadata for this doer."
-                    )
-            entry_to_store = entry
-
-        # PixelTable 0.5.20 exposes table metadata at creation but has no public
-        # setter. Persist the change as a schema version under its catalog lock.
-        version.schema_version_md.custom_metadata = {
-            **metadata,
-            "goldener": {**entries, doer_id: entry_to_store},
-        }
-        version._create_schema_version()
-
-    register()
+    if doer_id not in entries:
+        raise ValueError(
+            f"Table at {table_path} was created without Goldener metadata for "
+            f"{doer_id}, so its results cannot be reused."
+        )
+    _validate_goldener_entry(entries[doer_id], entry, table_path, doer_id)
 
 
 def _write_goldener_results(

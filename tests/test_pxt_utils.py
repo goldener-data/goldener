@@ -23,7 +23,7 @@ from goldener.pxt_utils import (
     check_pxt_table_has_primary_key,
     get_max_value_in_column,
     count_computed_elements,
-    _register_goldener_metadata,
+    _check_goldener_metadata,
     get_chunk_view,
 )
 
@@ -525,7 +525,7 @@ class TestRegisterGoldenerMetadata:
         )
 
         with pytest.raises(ValueError, match=match):
-            _register_goldener_metadata(
+            _check_goldener_metadata(
                 table,
                 "unit_test.table",
                 "doer-a",
@@ -556,7 +556,7 @@ class TestRegisterGoldenerMetadata:
         )
 
         with pytest.raises(ValueError, match=match):
-            _register_goldener_metadata(
+            _check_goldener_metadata(
                 table,
                 "unit_test.table",
                 "doer-a",
