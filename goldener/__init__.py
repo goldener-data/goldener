@@ -60,6 +60,7 @@ from goldener.select import (
 )
 from goldener.split import GoldSet, GoldSplitter
 from goldener.torch_utils import ResetableTorchIterableDataset
+from goldener.transform import GoldAugmentedDataset
 from goldener.vectorize import (
     Filter2DWithCount,
     FilterLocation,
@@ -87,6 +88,7 @@ __all__ = (
     "GoldTorchEmbeddingToolConfig",
     "GoldMultiModalTorchEmbeddingTool",
     "GoldClusterizedBatchSampler",
+    "GoldAugmentedDataset",
     "GoldNoveltyScoringTool",
     "GoldNearestNeighborNoveltyScoringTool",
     "GoldNoveltyScorer",

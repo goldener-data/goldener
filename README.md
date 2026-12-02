@@ -161,6 +161,37 @@ most_novel = GoldNoveltyScorer.get_novelty_scores_per_idx(
 )
 ```
 
+## Keeping augmentations faithful to the original data
+
+Data augmentation can produce samples that no longer match the original: a crop that removes the object, a colour
+jitter that is too strong, or a generative model that drifts away from its input. These samples add noise to training
+and can silently change what a sample means.
+
+`GoldAugmentedDataset` wraps a dataset and checks each augmented sample in the embedding space. An augmented sample is
+kept when its novelty compared to the non-augmented samples is at most `threshold`. Otherwise the augmentation is
+retried up to `trials` times, then the non-augmented sample is returned. A novelty scoring tool that is not fitted yet is
+fitted on the non-augmented samples of the dataset.
+
+```python
+from goldener import (
+    GoldAugmentedDataset,
+    GoldNearestNeighborNoveltyScoringTool,
+    GoldTorchEmbeddingTool,
+    GoldTorchEmbeddingToolConfig,
+)
+
+# dataset yields {"data": tensor, ...} samples and augment returns the same kind of dictionary.
+augmented = GoldAugmentedDataset(
+    dataset=dataset,
+    embedder=GoldTorchEmbeddingTool(GoldTorchEmbeddingToolConfig(model=model, layers=["layer4"])),
+    scorer=GoldNearestNeighborNoveltyScoringTool(),
+    transform=augment,
+    trials=3,
+    threshold=0.5,
+)
+loader = torch.utils.data.DataLoader(augmented, batch_size=16, shuffle=True)
+```
+
 ## Splitting annotated data in train and validation sets
 
 Goldener can split data between the train and validation sets ensuring that the training set is containing
