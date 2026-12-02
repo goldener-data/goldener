@@ -450,7 +450,8 @@ class TestGoldTorchModuleDensityWeighingTool:
                 raise AssertionError("module must not run on empty batches")
 
         empty_tool = GoldTorchModuleDensityWeighingTool(Unreachable())
-        assert empty_tool.weigh_batch(x, x[:0]).shape == (0,)
+        with pytest.raises(ValueError, match="at least one query row"):
+            empty_tool.weigh_batch(x, x[:0])
 
     def test_queries_reach_the_module_unchanged_and_scores_keep_its_dtype(self):
         module = torch.nn.Sequential(
@@ -466,24 +467,6 @@ class TestGoldTorchModuleDensityWeighingTool:
         # the caller aligns dtypes: a float32 query on a float64 module is the module's error
         with pytest.raises(RuntimeError):
             GoldTorchModuleDensityWeighingTool(module).weigh(x.float())
-
-    @pytest.mark.parametrize(
-        "bad",
-        [
-            torch.zeros(3),
-            torch.full((3,), torch.nan),
-            torch.ones(3, 1),
-            torch.ones(3, dtype=torch.long),
-        ],
-        ids=["zero", "nan", "wrong_shape", "not_floating"],
-    )
-    def test_rejects_scores_that_break_the_output_contract(self, bad):
-        class Fixed(torch.nn.Module):
-            def forward(self, x):
-                return bad
-
-        with pytest.raises(ValueError, match="positive finite floating score"):
-            GoldTorchModuleDensityWeighingTool(Fixed()).weigh(torch.ones(3, 2))
 
     def test_module_only_sees_query_rows_and_keeps_its_mode(self):
         seen = []
@@ -520,14 +503,14 @@ class TestGoldTorchModuleDensityWeighingTool:
     @pytest.mark.parametrize(
         "output,match",
         [
-            (torch.tensor([1.0, 2.0]), "positive finite floating score"),
-            (torch.tensor([[1.0], [2.0], [3.0]]), "positive finite floating score"),
-            (torch.tensor([1, 2, 3]), "positive finite floating score"),
-            (torch.tensor([1.0, float("nan"), 3.0]), "positive finite floating score"),
-            (torch.tensor([1.0, float("inf"), 3.0]), "positive finite floating score"),
-            (torch.tensor([1.0, 0.0, 3.0]), "positive finite floating score"),
-            (torch.tensor([1.0, -1.0, 3.0]), "positive finite floating score"),
-            ([1.0, 2.0, 3.0], "positive finite floating score"),
+            (torch.tensor([1.0, 2.0]), "one score per query row"),
+            (torch.tensor([[1.0], [2.0], [3.0]]), "one score per query row"),
+            (torch.tensor([1, 2, 3]), "finite floating point values"),
+            (torch.tensor([1.0, float("nan"), 3.0]), "finite floating point values"),
+            (torch.tensor([1.0, float("inf"), 3.0]), "finite floating point values"),
+            (torch.tensor([1.0, 0.0, 3.0]), "strictly positive"),
+            (torch.tensor([1.0, -1.0, 3.0]), "strictly positive"),
+            ([1.0, 2.0, 3.0], "one score per query row"),
         ],
         ids=[
             "wrong-count",
