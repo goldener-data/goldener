@@ -257,49 +257,36 @@ def test_result_table_validates_input_and_resumes(
 @pytest.mark.parametrize(
     "first_type", [GoldDescriptor, GoldVectorizer], ids=lambda cls: cls.__name__
 )
-def test_doers_share_result_table_and_preserve_metadata(result_table_path, first_type):
-    table = pxt.create_table(
-        result_table_path,
-        schema={"idx": pxt.Required[pxt.Int], "idx_vector": pxt.Required[pxt.Int]},
-        primary_key="idx_vector",
-        custom_metadata={
-            "project": "test",
-            "goldener": {"other": {"input_id": "other"}},
-        },
-    )
-    descriptor = _table_doer(GoldDescriptor)(vectorizer=GoldTensorVectorizationTool())
-    vectorizer = _table_doer(GoldVectorizer)(data_key="data")
-    stages = [
-        (descriptor, descriptor.description_key),
-        (vectorizer, vectorizer.vectorized_key),
-    ]
-    if first_type is GoldVectorizer:
-        stages.reverse()
-
-    sources = [
+def test_result_table_refuses_a_second_doer_type(result_table_path, first_type):
+    first_source, second_source = [
         pxt.create_table(
             f"unit_test.source_{value}",
             source=[{"idx": 0, "data": np.full((2, 2, 2), value, dtype=np.float32)}],
         )
         for value in (1, 2)
     ]
-    for (doer, _), source in zip(stages, sources):
-        assert _run_result_doer(doer, source)._id == table._id
+    first_doer = _shared_result_doer(first_type)
+    second_type = GoldVectorizer if first_type is GoldDescriptor else GoldDescriptor
+    second_doer = _shared_result_doer(second_type)
 
-    metadata = pxt.get_table(result_table_path).get_metadata()["custom_metadata"]
-    assert metadata["project"] == "test"
-    assert metadata["goldener"]["other"] == {"input_id": "other"}
-    rows = list(table.collect())
-    assert len({row["idx_vector"] for row in rows}) == len(rows) == 8
-    for value, ((doer, column), source) in enumerate(zip(stages, sources), start=1):
-        entry = metadata["goldener"][doer.doer_id]
-        assert entry["input_id"] == f"{source._id}_{source.get_metadata()['version']}"
-        assert entry["output_key"] == column
-        dataset = _run_result_doer(doer, source, as_dataset=True)
-        assert len(dataset) == 4
-        assert all(np.array_equal(row[column], np.full(2, value)) for row in dataset)
+    table = _run_result_doer(first_doer, first_source)
+    metadata = table.get_metadata()["custom_metadata"]["goldener"]
+    assert set(metadata) == {first_doer.doer_id}
 
-    assert table.count() == 8
+    with pytest.raises(ValueError, match="created without Goldener metadata"):
+        _run_result_doer(second_doer, second_source)
+    assert set(table.get_metadata()["custom_metadata"]["goldener"]) == {
+        first_doer.doer_id
+    }
+    assert (
+        _run_result_doer(_shared_result_doer(first_type), first_source)._id == table._id
+    )
+
+
+def _shared_result_doer(doer_type):
+    if doer_type is GoldDescriptor:
+        return _table_doer(GoldDescriptor)(vectorizer=GoldTensorVectorizationTool())
+    return _table_doer(GoldVectorizer)(data_key="data")
 
 
 def test_table_doer_merges_reserved_keys_with_schema():
