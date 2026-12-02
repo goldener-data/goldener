@@ -15,7 +15,7 @@ from goldener.organize import (
     ExhaustedClusterStrategy,
     get_indices_per_cluster_for_subset,
 )
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.torch_utils import UniqueDataset, collate_keeping_sequences_as_sequences
 from goldener.vectorize import GoldVectorizer, GoldTensorVectorizationTool
 
 
@@ -214,36 +214,45 @@ class TestGoldClusterizedBatchSampler:
         shuffled_again_indices = [idx for batch in batch_sampler for idx in batch]
         assert shuffled_indices != shuffled_again_indices
 
-    def test_with_descriptor_and_vectorizer(self, descriptor, vectorizer, clusterizer):
-        dataset = DummyDataset(
-            [
-                {
-                    "data": torch.rand(
-                        4,
-                        1,
-                    ),
-                    "idx": idx,
-                }
-                for idx in range(20)
-            ]
+    @pytest.mark.parametrize(
+        "use_descriptor",
+        [
+            pytest.param(True, id="descriptor"),
+            pytest.param(False, id="vectorizer-only"),
+        ],
+    )
+    def test_with_preprocessing(
+        self, descriptor, vectorizer, clusterizer, use_descriptor
+    ):
+        subset = Subset(
+            DummyDataset([{"data": torch.rand(4, 1), "idx": idx} for idx in range(40)]),
+            range(0, 40, 2),
         )
-        batch_sampler = GoldClusterizedBatchSampler(
-            dataset=dataset,
-            clusterizer=clusterizer,
-            batch_size=5,
-            descriptor=descriptor,
-            vectorizer=vectorizer,
-            force_same_size=True,
-            shuffle=False,
-            generator=None,
-        )
-        not_shuffled_batches = [batch for batch in batch_sampler]
-        assert len(not_shuffled_batches) == 4
-        for batch in not_shuffled_batches:
-            assert len(batch) == 5
+        if not use_descriptor:
+            vectorizer.data_key = "data"
+        kwargs = {
+            "clusterizer": clusterizer,
+            "batch_size": 5,
+            "descriptor": descriptor if use_descriptor else None,
+            "vectorizer": vectorizer,
+            "force_same_size": True,
+            "shuffle": False,
+        }
 
-        not_shuffled_indices = [idx for batch in not_shuffled_batches for idx in batch]
-        assert not_shuffled_indices == list(range(20))
+        with pytest.raises(ValueError, match="Wrap dataset inputs in UniqueDataset"):
+            GoldClusterizedBatchSampler(dataset=subset, **kwargs)
+
+        sampler = GoldClusterizedBatchSampler(
+            dataset=UniqueDataset(subset, "training-subset"), **kwargs
+        )
+        first_stage = descriptor if use_descriptor else vectorizer
+        metadata = pxt.get_table(first_stage.table_path).get_metadata()[
+            "custom_metadata"
+        ]
+        assert (
+            metadata["goldener"][first_stage.doer_id]["input_id"] == "training-subset"
+        )
+        assert list(sampler) == [list(range(i, i + 5)) for i in range(0, 20, 5)]
 
     def test_force_set_size_failure(self):
         table_path = "unit_test.clusterizer_batcher"

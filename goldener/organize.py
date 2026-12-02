@@ -17,7 +17,7 @@ from torch.utils.data import Dataset, Sampler, Subset
 from torch import Generator
 from goldener.describe import GoldDescriptor
 from goldener.clusterize import GoldClusterizer
-from goldener.torch_utils import shuffle_list
+from goldener.torch_utils import UniqueDataset, shuffle_list
 from goldener.utils import validate_positive_integer
 from goldener.vectorize import GoldVectorizer
 
@@ -106,7 +106,7 @@ class GoldClusterizedBatchSampler(Sampler):
 
     def __init__(
         self,
-        dataset: Dataset,
+        dataset: Dataset | UniqueDataset,
         batch_size: int,
         clusterizer: GoldClusterizer,
         n_clusters: int | None = None,
@@ -120,7 +120,10 @@ class GoldClusterizedBatchSampler(Sampler):
         """Initialize the batch sampler based on clustering results.
 
         Args:
-            dataset: dataset to sample from.
+            dataset: PyTorch dataset to sample from. Wrap it in `UniqueDataset`
+                with a stable ID when using a descriptor or vectorizer. Pass the
+                underlying dataset to the DataLoader. For a `Subset`, each
+                sample's `idx` must refer to its position in the base dataset.
             batch_size: batch size specifying the size of each batch. Fix the number of clusters if
                 n_clusters is None.
             clusterizer: clusterizer to cluster the data into clusters.
@@ -138,6 +141,11 @@ class GoldClusterizedBatchSampler(Sampler):
             generator: optional generator to manage the random shuffling.
                 If None, a new generator will be created with a random seed.
             strategy: strategy to apply when a cluster is exhausted. See ExhaustedClusterStrategy for more details.
+
+        Raises:
+            ValueError: If preprocessing receives an unwrapped dataset or the
+                input conflicts with result table metadata, if clustering returns
+                no samples, or if cluster sizes differ with `force_same_size=True`.
         """
         self.shuffle = shuffle
         self.generator = generator
@@ -147,14 +155,23 @@ class GoldClusterizedBatchSampler(Sampler):
 
         # clusterize the dataset
         logger.info("Computing the clusters for the GoldClusterizedBatchSampler")
-        description = (
-            dataset if descriptor is None else descriptor.describe_in_table(dataset)
-        )
-        vectorized = (
-            description
-            if vectorizer is None
-            else vectorizer.vectorize_in_table(description)
-        )
+        samples = dataset.dataset if isinstance(dataset, UniqueDataset) else dataset
+        if isinstance(dataset, UniqueDataset):
+            source = (
+                descriptor.describe_in_table(dataset)
+                if descriptor is not None
+                else dataset
+            )
+            if vectorizer is not None:
+                source = vectorizer.vectorize_in_table(source)
+            vectorized = samples if isinstance(source, UniqueDataset) else source
+        elif descriptor is not None or vectorizer is not None:
+            raise ValueError(
+                "Wrap dataset inputs in UniqueDataset with a stable identifier "
+                "when using a descriptor or vectorizer."
+            )
+        else:
+            vectorized = samples
         if n_clusters is None:
             n_clusters = batch_size
         clusterized = clusterizer.cluster_in_table(vectorized, n_clusters)
@@ -172,10 +189,10 @@ class GoldClusterizedBatchSampler(Sampler):
             )
             for cluster_idx in range(n_clusters)
         }
-        if isinstance(dataset, Subset):
+        if isinstance(samples, Subset):
             indices_per_cluster = get_indices_per_cluster_for_subset(
                 indices_per_cluster,
-                dataset.indices,
+                samples.indices,
             )
 
         self._indices_per_cluster = {

@@ -24,6 +24,7 @@ from goldener.pxt_utils import (
     check_pxt_table_has_primary_key,
     get_max_value_in_column,
     count_computed_elements,
+    _check_goldener_metadata,
     get_chunk_view,
     validate_vector_column,
 )
@@ -536,6 +537,88 @@ class TestGetMaxValueInColumn:
             get_max_value_in_column(table, col_expr)
 
         pxt.drop_dir("test_max_value", force=True)
+
+
+class TestRegisterGoldenerMetadata:
+    def setup_method(self):
+        pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
+        pxt.drop_dir("unit_test", force=True)
+
+    @pytest.mark.parametrize(
+        ("custom_metadata", "match"),
+        [
+            pytest.param(
+                {"goldener": []}, "invalid Goldener metadata", id="invalid-namespace"
+            ),
+            pytest.param(
+                {"goldener": {"doer-a": None}},
+                "invalid metadata for",
+                id="invalid-entry",
+            ),
+            pytest.param(
+                {"goldener": {"doer-a": {"input_id": None, "input_type": "Dataset"}}},
+                "has no stored input identifier",
+                id="missing-input-id",
+            ),
+            pytest.param(
+                {"goldener": {"doer-a": {"input_id": "dataset-a", "input_type": None}}},
+                "has no stored input type",
+                id="missing-input-type",
+            ),
+        ],
+    )
+    def test_rejects_invalid_entry(self, custom_metadata, match):
+        table = pxt.create_table(
+            "unit_test.table", schema={"idx": pxt.Int}, custom_metadata=custom_metadata
+        )
+
+        with pytest.raises(ValueError, match=match):
+            _check_goldener_metadata(
+                table,
+                "unit_test.table",
+                "doer-a",
+                {
+                    "input_id": "dataset-a",
+                    "input_type": "Dataset",
+                    "output_key": "result",
+                },
+                set(),
+            )
+
+    @pytest.mark.parametrize(
+        ("metadata", "match"),
+        [
+            pytest.param(None, "without Goldener metadata", id="unregistered-results"),
+            pytest.param(
+                {"goldener": {"other-doer": {"output_key": "result"}}},
+                "registered to another doer",
+                id="registered-results",
+            ),
+        ],
+    )
+    def test_rejects_claiming_an_existing_results_column(self, metadata, match):
+        table = pxt.create_table(
+            "unit_test.table",
+            source=[{"idx": 0, "result": 1}],
+            custom_metadata=metadata,
+        )
+
+        with pytest.raises(ValueError, match=match):
+            _check_goldener_metadata(
+                table,
+                "unit_test.table",
+                "doer-a",
+                {
+                    "input_id": "dataset-a",
+                    "input_type": "Dataset",
+                    "output_key": "result",
+                },
+                set(),
+            )
+        assert table.get_metadata()["custom_metadata"] == metadata
 
 
 class TestCountComputedElements:

@@ -1,9 +1,26 @@
+"""Shared configuration and persistence for Goldener data orchestration.
+
+`GoldDoer` defines lifecycle settings and a stable type identifier.
+`GoldDoerWithTable` also validates column names and prepares PixelTable
+result tables for persisted operations.
+"""
+
 from collections import defaultdict
 from typing import Callable
+from uuid import NAMESPACE_URL, uuid5
 
 import pixeltable as pxt
+from pixeltable.catalog import Table
 
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.pxt_utils import (
+    GoldPxtTorchDataset,
+    _check_goldener_metadata,
+    get_expr_from_column_name,
+    check_pxt_table_has_primary_key,
+    get_input_identity,
+    get_valid_table,
+)
+from goldener.torch_utils import UniqueDataset, collate_keeping_sequences_as_sequences
 
 
 class GoldDoer:
@@ -13,6 +30,7 @@ class GoldDoer:
         This is the base class for features instantiating data orchestration.
 
     Attributes:
+        doer_id: Stable identifier of the doer type, used in intermediate table metadata.
         allow_existing: Whether to allow using existing tables. Defaults to True.
         drop_table: Whether to drop intermediate tables. Defaults to False.
         max_batches: Optional maximum number of batches to process.
@@ -31,9 +49,17 @@ class GoldDoer:
             drop_table: Whether to drop intermediate tables. Defaults to False.
             max_batches: Optional maximum number of batches to process.
         """
+        self._doer_id = str(
+            uuid5(NAMESPACE_URL, f"{type(self).__module__}.{type(self).__qualname__}")
+        )
         self.allow_existing = allow_existing
         self.drop_table = drop_table
         self.max_batches = max_batches
+
+    @property
+    def doer_id(self) -> str:
+        """Return the stable identifier used in intermediate table metadata."""
+        return self._doer_id
 
 
 class GoldDoerWithTable(GoldDoer):
@@ -50,6 +76,7 @@ class GoldDoerWithTable(GoldDoer):
 
     Attributes:
         table_path: Path to the PixelTable table where results are stored.
+        doer_id: Stable identifier of the doer type, used in intermediate table metadata.
         allow_existing: Whether to allow using existing tables. Defaults to True.
         drop_table: Whether to drop intermediate tables. Defaults to False.
         max_batches: Optional maximum number of batches to process.
@@ -132,6 +159,60 @@ class GoldDoerWithTable(GoldDoer):
         self.table_path = table_path
         self.label_key = label_key
         self._validate_column_names()
+
+    def _get_result_table(
+        self, source: UniqueDataset | Table, primary_key: str, output_key: str
+    ) -> Table:
+        """Open a compatible result table and register or validate this doer."""
+        input_id, input_type = get_input_identity(source)
+        minimal_schema = self._MINIMAL_SCHEMA | (self.to_keep_schema or {})
+        if primary_key == "idx_vector":
+            minimal_schema["idx_vector"] = pxt.Required[pxt.Int]
+        entry = {
+            "input_id": input_id,
+            "input_type": input_type,
+            "output_key": output_key,
+        }
+        existing = pxt.get_table(self.table_path, if_not_exists="ignore")
+        if existing is None:
+            return get_valid_table(
+                self.table_path,
+                minimal_schema,
+                primary_key=primary_key,
+                custom_metadata={"goldener": {self.doer_id: entry}},
+            )
+
+        if not self.allow_existing:
+            raise ValueError(
+                f"Table at path {self.table_path} already exists and "
+                "allow_existing is set to False."
+            )
+
+        if isinstance(source, Table) and source._id == existing._id:
+            raise ValueError("The input and result table must be different tables.")
+
+        check_pxt_table_has_primary_key(existing, {primary_key})
+        table = get_valid_table(existing, minimal_schema)
+        _check_goldener_metadata(
+            table, self.table_path, self.doer_id, entry, set(self.to_keep_schema or {})
+        )
+        return table
+
+    def _result_dataset(self, table: Table, output_key: str) -> GoldPxtTorchDataset:
+        """Convert the result table to a dataset containing this doer's rows."""
+        output = get_expr_from_column_name(table, output_key)
+        rows = table.where(output != None)  # noqa: E711
+        metadata = table.get_metadata()["custom_metadata"]
+        if len(metadata["goldener"]) == 1 and rows.count() == table.count():
+            return GoldPxtTorchDataset(table, keep_cache=True)
+        columns = list(self._MINIMAL_SCHEMA)
+        if "idx_vector" in table.columns() and "idx_vector" not in columns:
+            columns.append("idx_vector")
+        columns.extend((output_key, *(self.to_keep_schema or {})))
+        return GoldPxtTorchDataset(
+            rows.select(*(get_expr_from_column_name(table, key) for key in columns)),
+            keep_cache=True,
+        )
 
     def _key_attributes(self) -> dict[str, str]:
         """Return string attributes whose names contain `key`.

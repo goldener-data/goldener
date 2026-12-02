@@ -27,7 +27,10 @@ from goldener.pxt_utils import (
     GoldPxtTorchDataset,
 )
 from goldener.select import GoldSelector
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.torch_utils import (
+    UniqueDataset,
+    collate_keeping_sequences_as_sequences,
+)
 from goldener.utils import (
     check_sampling_size,
     check_all_same_type,
@@ -99,8 +102,11 @@ class GoldSplitter(GoldDoer):
     """Split a dataset into multiple sets based on embeddings.
 
     The GoldSplitter leverages a GoldDescriptor to compute embeddings from the dataset,
-    a GoldVectorizer to vectorize these embeddings, a GoldClusterizer to cluster them and a GoldSelector to select samples
-    for each set based on specified ratios.
+    a GoldVectorizer to vectorize these embeddings, a GoldClusterizer to cluster
+    them and a GoldSelector to assign samples to sets. Description, vectorization
+    and clustering are optional. PyTorch inputs use `UniqueDataset` when
+    description or vectorization is configured. PixelTable inputs and datasets
+    with precomputed vectors can be passed to the appropriate first stage.
 
     The splitting can operate in a sequential (single-process) mode or a
     distributed mode (not implemented).
@@ -122,7 +128,8 @@ class GoldSplitter(GoldDoer):
         in_described_table: Whether to return the splitting in the described table or the selected table.
         allow_existing: Whether to allow existing tables in all components.
         drop_table: Whether to drop intermediate tables. Defaults to False.
-        max_batches: Optional maximum number of batches to process in both descriptor and selector. Useful for testing on a small subset of the dataset.
+        max_batches: Optional batch limit forwarded to the first configured description,
+            vectorization or selection stage.
     """
 
     def __init__(
@@ -366,31 +373,26 @@ class GoldSplitter(GoldDoer):
 
     def split_in_dataset(
         self,
-        to_split: Dataset | Table,
+        to_split: Dataset | UniqueDataset | Table,
     ) -> GoldPxtTorchDataset:
-        """Split the dataset into multiple sets in a PixelTable table.
+        """Return the sample assignments from `split_in_table` as a PyTorch dataset.
 
-        The dataset is first described using the gold descriptor (computes embeddings), and then samples are selected
-        for each set based on the specified ratios after vectorization.
-
-        At least 2 sets are required to split the data. Every sample
-        will be associated with exactly one set using a GoldSelector. The last set is filled with any remaining elements.
-        Every set is at least associated with at least 1 points (the ratio might not be fully matched for small data regimes).
-
-        This method is idempotent (i.e. failure proof), meaning that if it is called
-        multiple times on the same dataset or table, it will not duplicate or recompute the splitting decisions
-        already present in the PixelTable table.
+        If `drop_table` is True, the stage tables are dropped once the dataset
+        has been materialized.
 
         Args:
-            to_split: Dataset or Table to be split. If a Dataset is provided, each item should be a
-            dictionary with at least the key specified by descriptor `data_key` after applying the collate_fn.
-            If a Table is provided,
-            it should contain both 'idx' and `data_key` column for the descriptor.
+            to_split: PixelTable table or PyTorch dataset to split. Wrap the dataset
+                in `UniqueDataset` with a stable ID when a descriptor or vectorizer
+                is configured. The input must provide the data columns required by
+                the first stage and a table input must include `idx`.
 
         Returns:
             A GoldPxtTorchDataset dataset containing at least the set assignation in the `selection_key` column. Then
             the other columns are either from the described table (if `in_described_table` is True)
             or from the selected table (if `in_described_table` is False).
+
+        Raises:
+            ValueError: If input validation or splitting fails in `split_in_table`.
         """
         split_table = self.split_in_table(to_split)
 
@@ -400,27 +402,19 @@ class GoldSplitter(GoldDoer):
 
         return split_dataset
 
-    def split_in_table(self, to_split: Dataset | Table) -> Table:
-        """Split the dataset into multiple sets in a PixelTable table.
+    def split_in_table(self, to_split: Dataset | UniqueDataset | Table) -> Table:
+        """Assign samples to named sets and return the PixelTable result.
 
-        The dataset is first described using the gold descriptor (computes embeddings), and then samples are selected
-        for each set based on the specified ratios after vectorization.
-
-        At least 2 sets are required to split the data. Every sample
-        will be associated with exactly one set using a GoldSelector. The last set is filled with any remaining elements.
-        Every set is at least associated with at least 1 points (the ratio might not be fully matched for small data regimes).
-
-        This method is idempotent (i.e. failure proof), meaning that if it is called
-        multiple times on the same dataset or table, it will not duplicate or recompute the splitting decisions
-        already present in the PixelTable table.
-
-        See describe_in_table, vectorize_in_table, and select_in_table for more details on each step.
+        The configured description, vectorization and clustering stages run in
+        that order before selection. The selector fills sets in order and assigns
+        remaining samples to the last set. Repeated calls can reuse persisted
+        results when `allow_existing` is True.
 
         Args:
-            to_split: Dataset or Table to be split. If a Dataset is provided, each item should be a
-            dictionary with at least the key specified by descriptor `data_key` after applying the collate_fn.
-            If a Table is provided,
-            it should contain both 'idx' and `data_key` column for the descriptor.
+            to_split: PixelTable table or PyTorch dataset to split. Wrap the dataset
+                in `UniqueDataset` with a stable ID when a descriptor or vectorizer
+                is configured. The input must provide the data columns required by
+                the first stage and a table input must include `idx`.
 
         Returns:
             A PixelTable Table containing at least the set assignation in the `selection_key` column. Then
@@ -428,20 +422,30 @@ class GoldSplitter(GoldDoer):
             or from the selected table (if `in_described_table` is False).
 
         Raises:
-            ValueError: If any set results in zero samples due to its ratio, if label_key is not found,
-            or if label stratification results in zero samples for any label in a set.
+            ValueError: If a descriptor or vectorizer receives an unwrapped dataset,
+                if the input conflicts with result table metadata, or if the sample
+                counts or label populations cannot satisfy the requested split.
         """
-        description = (
-            self.descriptor.describe_in_table(to_split)
-            if self.descriptor is not None
-            else to_split
-        )
-
-        vectorized = (
-            self.vectorizer.vectorize_in_table(description)
-            if self.vectorizer is not None
-            else description
-        )
+        description: Dataset | UniqueDataset | Table
+        if isinstance(to_split, (UniqueDataset, Table)):
+            description = (
+                self.descriptor.describe_in_table(to_split)
+                if self.descriptor is not None
+                else to_split
+            )
+            source = (
+                self.vectorizer.vectorize_in_table(description)
+                if self.vectorizer is not None
+                else description
+            )
+            vectorized = source.dataset if isinstance(source, UniqueDataset) else source
+        elif self.descriptor is not None or self.vectorizer is not None:
+            raise ValueError(
+                "Wrap dataset inputs in UniqueDataset with a stable identifier "
+                "when using a descriptor or vectorizer."
+            )
+        else:
+            description = vectorized = to_split
 
         clusterized = None
         if self.clustering_enable:

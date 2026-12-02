@@ -16,7 +16,7 @@ from typing import Callable, Any
 import torch
 
 import pixeltable as pxt
-from pixeltable import Error, Query
+from pixeltable import Query
 from pixeltable.catalog import Table
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
@@ -28,14 +28,13 @@ from goldener.pxt_utils import (
     count_computed_elements,
     get_expr_from_column_name,
     get_sample_row_from_idx,
-    get_valid_table,
     make_batch_ready_for_table,
-    check_pxt_table_has_primary_key,
-    get_max_value_in_column,
+    _write_goldener_results,
 )
 from goldener.torch_utils import (
     collate_keeping_sequences_as_sequences,
     get_dataset_sample_dict,
+    UniqueDataset,
 )
 from goldener.utils import validate_positive_integer, filter_batch_from_indices
 from goldener.vectorize import (
@@ -49,7 +48,7 @@ logger = getLogger(__name__)
 class GoldDescriptor(GoldDoerWithTable):
     """Compute embeddings from dataset samples using a pretrained model.
 
-    The GoldDescriptor processes a dataset or PixelTable table to compute embeddings using a
+    The GoldDescriptor processes a `UniqueDataset` or PixelTable table to compute embeddings using a
     `GoldEmbeddingTool`. The computed embeddings are stored in a local PixelTable table
     (specified by `table_path`) so that the description process is idempotent: calling the
     same operation multiple times will not duplicate or recompute embeddings that are already
@@ -58,12 +57,12 @@ class GoldDescriptor(GoldDoerWithTable):
     Assuming all the data will not fit in memory, the dataset is processed in batches.
     All torch tensors will be converted to numpy arrays before saving.
 
-    The description can operate in a sequential (single-process) mode or a
-    distributed mode (not implemented). The table schema is created/validated automatically and will include
-    minimal indexing columns (`idx`) required to link descriptions back to
-    their originating samples.
+    The table schema includes `idx` to link descriptions to their source samples.
+    When a vectorizer is configured, `idx_vector` identifies each stored vector.
+    Distributed processing is unsupported.
 
     Attributes:
+        doer_id: Stable identifier of this doer type in result table metadata.
         table_path: Path to the PixelTable table where descriptions will be saved locally.
         embedder: GoldEmbeddingTool instance for embedding the data.
         vectorizer: Optional GoldTensorVectorizationTool to further vectorize the computed embeddings
@@ -128,7 +127,7 @@ class GoldDescriptor(GoldDoerWithTable):
         device: torch.device | None = None,
         max_batches: int | None = None,
         estimation_time_batch_count: int = 2,
-    ):
+    ) -> None:
         """Initialize the GoldDescriptor.
 
         Args:
@@ -229,7 +228,7 @@ class GoldDescriptor(GoldDoerWithTable):
 
     def describe_in_dataset(
         self,
-        to_describe: Dataset | Table,
+        to_describe: UniqueDataset | Table,
         restrict_to: set[int] | None = None,
     ) -> GoldPxtTorchDataset:
         """Compute embeddings from samples and return results as a GoldPxtTorchDataset.
@@ -241,19 +240,21 @@ class GoldDescriptor(GoldDoerWithTable):
         This is a convenience wrapper that runs `describe_in_table` to populate
         (or resume populating) the PixelTable table, then wraps the table into a
         `GoldPxtTorchDataset` for downstream consumption. If `drop_table` is True,
-        the table will be removed after the dataset is created.
+        the entire table will be removed after the dataset is created. If the
+        table is shared, the dataset contains only rows with this doer's results.
 
         Args:
-            to_describe: Dataset or Table to be described. If a Dataset is provided, each item should be a
-                dictionary with at least the key specified by `data_key` after applying the collate_fn.
-                If a Table is provided,
-                it should contain both 'idx' and `data_key` columns.
+            to_describe: A `UniqueDataset` with a stable caller-supplied ID, or a
+                PixelTable table with `idx` and `data_key` columns. After collation,
+                dataset batches must contain the input at `data_key`.
             restrict_to: Optional set of sample indices (`idx`) to restrict the
-                description to. If provided, only the selected samples will be described.
+                description to. This restricts new computation. Results from previous calls are retained.
 
         Returns:
-            A GoldPxtTorchDataset containing at least the computed embeddings in the `description_key` key
-                and an `idx` key as well.
+            Dataset containing `description_key` and the source sample's `idx`.
+                With a vectorizer, `idx_vector` identifies each output vector.
+        Raises:
+            ValueError: If input or table validation fails in `describe_in_table`.
         """
 
         description_table = self.describe_in_table(
@@ -261,7 +262,9 @@ class GoldDescriptor(GoldDoerWithTable):
             restrict_to=restrict_to,
         )
 
-        description_dataset = GoldPxtTorchDataset(description_table, keep_cache=True)
+        description_dataset = self._result_dataset(
+            description_table, self.description_key
+        )
 
         if self.drop_table:
             pxt.drop_table(description_table)
@@ -270,7 +273,7 @@ class GoldDescriptor(GoldDoerWithTable):
 
     def describe_in_table(
         self,
-        to_describe: Dataset | Table,
+        to_describe: UniqueDataset | Table,
         restrict_to: set[int] | None = None,
     ) -> Table:
         """Compute embeddings from samples and store results in a PixelTable table.
@@ -279,86 +282,75 @@ class GoldDescriptor(GoldDoerWithTable):
         and stores them in a PixelTable table specified by `table_path`. The computed embeddings
         will be stored in the column specified by `description_key`.
 
-        This method is idempotent (i.e., failure proof), meaning that if it is called
-        multiple times on the same dataset or table, it will not duplicate or recompute the descriptions
-        already present in the PixelTable table.
+        Repeated calls with the same input reuse completed samples. Different doer types can share a
+        result table when their primary keys and retained columns are compatible
+        and they use separate output columns. Table inputs are matched by table ID
+        across versions. Use a fresh result table if processed input rows change.
 
         Args:
-            to_describe: Dataset or Table to be described. If a Dataset is provided, each item should be a
-                dictionary with at least the key specified by `data_key` after applying the collate_fn.
-                If a Table is provided,
-                it should contain both 'idx' and `data_key` columns.
+            to_describe: A `UniqueDataset` with a stable caller-supplied ID, or a
+                PixelTable table with `idx` and `data_key` columns. After collation,
+                dataset batches must contain the input at `data_key`.
             restrict_to: Optional set of sample indices (`idx`) to restrict the
-                description to. If provided, only the selected samples will be described.
+                description to. This restricts new computation. Results from previous calls are retained.
 
         Returns:
-            A PixelTable Table containing at least the computed embeddings in the `description_key` column
-                and an `idx` column as well.
+            Result table with embeddings in `description_key` and source sample
+                IDs in `idx`. With a vectorizer, `idx_vector` identifies each
+                output vector. The metadata records the doer and input.
+                In a shared table, this doer's results have a non-null
+                `description_key`.
 
         Raises:
             ValueError: If `allow_existing` is False and the table at `table_path` already exists,
-                or if an existing description table does not have the expected primary key.
+                if an existing description table does not have the expected primary key, or if
+                input validation or result-table schema or metadata validation fails.
         """
-        # If the computation was already started or already done, we resume from there
-        logger.info(f"Loading the existing description table from {self.table_path}")
-        try:
-            old_description_table = pxt.get_table(
-                self.table_path,
-                if_not_exists="ignore",
-            )
-        except Error:
-            logger.info(f"No existing description table from {self.table_path}")
-            old_description_table = None
+        primary_key = "idx" if self.vectorizer is None else "idx_vector"
+        description_table = self._get_result_table(
+            to_describe, primary_key, self.description_key
+        )
+        input_data = (
+            to_describe.dataset
+            if isinstance(to_describe, UniqueDataset)
+            else to_describe
+        )
 
-        # description table are expected to have a primary key allowing to idempotent updates
-        if old_description_table is not None:
-            primary_key = "idx" if self.vectorizer is None else "idx_vector"
-            check_pxt_table_has_primary_key(old_description_table, set([primary_key]))
-
-        if not self.allow_existing and old_description_table is not None:
-            raise ValueError(
-                f"Table at path {self.table_path} already exists and "
-                "allow_existing is set to False."
-            )
-
-        # get the table and dataset to execute the description pipeline
         to_describe_dataset: GoldPxtTorchDataset | Dataset
-        if isinstance(to_describe, Table):
-            description_table = self._description_table_from_table(
-                to_describe, old_description_table
-            )
+        if isinstance(input_data, Table):
+            self._init_description_column_from_table(input_data, description_table)
 
-            if description_table.count() > 0 and "idx" in to_describe.columns():
-                source_for_indices: Table | Query = to_describe
+            if description_table.count() > 0 and "idx" in input_data.columns():
+                source_for_indices: Table | Query = input_data
                 if restrict_to is not None:
-                    source_for_indices = to_describe.where(
-                        to_describe.idx.isin(restrict_to)
+                    source_for_indices = input_data.where(
+                        input_data.idx.isin(restrict_to)
                     )
                 to_describe_indices = {
                     row["idx"]
-                    for row in source_for_indices.select(to_describe.idx).collect()
+                    for row in source_for_indices.select(input_data.idx).collect()
                 }
-                already_described = set(
-                    [
-                        row["idx"]
-                        for row in description_table.select(
-                            description_table.idx
-                        ).collect()
-                    ]
+                output = get_expr_from_column_name(
+                    description_table, self.description_key
                 )
+                already_described = {
+                    row["idx"]
+                    for row in description_table.where(output != None)  # noqa: E711
+                    .select(description_table.idx)
+                    .distinct()
+                    .collect()
+                }
                 if not to_describe_indices.difference(already_described):
                     logger.info(
                         f"Description table already fully filled out from {self.table_path}"
                     )
                     return description_table
 
-            to_describe_dataset = GoldPxtTorchDataset(to_describe)
+            to_describe_dataset = GoldPxtTorchDataset(input_data)
 
         else:
-            to_describe_dataset = to_describe
-            description_table = self._description_table_from_dataset(
-                to_describe_dataset, old_description_table
-            )
+            to_describe_dataset = input_data
+            self._init_description_column_from_dataset(input_data, description_table)
 
         if self.distribute:
             described = self._distributed_describe(
@@ -377,23 +369,10 @@ class GoldDescriptor(GoldDoerWithTable):
 
         return described
 
-    def _description_table_from_table(
-        self, to_describe: Table, old_description_table: Table | None
-    ) -> Table:
-        """Create or validate the description table schema from a PixelTable table.
-
-        This private method sets up the table structure and adds the description column
-        with the appropriate array type based on the embedder's output shape.
-
-        Args:
-            to_describe: The source PixelTable table to describe.
-            old_description_table: Existing description table if resuming, or None.
-
-        Returns:
-            The description table with proper schema.
-        """
-        description_table = self._get_description_valid_table(old_description_table)
-
+    def _init_description_column_from_table(
+        self, to_describe: Table, description_table: Table
+    ) -> None:
+        """Infer the output column type from the table when needed."""
         if self.description_key not in description_table.columns():
             logger.info(f"Add the description column in {self.table_path}")
             sample = get_sample_row_from_idx(
@@ -427,27 +406,15 @@ class GoldDescriptor(GoldDoerWithTable):
                 if self.force_fix_description
                 else pxt.Array
             )
-            description_table.add_column(**{self.description_key: col_type})  # type: ignore[arg-type]
+            description_table.add_column(
+                if_exists="ignore",
+                **{self.description_key: col_type},
+            )
 
-        return description_table
-
-    def _description_table_from_dataset(
-        self, to_describe: Dataset, old_description_table: Table | None
-    ) -> Table:
-        """Create or validate the description table schema from a PyTorch Dataset.
-
-        This private method sets up the table structure and adds the description column
-        with the appropriate array type based on the embedder's output shape.
-
-        Args:
-            to_describe: The source PyTorch Dataset to describe.
-            old_description_table: Existing description table if resuming, or None.
-
-        Returns:
-            The description table with proper schema.
-        """
-        description_table = self._get_description_valid_table(old_description_table)
-
+    def _init_description_column_from_dataset(
+        self, to_describe: Dataset, description_table: Table
+    ) -> None:
+        """Infer the output column type from the dataset when needed."""
         if self.description_key not in description_table.columns():
             logger.info(f"Add the description column in {self.table_path}")
             sample = get_dataset_sample_dict(
@@ -481,26 +448,10 @@ class GoldDescriptor(GoldDoerWithTable):
                 if self.force_fix_description
                 else pxt.Array
             )
-            description_table.add_column(**{self.description_key: col_type})  # type: ignore[arg-type]
-
-        return description_table
-
-    def _get_description_valid_table(
-        self, old_description_table: Table | None
-    ) -> Table:
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.vectorizer is not None:
-            minimal_schema["idx_vector"] = pxt.Required[pxt.Int]
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        return get_valid_table(
-            table=old_description_table
-            if old_description_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx" if self.vectorizer is None else "idx_vector",
-        )
+            description_table.add_column(
+                if_exists="ignore",
+                **{self.description_key: col_type},
+            )
 
     def _distributed_describe(
         self,
@@ -668,15 +619,7 @@ class GoldDescriptor(GoldDoerWithTable):
         ready_to_insert: list[dict[str, Any]] = []
 
         start_idx = 0
-        if self.vectorizer is not None:
-            start_idx = (
-                0
-                if description_table.count() == 0
-                else get_max_value_in_column(
-                    description_table, description_table.idx_vector
-                )
-                + 1
-            )
+        primary_key = "idx" if self.vectorizer is None else "idx_vector"
 
         for batch_idx, batch in tqdm(
             enumerate(dataloader),
@@ -709,11 +652,18 @@ class GoldDescriptor(GoldDoerWithTable):
 
             ready_to_insert.extend(batch_as_list)
             if len(ready_to_insert) >= self.min_pxt_insert_size:
-                description_table.batch_update(ready_to_insert, if_not_exists="insert")
+                _write_goldener_results(
+                    description_table,
+                    ready_to_insert,
+                    self.description_key,
+                    primary_key,
+                )
                 ready_to_insert = []
 
         if ready_to_insert:
-            description_table.batch_update(ready_to_insert, if_not_exists="insert")
+            _write_goldener_results(
+                description_table, ready_to_insert, self.description_key, primary_key
+            )
 
         return description_table
 
