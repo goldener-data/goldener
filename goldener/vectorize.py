@@ -51,7 +51,7 @@ from goldener.torch_utils import (
     make_2d_tensor,
 )
 from goldener.utils import (
-    validate_positive_integer,
+    validate_scalar,
     check_x_and_y_shapes,
     filter_batch_from_indices,
     transform_batch_from_multiple_to_binarized_targets,
@@ -632,8 +632,12 @@ class GoldVectorizer(GoldDoerWithTable):
                 "Distributed processing is not implemented for GoldVectorizer."
             )
         self._distribute = distribute
-        validate_positive_integer(
-            estimation_time_batch_count, "estimation_time_batch_count"
+        validate_scalar(
+            estimation_time_batch_count,
+            "estimation_time_batch_count",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
         )
         self.estimation_time_batch_count = estimation_time_batch_count
         super().__init__(

@@ -1066,7 +1066,7 @@ class TestGoldGreedyClosestPointSelectionTool:
         tool = GoldGreedyClosestPointSelectionTool(device="cpu")
         with pytest.raises(
             ValueError,
-            match="GoldGreedyClosestPointSelectionTool only accepts 2D tensors",
+            match="GoldGreedyClosestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
@@ -1074,7 +1074,7 @@ class TestGoldGreedyClosestPointSelectionTool:
         tool = GoldGreedyClosestPointSelectionTool(device="cpu")
         with pytest.raises(
             ValueError,
-            match="GoldGreedyClosestPointSelectionTool only accepts 2D tensors",
+            match="GoldGreedyClosestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
 
@@ -1128,7 +1128,7 @@ class TestGoldGreedyFarthestPointSelectionTool:
         tool = GoldGreedyFarthestPointSelectionTool(device="cpu")
         with pytest.raises(
             ValueError,
-            match="GoldGreedyFarthestPointSelectionTool only accepts 2D tensors",
+            match="GoldGreedyFarthestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
@@ -1136,7 +1136,7 @@ class TestGoldGreedyFarthestPointSelectionTool:
         tool = GoldGreedyFarthestPointSelectionTool(device="cpu")
         with pytest.raises(
             ValueError,
-            match="GoldGreedyFarthestPointSelectionTool only accepts 2D tensors",
+            match="GoldGreedyFarthestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
 
@@ -1189,14 +1189,16 @@ class TestGoldGreedyKCenterSelectionTool:
     def test_rejects_1d_tensor(self) -> None:
         tool = GoldGreedyKCenterSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldGreedyKCenterSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyKCenterSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
     def test_rejects_3d_tensor(self) -> None:
         tool = GoldGreedyKCenterSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldGreedyKCenterSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyKCenterSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
 
@@ -1282,7 +1284,7 @@ class TestGoldGreedyKernelPointsSelectionTool:
         )
         with pytest.raises(
             ValueError,
-            match="GoldGreedyKernelPointsSelectionTool only accepts 2D tensors",
+            match="GoldGreedyKernelPointsSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
@@ -1293,7 +1295,7 @@ class TestGoldGreedyKernelPointsSelectionTool:
         )
         with pytest.raises(
             ValueError,
-            match="GoldGreedyKernelPointsSelectionTool only accepts 2D tensors",
+            match="GoldGreedyKernelPointsSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
 

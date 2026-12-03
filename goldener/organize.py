@@ -18,7 +18,7 @@ from torch import Generator
 from goldener.describe import GoldDescriptor
 from goldener.clusterize import GoldClusterizer
 from goldener.torch_utils import shuffle_list
-from goldener.utils import validate_positive_integer
+from goldener.utils import validate_scalar
 from goldener.vectorize import GoldVectorizer
 
 
@@ -218,8 +218,22 @@ class GoldClusterizedBatchSampler(Sampler):
         """
         if (n_epochs is None) == (n_steps is None):
             raise ValueError("Exactly one of n_epochs and n_steps must be specified.")
-        validate_positive_integer(n_epochs, "n_epochs", allow_none=True)
-        validate_positive_integer(n_steps, "n_steps", allow_none=True)
+        validate_scalar(
+            n_epochs,
+            "n_epochs",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
+        validate_scalar(
+            n_steps,
+            "n_steps",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
 
         generator = self.generator
         if generator is None:

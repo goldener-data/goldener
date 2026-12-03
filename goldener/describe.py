@@ -37,7 +37,7 @@ from goldener.torch_utils import (
     collate_keeping_sequences_as_sequences,
     get_dataset_sample_dict,
 )
-from goldener.utils import validate_positive_integer, filter_batch_from_indices
+from goldener.utils import validate_scalar, filter_batch_from_indices
 from goldener.vectorize import (
     GoldTensorVectorizationTool,
     vectorize_and_unwrap_in_batch,
@@ -188,8 +188,12 @@ class GoldDescriptor(GoldDoerWithTable):
                 "Distributed processing is not implemented for GoldDescriptor."
             )
         self._distribute = distribute
-        validate_positive_integer(
-            estimation_time_batch_count, "estimation_time_batch_count"
+        validate_scalar(
+            estimation_time_batch_count,
+            "estimation_time_batch_count",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
         )
         self.estimation_time_batch_count = estimation_time_batch_count
 
