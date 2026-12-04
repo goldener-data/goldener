@@ -8,96 +8,74 @@ or splitting multilabel samples into independent labels).
 import math
 from collections import defaultdict
 from numbers import Real
-from typing import Iterable, Any, TypeVar
+from typing import Any, Iterable, Literal, TypeVar
 
 import torch
 
 from goldener.torch_utils import get_unique_values_in_tensor
 
 
-def validate_positive_integer(
-    value: object, name: str, *, allow_none: bool = False, allow_zero: bool = False
+def validate_scalar(
+    value: object,
+    name: str,
+    *,
+    kind: Literal["integer", "real"],
+    allow_none: bool = False,
+    require_nonnegative: bool = False,
+    allow_zero: bool = True,
 ) -> None:
-    """Validate a Python integer, optionally accepting zero or `None`.
+    """Validate a numeric scalar with optional constraints on its value.
 
     Args:
-        value: Value to validate. Integer-valued floats are not accepted.
+        value: Scalar to validate. Booleans are not accepted.
         name: Parameter name included in the error message.
+        kind: Whether to require a Python integer or a finite real number.
+            Integer-valued floats are only accepted with `kind="real"`.
         allow_none: Whether `None` is also valid. Defaults to `False`.
-        allow_zero: Whether zero is valid. Defaults to `False`.
+        require_nonnegative: Whether negative values are invalid. Defaults to
+            `False`.
+        allow_zero: Whether zero is valid. Defaults to `True`. Set to `False`
+            with `require_nonnegative=True` to require a positive value.
 
     Raises:
-        ValueError: If the value is not an integer in the permitted range or
-            an allowed `None`. Booleans are not accepted.
+        ValueError: If the kind is unsupported or the value fails the type,
+            finiteness, or range checks.
     """
+    if kind not in ("integer", "real"):
+        raise ValueError(f"Unsupported scalar kind: {kind!r}.")
+
     if value is None and allow_none:
         return
-    requirement = "nonnegative" if allow_zero else "positive"
+
+    if require_nonnegative:
+        requirement = " nonnegative" if allow_zero else " positive"
+    elif not allow_zero:
+        requirement = " nonzero"
+    else:
+        requirement = ""
+
     suffix = " or None" if allow_none else ""
-    message = f"{name} must be a {requirement} integer{suffix}."
-    if isinstance(value, bool) or not isinstance(value, int):
+    if kind == "integer":
+        article = "a" if requirement else "an"
+        message = f"{name} must be {article}{requirement} integer{suffix}."
+    else:
+        constraint = f" and{requirement}" if requirement else ""
+        message = f"{name} must be finite{constraint}{suffix}."
+
+    if isinstance(value, bool):
         raise ValueError(message)
-    if value < 0 if allow_zero else value <= 0:
+
+    if kind == "integer":
+        if not isinstance(value, int):
+            raise ValueError(message)
+    elif not isinstance(value, Real) or not math.isfinite(value):
+        raise ValueError(message)
+
+    if (require_nonnegative and value < 0) or (not allow_zero and value == 0):
         raise ValueError(message)
 
 
-def validate_positive_number(
-    value: object, name: str, *, allow_none: bool = False, allow_zero: bool = False
-) -> None:
-    """Validate a finite positive real number, optionally accepting zero or `None`.
-
-    Args:
-        value: Real scalar to validate. Booleans are not accepted.
-        name: Parameter name included in the error message.
-        allow_none: Whether `None` is also valid. Defaults to `False`.
-        allow_zero: Whether zero is valid. Defaults to `False`.
-
-    Raises:
-        ValueError: If the value is not finite, is not a real scalar, or is
-            outside the permitted range, and is not an allowed `None`.
-    """
-    if value is None and allow_none:
-        return
-    requirement = "nonnegative" if allow_zero else "positive"
-    suffix = " or None" if allow_none else ""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, Real)
-        or not math.isfinite(value)
-        or (value < 0 if allow_zero else value <= 0)
-    ):
-        raise ValueError(f"{name} must be finite and {requirement}{suffix}.")
-
-
-def validate_vectorized_input(x: torch.Tensor, tool_name: str) -> None:
-    """Validate finite floating vectors with positive feature width.
-
-    Args:
-        x: Floating tensor with shape (num_vectors, feature_dim), finite
-            values and positive feature width. Zero rows are allowed.
-        tool_name: Tool name included in shape and feature width error messages.
-
-    Raises:
-        ValueError: If the input is not a 2D tensor with positive feature
-            width, or contains non-floating or nonfinite values.
-    """
-    if not isinstance(x, torch.Tensor) or x.ndim != 2:
-        shape = getattr(x, "shape", None)
-        raise ValueError(
-            f"{tool_name} only accepts 2D tensors (num_vectors, feature_dim). "
-            f"Got shape {shape}. Please ensure your input is already vectorized."
-        )
-    if x.shape[1] == 0:
-        raise ValueError(f"{tool_name} requires positive feature width.")
-    if not x.is_floating_point() or not torch.isfinite(x).all():
-        raise ValueError("x must contain only finite floating point values.")
-
-
-_INTEGER_DTYPES = (
-    torch.int8,
-    torch.int16,
-    torch.int32,
-    torch.int64,
+_UNSIGNED_INTEGER_DTYPES = (
     torch.uint8,
     *(
         getattr(torch, dtype)
@@ -105,105 +83,96 @@ _INTEGER_DTYPES = (
         if hasattr(torch, dtype)
     ),
 )
+_INTEGER_DTYPES = (
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    *_UNSIGNED_INTEGER_DTYPES,
+)
 
 
-def validate_integer_tensor(
+def validate_batched_tensor(
     tensor: torch.Tensor | None,
     dim: int,
-    batch_size: int,
+    batch_size: int | None,
     name: str,
     *,
+    kind: Literal["integer", "floating"],
     allow_none: bool = False,
+    require_nonnegative: bool = False,
+    allow_zero: bool = True,
 ) -> torch.Tensor | None:
-    """Validate an integer tensor with a fixed rank and leading size.
+    """Validate a tensor with a fixed rank and optional leading size.
+
+    Every dimension must have positive length. Floating tensors are also
+    checked for NaN and infinity.
 
     Args:
-        tensor: Tensor to validate. Booleans are not integer tensors.
-        dim: Required number of dimensions.
-        batch_size: Required size of dimension 0.
-        name: Argument name included in the error message.
+        tensor: Tensor to validate. Booleans are not accepted.
+        dim: Required number of dimensions, at least one.
+        batch_size: Required size of dimension 0, or `None` to skip this check.
+        name: Argument name included in error messages.
+        kind: Whether to require an integer or floating tensor.
         allow_none: Whether `None` is returned unchanged. Defaults to `False`.
+        require_nonnegative: Whether negative values are invalid. Defaults to
+            `False`.
+        allow_zero: Whether zero is valid. Defaults to `True`. Set to `False`
+            with `require_nonnegative=True` to require positive values.
 
     Returns:
-        The validated tensor, or `None` when `tensor` is `None` and `allow_none`
-        is true.
+        The validated tensor, or `None` if allowed and supplied.
 
     Raises:
-        ValueError: If the value is missing when `None` is not allowed, or is not
-            an integer tensor of rank `dim` whose first dimension equals
-            `batch_size`.
+        ValueError: If the kind is unsupported, the tensor is missing when
+            required, or its dtype, shape, or values violate the constraints.
     """
+    if kind not in ("integer", "floating"):
+        raise ValueError(f"Unsupported tensor kind: {kind!r}.")
+
     if tensor is None:
         if allow_none:
             return None
         raise ValueError(f"{name} is required.")
+
     if (
         not isinstance(tensor, torch.Tensor)
+        or tensor.ndim == 0
         or tensor.ndim != dim
-        or tensor.dtype not in _INTEGER_DTYPES
+        or (
+            not tensor.is_floating_point()
+            if kind == "floating"
+            else tensor.dtype not in _INTEGER_DTYPES
+        )
     ):
         shape = getattr(tensor, "shape", None)
         dtype = getattr(tensor, "dtype", type(tensor).__name__)
         raise ValueError(
-            f"{name} must be a {dim}D integer tensor with one entry per row; "
+            f"{name} must be a {dim}D {kind} tensor; "
             f"got shape {shape} and dtype {dtype}."
         )
-    if tensor.shape[0] != batch_size:
+
+    if 0 in tensor.shape:
+        raise ValueError(f"{name} must have positive length along every dimension.")
+
+    if batch_size is not None and tensor.shape[0] != batch_size:
         raise ValueError(
             f"{name} must contain one entry per row; "
             f"got {tensor.shape[0]} entries for {batch_size} rows."
         )
-    return tensor
 
-
-def validate_floating_tensor(
-    tensor: torch.Tensor | None,
-    dim: int,
-    batch_size: int,
-    name: str,
-    *,
-    allow_none: bool = False,
-) -> torch.Tensor | None:
-    """Validate a finite floating tensor with a fixed rank and leading size.
-
-    Args:
-        tensor: Tensor to validate. Booleans are not floating tensors.
-        dim: Required number of dimensions.
-        batch_size: Required size of dimension 0.
-        name: Argument name included in the error message.
-        allow_none: Whether `None` is returned unchanged. Defaults to `False`.
-
-    Returns:
-        The validated tensor, or `None` when `tensor` is `None` and `allow_none`
-        is true.
-
-    Raises:
-        ValueError: If the value is missing when `None` is not allowed, is not
-            a floating tensor of rank `dim` whose first dimension equals
-            `batch_size`, or contains nonfinite values.
-    """
-    if tensor is None:
-        if allow_none:
-            return None
-        raise ValueError(f"{name} is required.")
-    if (
-        not isinstance(tensor, torch.Tensor)
-        or tensor.ndim != dim
-        or not tensor.is_floating_point()
-    ):
-        shape = getattr(tensor, "shape", None)
-        dtype = getattr(tensor, "dtype", type(tensor).__name__)
-        raise ValueError(
-            f"{name} must be a {dim}D floating tensor with one entry per row; "
-            f"got shape {shape} and dtype {dtype}."
-        )
-    if tensor.shape[0] != batch_size:
-        raise ValueError(
-            f"{name} must contain one entry per row; "
-            f"got {tensor.shape[0]} entries for {batch_size} rows."
-        )
-    if not torch.isfinite(tensor).all():
+    if kind == "floating" and not torch.isfinite(tensor).all():
         raise ValueError(f"{name} must contain only finite values.")
+
+    if require_nonnegative and tensor.dtype not in _UNSIGNED_INTEGER_DTYPES:
+        invalid = tensor < 0 if allow_zero else tensor <= 0
+        if invalid.any():
+            requirement = "nonnegative" if allow_zero else "positive"
+            raise ValueError(f"{name} must contain only {requirement} values.")
+    elif not allow_zero and (tensor == 0).any():
+        requirement = "positive" if require_nonnegative else "nonzero"
+        raise ValueError(f"{name} must contain only {requirement} values.")
+
     return tensor
 
 

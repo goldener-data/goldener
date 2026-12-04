@@ -16,16 +16,16 @@ class TestGoldSKLearnReductionTool:
         [
             pytest.param(
                 torch.ones(10),
-                "GoldSKLearnReductionTool only accepts 2D tensors",
+                "GoldSKLearnReductionTool must be a 2D floating tensor",
                 id="1d",
             ),
-            pytest.param(torch.empty(2, 0), "positive feature width", id="zero-width"),
+            pytest.param(torch.empty(2, 0), "positive length", id="zero-width"),
             pytest.param(
-                torch.ones(2, 5, dtype=torch.int64), "finite floating", id="integer"
+                torch.ones(2, 5, dtype=torch.int64), "2D floating tensor", id="integer"
             ),
-            pytest.param(torch.full((2, 5), float("nan")), "finite floating", id="nan"),
+            pytest.param(torch.full((2, 5), float("nan")), "finite values", id="nan"),
             pytest.param(
-                torch.full((2, 5), float("inf")), "finite floating", id="infinity"
+                torch.full((2, 5), float("inf")), "finite values", id="infinity"
             ),
         ],
     )
@@ -152,7 +152,8 @@ class TestGoldTorchModuleReductionTool:
         dr = GoldTorchModuleReductionTool(reducer)
 
         with pytest.raises(
-            ValueError, match="GoldTorchModuleReductionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldTorchModuleReductionTool must be a 2D floating tensor",
         ):
             dr.transform(data_1d)
 

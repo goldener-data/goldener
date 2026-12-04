@@ -111,14 +111,14 @@ class TestGoldNearestNeighborNoveltyScoringTool:
         tool = GoldNearestNeighborNoveltyScoringTool()
         with pytest.raises(ValueError, match="Fit the novelty scorer"):
             tool.score(torch.ones((1, 2)))
-        with pytest.raises(ValueError, match="must not be empty"):
+        with pytest.raises(ValueError, match="positive length"):
             tool.fit(torch.empty((0, 2)))
-        with pytest.raises(ValueError, match="2D tensors"):
+        with pytest.raises(ValueError, match="2D floating tensor"):
             tool.fit(torch.ones(2))
         with pytest.raises(ValueError, match="finite"):
             tool.fit(torch.tensor([[float("nan")]]))
         tool.fit(torch.ones((1, 2)))
-        with pytest.raises(ValueError, match="query must not be empty"):
+        with pytest.raises(ValueError, match="positive length"):
             tool.score(torch.empty((0, 2)))
         with pytest.raises(ValueError, match="feature_dim"):
             tool.score(torch.ones((1, 3)))
