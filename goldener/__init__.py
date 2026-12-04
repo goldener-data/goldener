@@ -70,6 +70,7 @@ from goldener.vectorize import (
 from goldener.weigh import (
     GoldDensityWeighingTool,
     GoldKnnDensityWeighingTool,
+    GoldTorchModuleDensityWeighingTool,
     GoldDensityWeigher,
 )
 
@@ -111,5 +112,6 @@ __all__ = (
     "GoldVectorizer",
     "GoldDensityWeighingTool",
     "GoldKnnDensityWeighingTool",
+    "GoldTorchModuleDensityWeighingTool",
     "GoldDensityWeigher",
 )
