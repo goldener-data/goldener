@@ -113,7 +113,7 @@ class GoldTorchModuleReductionTool(GoldReductionTool):
 
         Raises:
             ValueError: If `x` is not a finite floating 2D tensor with positive
-                feature width.
+                feature width and non-zero batch size.
         """
         validate_batched_tensor(
             x,
