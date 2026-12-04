@@ -161,7 +161,7 @@ most_novel = GoldNoveltyScorer.get_novelty_scores_per_idx(
 )
 ```
 
-See [Find wrong labels with a reference you trust](docs/posts/GOLD_NOVELTY_SCORING.md) for a runnable label check, results on CIFAR-10, and triage of unlabeled data.
+See [Find wrong labels with a reference you trust](docs/posts/GOLD_NOVELTY_SCORING.md) for a runnable label check, results on synthetic embeddings, and triage of unlabeled data.
 
 ## Splitting annotated data in train and validation sets
 
