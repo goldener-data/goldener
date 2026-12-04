@@ -462,21 +462,14 @@ workflow manually from the Actions tab of the repository, on the branch or tag t
       </a>
     </td>
     <td align="center">
-      <a href="https://github.com/bfs2021">
-        <img src="https://avatars.githubusercontent.com/u/101915083?v=4" width="100" alt="bfs2021"/>
-        <br />
-        <sub><b>bfs2021</b></sub>
-      </a>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
       <a href="https://github.com/CyberKun">
         <img src="https://avatars.githubusercontent.com/u/186809931?v=4" width="100" alt="CyberKun"/>
         <br />
         <sub><b>CyberKun</b></sub>
       </a>
     </td>
+  </tr>
+  <tr>
     <td align="center">
       <a href="https://github.com/Dhruv06000">
         <img src="https://avatars.githubusercontent.com/u/196720010?v=4" width="100" alt="Dhruv06000"/>
@@ -512,8 +505,6 @@ workflow manually from the Actions tab of the repository, on the branch or tag t
         <sub><b>inverteum</b></sub>
       </a>
     </td>
-  </tr>
-  <tr>
     <td align="center">
       <a href="https://github.com/jason-scheffel">
         <img src="https://avatars.githubusercontent.com/u/80598885?v=4" width="100" alt="jason-scheffel"/>
@@ -521,6 +512,8 @@ workflow manually from the Actions tab of the repository, on the branch or tag t
         <sub><b>jason-scheffel</b></sub>
       </a>
     </td>
+  </tr>
+  <tr>
     <td align="center">
       <a href="https://github.com/Josequevedov08">
         <img src="https://avatars.githubusercontent.com/u/170109140?v=4" width="100" alt="Josequevedov08"/>
@@ -556,8 +549,6 @@ workflow manually from the Actions tab of the repository, on the branch or tag t
         <sub><b>Mr-Neutr0n</b></sub>
       </a>
     </td>
-  </tr>
-  <tr>
     <td align="center">
       <a href="https://github.com/panosfrantzolas">
         <img src="https://avatars.githubusercontent.com/u/182676512?v=4" width="100" alt="panosfrantzolas"/>
@@ -565,6 +556,8 @@ workflow manually from the Actions tab of the repository, on the branch or tag t
         <sub><b>panosfrantzolas</b></sub>
       </a>
     </td>
+  </tr>
+  <tr>
     <td align="center">
       <a href="https://github.com/pre765">
         <img src="https://avatars.githubusercontent.com/u/199960263?v=4" width="100" alt="pre765"/>
