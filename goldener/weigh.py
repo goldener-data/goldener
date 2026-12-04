@@ -124,9 +124,9 @@ class GoldDensityWeighingTool(ABC):
             One finite nonnegative score per batch row, in query order.
         """
 
-    @staticmethod
+    @classmethod
     def _validate_query_inputs(
-        x: torch.Tensor, batch: torch.Tensor, tool_name: str
+        cls, x: torch.Tensor, batch: torch.Tensor, tool_name: str
     ) -> None:
         """Validate the reference and query tensors of `weigh_batch`.
 
@@ -144,8 +144,10 @@ class GoldDensityWeighingTool(ABC):
         if batch.shape[1] != x.shape[1]:
             raise ValueError("batch must have the same feature width as x.")
 
-    @staticmethod
-    def _validate_scores(scores: object, batch_size: int, tool_name: str) -> None:
+    @classmethod
+    def _validate_scores(
+        cls, scores: torch.Tensor, batch_size: int, tool_name: str
+    ) -> None:
         """Validate the scores returned by a user-provided module.
 
         Args:
@@ -369,7 +371,7 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
                 sample-id tensor is provided, or a query has fewer than `k`
                 eligible references.
         """
-        self._validate_query_inputs(x, batch, "GoldDensityWeighingTool")
+        self._validate_query_inputs(x, batch, self.__class__.__name__)
 
         omitted = sample_idx is None and batch_sample_idx is None
         reference_ids, batch_ids = self._resolve_sample_indices(
@@ -458,7 +460,7 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
 
     The module maps query rows `(batch_size, feature_dim)` to one positive finite
     floating score per row, shaped `(batch_size,)`. The reference tensor and the
-    sample ids are only validated, never passed to the module. Call
+    sample ids are never passed to the module. Call
     `module.eval()` first: the tool does not change the train/eval mode, and
     layers such as BatchNorm make scores depend on the batch in train mode.
     Scoring runs under `torch.no_grad()`. Queries reach the module as given, so
@@ -466,8 +468,8 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
 
     Attributes:
         module: The trained torch module that computes the scores.
-        device: Device the query rows are moved to. The module must already live
-            there. Defaults to CPU.
+        device: Device the module and the query rows are moved to. Defaults to
+            CPU.
     """
 
     def __init__(
@@ -478,7 +480,8 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
         Args:
             module: Trained module mapping `(batch_size, feature_dim)` rows to
                 `(batch_size,)` scores.
-            device: Device for the query rows. Defaults to CPU.
+            device: Device the module and the query rows are moved to. Defaults
+                to CPU.
 
         Raises:
             ValueError: If `module` is not a `torch.nn.Module`.
@@ -486,7 +489,7 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
         super().__init__(device)
         if not isinstance(module, torch.nn.Module):
             raise ValueError("module must be a torch.nn.Module.")
-        self.module = module
+        self.module = module.to(self.device)
 
     def weigh(
         self, x: torch.Tensor, sample_idx: torch.Tensor | None = None
@@ -495,7 +498,7 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
 
         Args:
             x: Finite floating tensor `(num_vectors, feature_dim)`.
-            sample_idx: Optional sample id per row. Validated, not used.
+            sample_idx: Optional sample id per row. Not used.
 
         Returns:
             Scores `(num_vectors,)` in input order.
@@ -521,19 +524,17 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
             x: Finite floating reference tensor `(num_vectors, feature_dim)`.
                 Only validated.
             batch: Finite floating query tensor `(batch_size, feature_dim)`.
-            sample_idx: Optional sample id per reference row. Validated, not used.
-            batch_sample_idx: Optional sample id per query row. Validated, not
-                used.
+            sample_idx: Optional sample id per reference row. Not used.
+            batch_sample_idx: Optional sample id per query row. Not used.
 
         Returns:
-            Scores `(batch_size,)` with the module's dtype, on the query device.
+            Scores `(batch_size,)` with the module's dtype, on the module device.
 
         Raises:
             ValueError: If the inputs are invalid, `batch` has no rows, or the
                 module output is not one positive finite floating score per row.
         """
-        self._validate_query_inputs(x, batch, "GoldTorchModuleDensityWeighingTool")
-        self._resolve_sample_indices(len(x), len(batch), sample_idx, batch_sample_idx)
+        self._validate_query_inputs(x, batch, self.__class__.__name__)
         if len(batch) == 0:
             raise ValueError(
                 "GoldTorchModuleDensityWeighingTool requires at least one query row."
@@ -541,8 +542,8 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
 
         with torch.no_grad():
             scores = self.module(batch.to(self.device))
-        self._validate_scores(scores, len(batch), "GoldTorchModuleDensityWeighingTool")
-        return scores.detach().to(batch.device)
+        self._validate_scores(scores, len(batch), self.__class__.__name__)
+        return scores.detach()
 
 
 class GoldDensityWeigher(GoldDoerWithTable):
