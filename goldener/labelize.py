@@ -1,4 +1,4 @@
-"""Predict labels from annotated reference vectors and persist class confidences.
+"""Predict labels from one-hot reference targets and persist class confidences.
 
 - `GoldLabelPredictionTool` defines the tensor-facing fitted prediction interface.
 - `GoldKnnLabelPredictionTool` computes class probabilities from neighbor votes.
@@ -42,7 +42,7 @@ logger = getLogger(__name__)
 
 
 class GoldLabelPredictionTool(ABC):
-    """Fit annotated vectors and return a confidence for each class.
+    """Fit vectors with one-hot targets and return a confidence for each class.
 
     Attributes:
         device: Device used for computation, default CPU.
@@ -57,10 +57,6 @@ class GoldLabelPredictionTool(ABC):
         """
         self.device = torch.device(device)
 
-    def _validate_input(self, x: torch.Tensor) -> None:
-        """Validate finite floating vectors shaped `(num_vectors, feature_dim)`."""
-        validate_vectorized_input(x, type(self).__name__)
-
     @property
     @abstractmethod
     def fitted(self) -> bool:
@@ -68,11 +64,13 @@ class GoldLabelPredictionTool(ABC):
 
     @abstractmethod
     def fit(self, x: torch.Tensor, target: torch.Tensor) -> None:
-        """Fit reference vectors and contiguous integer class IDs.
+        """Fit reference vectors and their single-label, one-hot targets.
 
         Args:
             x: Nonempty floating matrix `(num_vectors, feature_dim)`.
-            target: Integer vector `(num_vectors,)` with class IDs `0..num_classes-1`.
+            target: Binary tensor `(num_vectors, num_classes)` with one row per
+                reference vector and one column per class. Each row has exactly one
+                1 and zeros elsewhere. Column order determines prediction order.
 
         Raises:
             ValueError: If vectors or targets violate this contract.
@@ -86,8 +84,8 @@ class GoldLabelPredictionTool(ABC):
             x: Floating matrix `(num_vectors, feature_dim)`.
 
         Returns:
-            Floating `(num_vectors, num_classes)` tensor with columns ordered by
-            fitted class ID, on the query device and with its dtype. Rows sum to one.
+            Floating `(num_vectors, num_classes)` tensor in fitted target column
+            order, on the query device and with its dtype. Rows sum to one.
 
         Raises:
             ValueError: If unfitted or the input is invalid.
@@ -97,18 +95,19 @@ class GoldLabelPredictionTool(ABC):
 class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
     """Predict class probabilities as the fraction of nearest neighbors per class.
 
-    The most represented class has the highest probability. Equal distances use
-    reference order to break ties. No randomness is used. References are cloned at
-    fit time; query blocks bound pairwise distance memory. All references remain
-    in memory. When fewer than `k` references exist, all are used.
+    Each neighbor votes for the class marked by its one-hot target. Classes
+    with no reference votes have zero probability. Equal distances use reference
+    order to break ties. No randomness is used. Vectors and targets are copied
+    at fit time and kept in memory. Query blocks limit temporary distance and
+    voting storage. When fewer than `k` references exist, all are used.
 
     Attributes:
         k: Positive number of neighbors, default 5.
         distance: Distance metric, default cosine.
         distance_batch_size: Maximum query rows per distance block, default 1024.
         reference_bank: Fitted vectors on `device`, or None before fitting.
-        targets: Cloned reference class IDs, or None before fitting.
-        num_classes: Number of contiguous fitted classes.
+        targets: Boolean one-hot reference targets on `device`, or None before fitting.
+        num_classes: Number of target columns, including classes with no references.
     """
 
     def __init__(
@@ -130,8 +129,10 @@ class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
             ValueError: If a size is not a positive integer.
         """
         super().__init__(device)
+
         validate_positive_integer(k, "k")
         validate_positive_integer(distance_batch_size, "distance_batch_size")
+
         self.k = k
         self.distance = distance
         self.distance_batch_size = distance_batch_size
@@ -145,35 +146,44 @@ class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
         return self.reference_bank is not None
 
     def fit(self, x: torch.Tensor, target: torch.Tensor) -> None:
-        """Clone reference vectors and their integer targets.
+        """Copy reference vectors and their one-hot targets.
 
         Args:
             x: Nonempty finite floating matrix `(num_vectors, feature_dim)`.
-            target: Integer class IDs `(num_vectors,)`, covering `0..num_classes-1`.
+            target: One-hot tensor `(num_vectors, num_classes)`. Boolean, integer,
+                and floating targets are accepted if each row contains exactly
+                one 1 and zeros elsewhere. At least one class column is required.
 
         Raises:
             ValueError: If references or targets are invalid.
         """
-        self._validate_input(x)
+        validate_vectorized_input(x, self.__class__.__name__)
         if not len(x):
             raise ValueError("The label reference must not be empty.")
         if (
             not isinstance(target, torch.Tensor)
-            or target.shape != (len(x),)
-            or target.dtype
-            not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+            or target.ndim != 2
+            or target.shape[0] != len(x)
+            or target.shape[1] == 0
         ):
             raise ValueError(
-                "target must contain one integer class ID per reference vector."
+                "target must be a one-hot tensor of shape (num_vectors, num_classes), "
+                "with one row per reference vector and at least one class column."
             )
-        classes = torch.unique(target).cpu()
-        if not torch.equal(classes, torch.arange(len(classes))):
+        if target.layout != torch.strided or target.is_complex() or target.is_quantized:
+            raise ValueError("target must be a dense, real one-hot tensor.")
+        one_hot_targets = target == 1
+        if (
+            not ((target == 0) | one_hot_targets).all()
+            or not (one_hot_targets.sum(dim=1) == 1).all()
+        ):
             raise ValueError(
-                "target class IDs must cover consecutive integers starting at zero."
+                "Each one-hot target row must have exactly one 1 and zeros elsewhere."
             )
+
         self.reference_bank = x.detach().to(self.device).clone()
-        self.targets = target.detach().to(device=self.device, dtype=torch.long).clone()
-        self.num_classes = len(classes)
+        self.targets = one_hot_targets.to(self.device)
+        self.num_classes = target.shape[1]
 
     def predict(self, x: torch.Tensor) -> torch.Tensor:
         """Compute class vote fractions for query vectors.
@@ -182,12 +192,13 @@ class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
             x: Floating matrix `(num_vectors, feature_dim)`.
 
         Returns:
-            Probabilities `(num_vectors, num_classes)` on the query device/dtype.
+            Probabilities `(num_vectors, num_classes)` in fitted target column order,
+            on the query device and with its dtype.
 
         Raises:
             ValueError: If unfitted, feature widths differ, or distances are nonfinite.
         """
-        self._validate_input(x)
+        validate_vectorized_input(x, self.__class__.__name__)
         if self.reference_bank is None or self.targets is None:
             raise ValueError("Fit the label predictor before calling predict.")
         if x.shape[1] != self.reference_bank.shape[1]:
@@ -210,10 +221,8 @@ class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
             if not torch.isfinite(distances).all():
                 raise ValueError("Computed neighbor distances must be finite.")
             neighbors = distances.argsort(dim=1, stable=True)[:, :k]
-            votes = self.targets[neighbors]
-            result[start : start + len(votes)].scatter_add_(
-                1, votes, torch.ones_like(votes, dtype=dtype)
-            )
+            votes = self.targets[neighbors].sum(dim=1)
+            result[start : start + len(votes)] = votes
         return (result / k).to(device=x.device, dtype=x.dtype)
 
 
@@ -228,8 +237,9 @@ class GoldLabelPredictor(GoldDoerWithTable):
     References and fitted tools remain in memory and must be restored after restart.
     Keep inputs, reference class order, and tool settings unchanged across resumes.
 
-    Reference labels are strings or targets mapped with `target_to_label`. Null and
-    excluded labels are omitted from fitting. Annotated query rows retain their
+    Reference labels are strings or targets mapped with `target_to_label`. The doer
+    omits null and excluded labels and encodes the remaining labels as one-hot
+    rows with columns in sorted class-name order. Annotated query rows retain their
     label as a one-hot confidence and must belong to a fitted class; excluded/null
     annotations are predicted normally.
     Stored JSON mappings include every fitted class, making results self-describing.
@@ -242,7 +252,8 @@ class GoldLabelPredictor(GoldDoerWithTable):
         label_key: Annotation key; None uses "label" when fitting or reading annotations.
         target_to_label: Optional mapping from target tuples to class names.
         exclude_labels: Reference/annotation labels to ignore, or None.
-        classes: Fitted class names in tensor output column order; `fit` sorts them.
+        classes: Class names in fitted target and prediction column order. `fit`
+            derives this order by sorting the retained reference labels.
         include_vectorized_in_table: Retain Table input vectors, default False.
             Dataset vectors are always retained. bfloat16 is persisted as float32.
         chunk: Query prediction batch size, or None to use `batch_size`.
@@ -395,10 +406,11 @@ class GoldLabelPredictor(GoldDoerWithTable):
         return None if self.exclude_labels and value in self.exclude_labels else value
 
     def fit(self, reference: Dataset | Table) -> None:
-        """Fit the prediction tool on all annotated reference vectors.
+        """Fit the prediction tool on annotated vectors with one-hot targets.
 
         Args:
             reference: Vectorized Dataset or Table with an annotation column.
+                Retained labels are encoded in sorted class-name order.
 
         Raises:
             ValueError: If no labeled references exist or completed predictions prevent refitting.
@@ -430,8 +442,9 @@ class GoldLabelPredictor(GoldDoerWithTable):
         ):
             if key not in batch or self.vectorized_key not in batch:
                 raise ValueError(f"Reference requires {key} and {self.vectorized_key}.")
-            self.predictor._validate_input(batch[self.vectorized_key])
-            for vector, value in zip(batch[self.vectorized_key], batch[key]):
+            batch_vectors = batch[self.vectorized_key]
+            validate_vectorized_input(batch_vectors, self.__class__.__name__)
+            for vector, value in zip(batch_vectors, batch[key], strict=True):
                 label = self._label(value)
                 if label is not None:
                     vectors.append(vector)
@@ -439,8 +452,10 @@ class GoldLabelPredictor(GoldDoerWithTable):
         if not vectors:
             raise ValueError("The label reference must contain annotated vectors.")
         classes = sorted(set(labels))
-        targets = torch.tensor(
-            [classes.index(label) for label in labels], dtype=torch.long
+        class_indices = {label: index for index, label in enumerate(classes)}
+        targets = torch.nn.functional.one_hot(
+            torch.tensor([class_indices[label] for label in labels], dtype=torch.long),
+            num_classes=len(classes),
         )
         self.predictor.fit(torch.stack(vectors), targets)
         self.classes = classes
@@ -641,7 +656,7 @@ class GoldLabelPredictor(GoldDoerWithTable):
         sample = get_dataset_sample_dict(
             predict_from, collate_fn=self.collate_fn, expected=[self.vectorized_key]
         )
-        self.predictor._validate_input(sample[self.vectorized_key])
+        validate_vectorized_input(sample[self.vectorized_key], self.__class__.__name__)
         vectorized_value = self._vector_numpy(sample[self.vectorized_key][0])
         vector_type: type = pxt.Array[
             tuple(vectorized_value.shape), vectorized_value.dtype.type
@@ -709,7 +724,7 @@ class GoldLabelPredictor(GoldDoerWithTable):
                     f"Dataset does not contain required key {self.vectorized_key}."
                 )
             vectors = batch[self.vectorized_key]
-            self.predictor._validate_input(vectors)
+            validate_vectorized_input(vectors, self.__class__.__name__)
             if feature_dim is not None and vectors.shape[1] != feature_dim:
                 raise ValueError("All source vectors must have the same feature width.")
             feature_dim = vectors.shape[1]
