@@ -161,6 +161,8 @@ most_novel = GoldNoveltyScorer.get_novelty_scores_per_idx(
 )
 ```
 
+See [Find wrong labels with a reference you trust](docs/posts/GOLD_NOVELTY_SCORING.md) for a runnable label check, results on synthetic embeddings, and triage of unlabeled data.
+
 ## Splitting annotated data in train and validation sets
 
 Goldener can split data between the train and validation sets ensuring that the training set is containing
