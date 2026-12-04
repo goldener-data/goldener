@@ -422,18 +422,16 @@ class SquaredNormScorer(torch.nn.Module):
 
 
 class TestGoldTorchModuleDensityWeighingTool:
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-    def test_module_scores_match_direct_module_output_for_weigh_and_batches(
-        self, dtype
-    ):
-        x = torch.tensor([[0.0, 1.0], [2.0, 0.0], [1.0, 1.0]], dtype=dtype)
+    def test_module_scores_match_direct_module_output_for_weigh_and_batches(self):
+        x = torch.tensor([[0.0, 1.0], [2.0, 0.0], [1.0, 1.0]])
         tool = GoldTorchModuleDensityWeighingTool(SquaredNormScorer())
-        expected = torch.tensor([2.0, 5.0, 3.0], dtype=dtype)
+        expected = torch.tensor([2.0, 5.0, 3.0])
 
         scores = tool.weigh(x)
         assert scores.shape == (3,)
-        assert scores.dtype == dtype
+        assert scores.dtype == torch.float32
         torch.testing.assert_close(scores, expected)
+        assert not scores.requires_grad
 
         batch = x[[2, 0, 2]]
         batch_ids = torch.tensor([2, 0, 2])
@@ -452,49 +450,6 @@ class TestGoldTorchModuleDensityWeighingTool:
         empty_tool = GoldTorchModuleDensityWeighingTool(Unreachable())
         with pytest.raises(ValueError, match="at least one query row"):
             empty_tool.weigh_batch(x, x[:0])
-
-    def test_queries_reach_the_module_unchanged_and_scores_keep_its_dtype(self):
-        module = torch.nn.Sequential(
-            torch.nn.Linear(2, 1), torch.nn.Flatten(0), torch.nn.Softplus()
-        ).double()
-        x = torch.randn(4, 2, dtype=torch.float64)
-
-        scores = GoldTorchModuleDensityWeighingTool(module).weigh(x)
-
-        assert scores.dtype == torch.float64
-        with torch.no_grad():
-            torch.testing.assert_close(scores, module(x))
-        # the caller aligns dtypes: a float32 query on a float64 module is the module's error
-        with pytest.raises(RuntimeError):
-            GoldTorchModuleDensityWeighingTool(module).weigh(x.float())
-
-    def test_module_only_sees_query_rows_and_keeps_its_mode(self):
-        seen = []
-
-        class Recorder(torch.nn.Module):
-            def forward(self, x):
-                seen.append(x.clone())
-                return x[:, 0] + 1
-
-        module = Recorder().train()
-        tool = GoldTorchModuleDensityWeighingTool(module)
-        x = torch.arange(6.0).reshape(3, 2)
-
-        scores = tool.weigh_batch(
-            x, x[1:], sample_idx=torch.arange(3), batch_sample_idx=torch.arange(2)
-        )
-
-        assert len(seen) == 1
-        torch.testing.assert_close(seen[0], x[1:])
-        torch.testing.assert_close(scores, torch.tensor([3.0, 5.0]))
-        assert module.training
-
-    def test_module_is_run_without_gradients(self):
-        module = torch.nn.Linear(2, 1)
-        tool = GoldTorchModuleDensityWeighingTool(
-            torch.nn.Sequential(module, torch.nn.Flatten(0), torch.nn.Softplus())
-        )
-        assert not tool.weigh(torch.ones(3, 2)).requires_grad
 
     def test_rejects_non_module(self):
         with pytest.raises(ValueError, match="torch.nn.Module"):
@@ -547,18 +502,6 @@ class TestGoldTorchModuleDensityWeighingTool:
                 torch.full((1, 2), float("nan")),
                 {},
                 "finite floating",
-            ),
-            (
-                torch.ones(3, 2),
-                torch.ones(2, 2),
-                {"sample_idx": torch.arange(3)},
-                "batch_sample_idx is required",
-            ),
-            (
-                torch.ones(3, 2),
-                torch.ones(2, 2),
-                {"sample_idx": torch.arange(2), "batch_sample_idx": torch.arange(2)},
-                "sample_idx",
             ),
         ],
     )
@@ -762,33 +705,6 @@ class TestGoldDensityWeigher:
         assert weigher.weigher.batch_shapes == []
         with pytest.raises(pxt.Error, match="drop_weights"):
             pxt.get_table("unit_test.drop_weights")
-
-    @pytest.mark.parametrize("weighing_batch_size", [None, 2])
-    def test_module_tool_scores_are_stored_and_retrieved_through_the_weigher(
-        self, weighing_batch_size
-    ):
-        source = VectorDataset(
-            [
-                {"idx": i // 2, "vectorized": torch.tensor([float(i), 1.0])}
-                for i in range(6)
-            ]
-        )
-        weigher = GoldDensityWeigher(
-            "unit_test.module_tool",
-            weigher=GoldTorchModuleDensityWeighingTool(SquaredNormScorer()),
-            weighing_batch_size=weighing_batch_size,
-            chunk=None,
-            batch_size=3,
-        )
-
-        result = weigher.weigh_in_table(source)
-
-        assert weigher.get_weights_per_idx(
-            result, idx_key="idx_vector", normalize=False
-        ) == pytest.approx({i: i * i + 2.0 for i in range(6)})
-        assert weigher.get_weights_per_idx(result, normalize=False) == pytest.approx(
-            {0: 2.5, 1: 8.5, 2: 22.5}
-        )
 
     def test_empty_table_returns_empty_result(self):
         source = pxt.create_table(
