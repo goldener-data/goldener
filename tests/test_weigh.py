@@ -139,9 +139,7 @@ class TestGoldKnnDensityWeighingTool:
 
     @pytest.mark.parametrize("k", [1, 5])
     @pytest.mark.parametrize("power", [0, 0.5])
-    @pytest.mark.parametrize(
-        "size_offset", [0, 1, 2], ids=["empty", "singleton", "k-plus-one"]
-    )
+    @pytest.mark.parametrize("size_offset", [1, 2], ids=["singleton", "k-plus-one"])
     def test_knn_density_rejects_insufficient_populations(self, k, power, size_offset):
         size = k + 1 if size_offset == 2 else size_offset
         with pytest.raises(ValueError, match=r"at least k \+ 2"):
@@ -161,8 +159,8 @@ class TestGoldKnnDensityWeighingTool:
 
     @pytest.mark.parametrize(
         "row_indices",
-        [[3, 0, 2, 1], [2], [1, 1, 3], []],
-        ids=["reordered", "single-query", "duplicate-queries", "empty-query"],
+        [[3, 0, 2, 1], [2], [1, 1, 3]],
+        ids=["reordered", "single-query", "duplicate-queries"],
     )
     def test_knn_density_excludes_only_self_and_query_batching_preserves_results(
         self,
@@ -250,19 +248,18 @@ class TestGoldKnnDensityWeighingTool:
         "x,match",
         [
             pytest.param(
-                torch.ones(3), "only accepts 2D tensors", id="one-dimensional"
+                torch.ones(3), "must be a 2D floating tensor", id="one-dimensional"
             ),
-            pytest.param(
-                torch.empty((2, 0)), "positive feature width", id="empty-features"
-            ),
+            pytest.param(torch.empty((2, 0)), "positive length", id="empty-features"),
+            pytest.param(torch.empty((0, 2)), "positive length", id="empty-rows"),
             pytest.param(
                 torch.tensor([[float("nan")]]),
-                "finite floating point values",
+                "finite values",
                 id="nonfinite-input",
             ),
             pytest.param(
                 torch.ones((7, 2), dtype=torch.int64),
-                "finite floating point values",
+                "2D floating tensor",
                 id="integer-input",
             ),
         ],
@@ -327,14 +324,6 @@ class TestGoldKnnDensityWeighingTool:
             batch_sample_idx=sample_idx[query_rows],
         )
         torch.testing.assert_close(repeated, one_batch[query_rows])
-        empty = tool.weigh_batch(
-            x,
-            x[:0],
-            sample_idx=sample_idx,
-            batch_sample_idx=sample_idx[:0],
-        )
-        assert empty.shape == (0,)
-        assert empty.dtype == x.dtype
 
         distinct = torch.tensor([[0.0], [4.0]])
         distinct_idx = torch.tensor([0, 1])

@@ -94,17 +94,15 @@ class TestGoldRandomClusteringTool:
             pytest.param(
                 torch.randn(10),
                 2,
-                "GoldRandomClusteringTool only accepts 2D tensors "
-                "(num_vectors, feature_dim). Got shape torch.Size([10]). "
-                "Please ensure your input is already vectorized.",
+                "GoldRandomClusteringTool must be a 2D floating tensor; "
+                "got shape torch.Size([10]) and dtype torch.float32.",
                 id="1d",
             ),
             pytest.param(
                 torch.randn(10, 5, 3),
                 2,
-                "GoldRandomClusteringTool only accepts 2D tensors "
-                "(num_vectors, feature_dim). Got shape torch.Size([10, 5, 3]). "
-                "Please ensure your input is already vectorized.",
+                "GoldRandomClusteringTool must be a 2D floating tensor; "
+                "got shape torch.Size([10, 5, 3]) and dtype torch.float32.",
                 id="3d",
             ),
             pytest.param(
@@ -309,7 +307,7 @@ class TestGoldSKLearnClusteringTool:
 
         tool = GoldSKLearnClusteringTool(KMeans(n_clusters=2, random_state=0))
         with pytest.raises(
-            ValueError, match="GoldSKLearnClusteringTool only accepts 2D tensors"
+            ValueError, match="GoldSKLearnClusteringTool must be a 2D floating tensor"
         ):
             tool.fit(torch.randn(10), n_clusters=2)
 
@@ -319,7 +317,7 @@ class TestGoldSKLearnClusteringTool:
 
         tool = GoldSKLearnClusteringTool(KMeans(n_clusters=2, random_state=0))
         with pytest.raises(
-            ValueError, match="GoldSKLearnClusteringTool only accepts 2D tensors"
+            ValueError, match="GoldSKLearnClusteringTool must be a 2D floating tensor"
         ):
             tool.fit(torch.randn(10, 5, 3), n_clusters=2)
 
@@ -330,7 +328,7 @@ class TestGoldSKLearnClusteringTool:
         tool = GoldSKLearnClusteringTool(KMeans(n_clusters=2, random_state=0))
         tool.fit(torch.randn(10, 5), n_clusters=2)
         with pytest.raises(
-            ValueError, match="GoldSKLearnClusteringTool only accepts 2D tensors"
+            ValueError, match="GoldSKLearnClusteringTool must be a 2D floating tensor"
         ):
             tool.predict(torch.randn(10))
 
@@ -341,7 +339,7 @@ class TestGoldSKLearnClusteringTool:
         tool = GoldSKLearnClusteringTool(KMeans(n_clusters=2, random_state=0))
         tool.fit(torch.randn(10, 5), n_clusters=2)
         with pytest.raises(
-            ValueError, match="GoldSKLearnClusteringTool only accepts 2D tensors"
+            ValueError, match="GoldSKLearnClusteringTool must be a 2D floating tensor"
         ):
             tool.predict(torch.randn(10, 5, 3))
 

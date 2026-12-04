@@ -33,25 +33,23 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from goldener.clusterize import get_random_chunk_assignment
+from goldener.distance import DistanceType
 from goldener.do import GoldDoerWithTable
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,
     get_expr_from_column_name,
+    get_sample_row_from_idx,
     get_valid_table,
     make_batch_ready_for_table,
-    get_sample_row_from_idx,
     sample_indices_for_vectors,
 )
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
-from goldener.distance import DistanceType
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
-    validate_positive_number,
-    validate_positive_integer,
     filter_batch_from_indices,
-    validate_vectorized_input,
-    validate_integer_tensor,
+    validate_batched_tensor,
+    validate_scalar,
 )
 
 logger = getLogger(__name__)
@@ -148,14 +146,20 @@ class GoldDensityWeighingTool(ABC):
             ValueError: If exactly one id tensor is omitted, or a provided tensor
                 is not a 1D integer tensor of the expected length.
         """
-        sample_idx = validate_integer_tensor(
-            sample_idx, 1, num_references, "sample_idx", allow_none=True
+        sample_idx = validate_batched_tensor(
+            sample_idx,
+            1,
+            num_references,
+            "sample_idx",
+            kind="integer",
+            allow_none=True,
         )
-        batch_sample_idx = validate_integer_tensor(
+        batch_sample_idx = validate_batched_tensor(
             batch_sample_idx,
             1,
             num_queries,
             "batch_sample_idx",
+            kind="integer",
             allow_none=True,
         )
         if sample_idx is None and batch_sample_idx is None:
@@ -239,10 +243,20 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
                 positive. Booleans are not accepted for these numeric parameters.
         """
         super().__init__(device)
-        validate_positive_integer(k, "k")
-        validate_positive_integer(distance_batch_size, "distance_batch_size")
-        validate_positive_number(power, "power", allow_zero=True)
-        validate_positive_number(eps, "eps")
+        validate_scalar(
+            k, "k", kind="integer", require_nonnegative=True, allow_zero=False
+        )
+        validate_scalar(
+            distance_batch_size,
+            "distance_batch_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(power, "power", kind="real", require_nonnegative=True)
+        validate_scalar(
+            eps, "eps", kind="real", require_nonnegative=True, allow_zero=False
+        )
         self.k = k
         self.power = float(power)
         self.distance_func = distance.distance_function
@@ -304,7 +318,8 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
             x: Finite floating reference tensor shaped `(num_vectors, feature_dim)`,
                 with positive feature width. Omitted sample ids require at least
                 `k + 2` rows. Provided sample ids require at least `k + 1` rows.
-            batch: Finite floating query tensor shaped `(batch_size, feature_dim)`.
+            batch: Nonempty finite floating query tensor shaped
+                `(batch_size, feature_dim)`.
                 Queries are rows scored against `x`; membership is not checked.
                 Order and duplicates are preserved, and feature width must match `x`.
             sample_idx: Sample id for each reference row, shaped `(num_vectors,)`.
@@ -314,18 +329,28 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
 
         Returns:
             Scores shaped `(batch_size,)`, with the query tensor's dtype and device.
-            An empty query batch returns an empty tensor after the population and
-            identity checks above.
 
         Raises:
-            ValueError: If either input is not a finite floating 2D tensor with
+            ValueError: If either input is not a nonempty finite floating 2D tensor with
                 positive feature width, feature widths differ, the reference
                 population is smaller than the situation requires, exactly one
                 sample-id tensor is provided, or a query has fewer than `k`
                 eligible references.
         """
-        validate_vectorized_input(x, "GoldDensityWeighingTool")
-        validate_vectorized_input(batch, "GoldDensityWeighingTool batch")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
+        validate_batched_tensor(
+            batch,
+            2,
+            None,
+            f"{self.__class__.__name__} batch",
+            kind="floating",
+        )
         if batch.shape[1] != x.shape[1]:
             raise ValueError("batch must have the same feature width as x.")
 
@@ -366,7 +391,7 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
             )
             offset += len(query)
 
-        scored = queries.new_empty((0,)) if not means else torch.cat(means)
+        scored = torch.cat(means)
         return scored.clamp_min(self.eps).pow(self.power).to(batch)
 
     def _mean_eligible_distances(
@@ -547,15 +572,24 @@ class GoldDensityWeigher(GoldDoerWithTable):
         if not isinstance(exclude_same_sample, bool):
             raise ValueError("exclude_same_sample must be a boolean.")
         self.exclude_same_sample = exclude_same_sample
-        validate_positive_integer(
+        validate_scalar(
             weighing_batch_size,
             "weighing_batch_size",
+            kind="integer",
+            require_nonnegative=True,
             allow_zero=False,
             allow_none=True,
         )
         self.weighing_batch_size = weighing_batch_size
         self.reducer = reducer
-        validate_positive_integer(chunk, "chunk", allow_none=True)
+        validate_scalar(
+            chunk,
+            "chunk",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
         self.chunk = chunk
         self.vectorized_key = vectorized_key
         self.include_vectorized_in_table = include_vectorized_in_table
@@ -1296,7 +1330,14 @@ class GoldDensityWeigher(GoldDoerWithTable):
             RuntimeError: If any vector in the table lacks a score, or no scores
                 are found for the requested filter.
         """
-        validate_positive_number(max_raw_score, "max_raw_score", allow_none=True)
+        validate_scalar(
+            max_raw_score,
+            "max_raw_score",
+            kind="real",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
 
         weight_col = get_expr_from_column_name(table, weight_key)
         if table.where(weight_col == None).count() > 0:  # noqa: E711

@@ -31,19 +31,17 @@ from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,
     get_expr_from_column_name,
+    get_sample_row_from_idx,
     get_valid_table,
     make_batch_ready_for_table,
-    get_sample_row_from_idx,
     validate_vector_column,
 )
 from goldener.reduce import GoldReductionTool
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
     filter_batch_from_indices,
-    validate_integer_tensor,
-    validate_positive_integer,
-    validate_vectorized_input,
-    validate_floating_tensor,
+    validate_batched_tensor,
+    validate_scalar,
 )
 
 logger = getLogger(__name__)
@@ -142,7 +140,13 @@ class GoldNearestNeighborNoveltyScoringTool(GoldNoveltyScoringTool):
             ValueError: If `distance_batch_size` is not a positive integer.
         """
         super().__init__(device=device)
-        validate_positive_integer(distance_batch_size, "distance_batch_size")
+        validate_scalar(
+            distance_batch_size,
+            "distance_batch_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
         self.distance = distance
         self.distance_batch_size = distance_batch_size
         self._reference_bank: torch.Tensor | None = None
@@ -161,31 +165,40 @@ class GoldNearestNeighborNoveltyScoringTool(GoldNoveltyScoringTool):
         Raises:
             ValueError: If `x` is empty or violates the 2D floating tensor contract.
         """
-        validate_vectorized_input(x, "GoldNoveltyScoringTool")
-        if x.shape[0] == 0:
-            raise ValueError("The novelty reference must not be empty.")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         self._reference_bank = x.detach().to(self.device).clone().to(torch.float32)
 
     def score(self, x: torch.Tensor) -> torch.Tensor:
         """Return exact minimum reference distance for each query row.
 
         Args:
-            x: Query vectors of shape `(num_vectors, feature_dim)`.
+            x: Nonempty query vectors of shape `(num_vectors, feature_dim)`.
 
         Returns:
             A float32 `(num_vectors,)` tensor on the query's device; higher
             scores mean more novel.
 
         Raises:
-            ValueError: If the tool is unfitted, dimensions mismatch, or a result is non-finite.
+            ValueError: If the tool is unfitted, the query is invalid, feature
+                widths differ, or a result is non-finite.
         """
         if not self.fitted:
             raise ValueError("Fit the novelty scorer before calling score.")
 
-        validate_vectorized_input(x, "GoldNoveltyScoringTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
 
-        if x.shape[0] == 0:
-            raise ValueError("The novelty query must not be empty.")
         assert self._reference_bank is not None
         if x.shape[1] != self._reference_bank.shape[1]:
             raise ValueError(
@@ -326,7 +339,14 @@ class GoldNoveltyScorer(GoldDoerWithTable):
                 is not a positive integer or None.
             NotImplementedError: If `distribute` is True.
         """
-        validate_positive_integer(max_batches, "max_batches", allow_none=True)
+        validate_scalar(
+            max_batches,
+            "max_batches",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
         if isinstance(scorer, dict) and label_key is None:
             raise ValueError(
                 "A label_key must be provided when using a scorer per label."
@@ -663,7 +683,13 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             )
 
             vectors = sample[self.vectorized_key]
-            validate_vectorized_input(vectors, "GoldNoveltyScorer")
+            validate_batched_tensor(
+                vectors,
+                2,
+                None,
+                self.__class__.__name__,
+                kind="floating",
+            )
             vectorized_value = vectors[0]
             scoring_table.add_column(
                 **{
@@ -727,7 +753,13 @@ class GoldNoveltyScorer(GoldDoerWithTable):
         ):
             if self.max_batches is not None and batch_idx >= self.max_batches:
                 break
-            validate_vectorized_input(batch[self.vectorized_key], "GoldNoveltyScorer")
+            validate_batched_tensor(
+                batch[self.vectorized_key],
+                2,
+                None,
+                self.__class__.__name__,
+                kind="floating",
+            )
 
             if "idx_vector" not in batch:
                 starts = batch_idx * self.batch_size
@@ -740,8 +772,8 @@ class GoldNoveltyScorer(GoldDoerWithTable):
 
             for key in ("idx", "idx_vector"):
                 indices = torch.as_tensor(batch[key])
-                validate_integer_tensor(
-                    indices, 1, len(batch[self.vectorized_key]), key
+                validate_batched_tensor(
+                    indices, 1, len(batch[self.vectorized_key]), key, kind="integer"
                 )
             # Remove the vectors already present in the scoring table to avoid duplicates and speed up processing
             if to_exclude_from_batch:
@@ -936,7 +968,14 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             ValueError: If the reducer changes the row count or the scorer fails
                 to return one finite score per query.
         """
-        validate_vectorized_input(vectors, "GoldNoveltyScorer")
+        class_name = self.__class__.__name__
+        validate_batched_tensor(
+            vectors,
+            2,
+            None,
+            class_name,
+            kind="floating",
+        )
         num_vectors = len(vectors)
         if self.reducer is not None:
             vectors = self.reducer.transform(vectors)
@@ -944,7 +983,7 @@ class GoldNoveltyScorer(GoldDoerWithTable):
                 raise ValueError("The reducer must preserve the number of query rows.")
 
         scores = scorer.score(vectors)
-        validate_floating_tensor(scores, 1, num_vectors, "GoldNoveltyScorer")
+        validate_batched_tensor(scores, 1, num_vectors, class_name, kind="floating")
         return scores
 
     @staticmethod
@@ -994,7 +1033,9 @@ class GoldNoveltyScorer(GoldDoerWithTable):
             ValueError: If the index key is unsupported or `label_key` is provided
                 without `label_value`, or `k` is not a nonnegative integer or None.
         """
-        validate_positive_integer(k, "k", allow_none=True, allow_zero=True)
+        validate_scalar(
+            k, "k", kind="integer", allow_none=True, require_nonnegative=True
+        )
 
         if idx_key not in ("idx", "idx_vector"):
             raise ValueError("idx_key must be either 'idx' or 'idx_vector'.")

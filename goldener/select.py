@@ -40,8 +40,8 @@ from goldener.pxt_utils import (
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
-    validate_positive_integer,
-    validate_vectorized_input,
+    validate_scalar,
+    validate_batched_tensor,
     filter_batch_from_indices,
     get_indices_with_labels,
     split_sampling_among_chunks,
@@ -86,8 +86,8 @@ class GoldSelectionTool(ABC):
         """Select a subset of data points from the input data.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             k: The number of data points to select.
             anchors: Optional 2D torch.Tensor of anchor points to consider during selection.
                 The shape should be (num_anchors, feature_dim). If provided, the selection will be performed
@@ -152,8 +152,8 @@ class GoldGreedyKernelPointsSelectionTool(GoldSelectionTool):
         With this method, the anchors are not used for the selection process.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             k: The number of data points to select.
             anchors: Not used in this selection tool, included for compatibility with the base class.
 
@@ -161,7 +161,8 @@ class GoldGreedyKernelPointsSelectionTool(GoldSelectionTool):
             A list of row positions in `x`, not original dataset IDs.
 
         Raises:
-            ValueError: If `x` is not a finite floating 2D tensor with positive feature width.
+            ValueError: If `x` is not a nonempty finite floating 2D tensor with positive
+                feature width.
                 If `k` is greater than the number of data points in `x`.
         """
         if anchors is not None:
@@ -170,7 +171,13 @@ class GoldGreedyKernelPointsSelectionTool(GoldSelectionTool):
                 "The selection will be performed without considering the anchors."
             )
 
-        validate_vectorized_input(x, "GoldGreedyKernelPointsSelectionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_len = len(x)
         if k > x_len:
             raise ValueError("k cannot be greater than the number of data points in x.")
@@ -226,8 +233,8 @@ class GoldGreedyKCenterSelectionTool(GoldSelectionTool):
         with the farthest nearest neighbors among the not selected points.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             k: The number of data points to select.
             anchors: Optional 2D torch.Tensor of anchor points to consider during selection.
                 The shape should be (num_anchors, feature_dim). If provided, the selection
@@ -238,10 +245,17 @@ class GoldGreedyKCenterSelectionTool(GoldSelectionTool):
 
         Raises:
             ValueError:
-                If `x` is not a finite floating 2D tensor with positive feature width.
+                If `x` is not a nonempty finite floating 2D tensor with positive
+                feature width.
                 If `k` is greater than the number of data points in `x`.
         """
-        validate_vectorized_input(x, "GoldGreedyKCenterSelectionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_len = len(x)
         if k > x_len:
             raise ValueError("k cannot be greater than the number of data points in x.")
@@ -338,8 +352,8 @@ class GoldGreedyClosestPointSelectionTool(GoldSelectionTool):
         with the closest nearest neighbors among the not selected points.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             k: The number of data points to select.
             anchors: Not used in this selection tool, included for compatibility with the base class.
 
@@ -348,7 +362,8 @@ class GoldGreedyClosestPointSelectionTool(GoldSelectionTool):
 
         Raises:
             ValueError:
-                If `x` is not a finite floating 2D tensor with positive feature width.
+                If `x` is not a nonempty finite floating 2D tensor with positive
+                feature width.
                 If `k` is greater than the number of data points in `x`.
         """
         if anchors is not None:
@@ -357,7 +372,13 @@ class GoldGreedyClosestPointSelectionTool(GoldSelectionTool):
                 "The selection will be performed without considering the anchors."
             )
 
-        validate_vectorized_input(x, "GoldGreedyClosestPointSelectionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_len = len(x)
         if k > x_len:
             raise ValueError("k cannot be greater than the number of data points in x.")
@@ -429,8 +450,8 @@ class GoldGreedyFarthestPointSelectionTool(GoldSelectionTool):
         with the farthest nearest neighbors among the not selected points.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             k: The number of data points to select.
             anchors: Not used in this selection tool, included for compatibility with the base class.
 
@@ -439,7 +460,8 @@ class GoldGreedyFarthestPointSelectionTool(GoldSelectionTool):
 
         Raises:
             ValueError:
-                If `x` is not a finite floating 2D tensor with positive feature width.
+                If `x` is not a nonempty finite floating 2D tensor with positive
+                feature width.
                 If `k` is greater than the number of data points in `x`.
         """
         if anchors is not None:
@@ -448,7 +470,13 @@ class GoldGreedyFarthestPointSelectionTool(GoldSelectionTool):
                 "The selection will be performed without considering the anchors."
             )
 
-        validate_vectorized_input(x, "GoldGreedyFarthestPointSelectionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_len = len(x)
         if k > x_len:
             raise ValueError("k cannot be greater than the number of data points in x.")
@@ -530,10 +558,22 @@ class GoldZCoreSelectionTool(GoldSelectionTool):
         super().__init__(distance=distance)
 
         self.device = device
-        validate_positive_integer(n_dim_for_score, "n_dim_for_score")
+        validate_scalar(
+            n_dim_for_score,
+            "n_dim_for_score",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
         self.n_dim_for_score = n_dim_for_score
 
-        validate_positive_integer(n_random_anchors, "n_random_anchors")
+        validate_scalar(
+            n_random_anchors,
+            "n_random_anchors",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
         self.n_random_anchors = n_random_anchors
         self.n_redundancy = n_redundancy
         self.redundancy_scale = redundancy_scale
@@ -576,8 +616,8 @@ class GoldZCoreSelectionTool(GoldSelectionTool):
         """Select a subset of data points from the ZCore algorithm.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             k: The number of data points to select.
             anchors: This selection tool does not use anchors, included for compatibility with the base class.
 
@@ -586,11 +626,18 @@ class GoldZCoreSelectionTool(GoldSelectionTool):
 
         Raises:
             ValueError:
-                If `x` is not a finite floating 2D tensor with positive feature width.
+                If `x` is not a nonempty finite floating 2D tensor with positive
+                feature width.
                 If `k` is greater than the number of data points in `x`.
                 if `n_dim_for_score` is greater than the number of dimensions in `x`.
         """
-        validate_vectorized_input(x, "GoldZCoreSelectionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_len = len(x)
         if k > x_len:
             raise ValueError("k cannot be greater than the number of data points in x.")
@@ -975,7 +1022,13 @@ class GoldSelector(GoldDoerWithTable):
                     "When select_size is a float, it must be in the range ]0.0, 1.0]."
                 )
         else:
-            validate_positive_integer(select_size, "select_size")
+            validate_scalar(
+                select_size,
+                "select_size",
+                kind="integer",
+                require_nonnegative=True,
+                allow_zero=False,
+            )
 
         selection_table = self.setup_selection_table(select_from)
         if isinstance(select_from, Dataset):
