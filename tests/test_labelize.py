@@ -109,11 +109,13 @@ def test_prediction_resume_ids_and_retrieval(
     partial = first.predict_in_table(source)
     assert len(first.get_label_predictions(partial, "scores")) == 2
 
-    restored = GoldLabelPredictor(predictor=tool, **settings)
-    tool.predict = Mock(wraps=tool.predict)
+    restored_tool = GoldKnnLabelPredictionTool(k=1)
+    restored_tool.fit(vectors, vectors)
+    restored = GoldLabelPredictor(predictor=restored_tool, **settings)
+    restored_tool.predict = Mock(wraps=restored_tool.predict)
     completed = restored.predict_in_table(source)
-    assert tool.predict.call_count == 1
-    assert len(tool.predict.call_args.args[0]) == 1
+    assert restored_tool.predict.call_count == 1
+    assert len(restored_tool.predict.call_args.args[0]) == 1
     assert completed.count() == 3
     assert ("v" in completed.columns()) == (source_type == "dataset" or retain_vectors)
     assert {

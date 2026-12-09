@@ -270,7 +270,7 @@ class GoldLabelPredictor(GoldDoerWithTable):
         predictor: Label prediction tool. Fit it before predicting query vectors.
         vectorized_key: Key containing vectorized data. Defaults to "vectorized".
         prediction_key: Column name for class confidences. Defaults to "prediction".
-        chunk: Optional chunk setting. Prediction currently uses `batch_size`.
+        chunk: Optional chunk setting. Use to distribute prediction across multiple machines. Defaults to None for single-machine processing.
         include_vectorized_in_table: Whether to retain query vectors from Table
             inputs. Defaults to False. Dataset inputs always retain vectors.
             Retained bfloat16 tensors are converted to float32 for storage.
