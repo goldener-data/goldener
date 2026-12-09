@@ -5,6 +5,7 @@ import torch
 import numpy as np
 
 import pixeltable as pxt
+from pixeltable.type_system import ArrayType
 
 from goldener.pxt_utils import (
     create_pxt_table_from_sample,
@@ -24,6 +25,7 @@ from goldener.pxt_utils import (
     get_max_value_in_column,
     count_computed_elements,
     get_chunk_view,
+    validate_vector_column,
 )
 
 
@@ -178,6 +180,55 @@ class TestGetExprFromColumnName:
     def test_invalid_column_name(self, test_table):
         with pytest.raises(ValueError, match="Column 'invalid_column' does not exist"):
             get_expr_from_column_name(test_table, "invalid_column")
+
+
+class TestValidateVectorColumn:
+    @pytest.mark.parametrize(
+        "column_type, valid",
+        [
+            pytest.param(
+                ArrayType(shape=(1,), dtype=np.dtype(np.float32), nullable=True),
+                True,
+                id="single-feature",
+            ),
+            pytest.param(
+                ArrayType(shape=(None,), dtype=np.dtype(np.float32), nullable=True),
+                True,
+                id="unspecified-width",
+            ),
+            pytest.param(pxt.Float, False, id="scalar-column"),
+            pytest.param(pxt.Array, False, id="unspecified-rank"),
+            pytest.param(
+                ArrayType(shape=(), dtype=np.dtype(np.float32), nullable=True),
+                False,
+                id="scalar-array",
+            ),
+            pytest.param(
+                ArrayType(shape=(2, 3), dtype=np.dtype(np.float32), nullable=True),
+                False,
+                id="matrix-array",
+            ),
+            pytest.param(
+                ArrayType(shape=(0,), dtype=np.dtype(np.float32), nullable=True),
+                False,
+                id="zero-width",
+            ),
+        ],
+    )
+    def test_column_shape(self, test_table, column_type, valid):
+        test_table.add_column(features=column_type)
+
+        if valid:
+            validate_vector_column(test_table, "features")
+        else:
+            with pytest.raises(
+                ValueError, match="vector column has an incompatible shape"
+            ):
+                validate_vector_column(test_table, "features")
+
+    def test_missing_column(self, test_table):
+        with pytest.raises(KeyError, match="missing_vector"):
+            validate_vector_column(test_table, "missing_vector")
 
 
 class TestCreatePxtDirsForPath:
