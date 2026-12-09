@@ -8,7 +8,7 @@ from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
 from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
 from goldener.embed import GoldTorchEmbeddingTool, GoldTorchEmbeddingToolConfig
-from goldener.labelize import GoldLabelPredictor
+from goldener.labelize import GoldKnnLabelPredictionTool, GoldLabelPredictor
 from goldener.novelty import GoldNearestNeighborNoveltyScoringTool, GoldNoveltyScorer
 from goldener.select import GoldGreedyKCenterSelectionTool, GoldSelector
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
@@ -51,6 +51,8 @@ def _table_doer(cls):
         kwargs["scorer"] = GoldNearestNeighborNoveltyScoringTool()
     elif cls is GoldSelector:
         kwargs["selection_tool"] = GoldGreedyKCenterSelectionTool(device="cpu")
+    elif cls is GoldLabelPredictor:
+        kwargs["predictor"] = GoldKnnLabelPredictionTool()
     return partial(cls, **kwargs)
 
 
@@ -61,7 +63,9 @@ def test_defaults(make_doer):
     assert doer.allow_existing is True
     assert doer.drop_table is False
     assert doer.max_batches is None
-    if isinstance(doer, (GoldSelector, GoldDensityWeigher, GoldNoveltyScorer)):
+    if isinstance(
+        doer, (GoldSelector, GoldDensityWeigher, GoldNoveltyScorer, GoldLabelPredictor)
+    ):
         assert doer.include_vectorized_in_table is False
     if isinstance(doer, GoldDoerWithTable):
         assert doer.collate_fn is collate_keeping_sequences_as_sequences
@@ -87,8 +91,9 @@ def test_custom_settings(make_doer):
             min_pxt_insert_size=10,
             batch_size=4,
             num_workers=2,
-            label_key="labels",
         )
+        if make_doer.func is not GoldLabelPredictor:
+            kwargs["label_key"] = "labels"
 
     doer = make_doer(**kwargs)
 
@@ -102,7 +107,7 @@ def test_custom_settings(make_doer):
         assert doer.batch_size == 4
         assert doer.num_workers == 2
         assert doer.table_path == "unit_test.doer"
-        assert doer.label_key == "labels"
+        assert doer.label_key == kwargs.get("label_key")
 
 
 class _DoerWithKeys(GoldDoerWithTable):
