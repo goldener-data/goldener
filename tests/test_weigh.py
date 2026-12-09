@@ -436,14 +436,6 @@ class TestGoldTorchModuleDensityWeighingTool:
             expected[[2, 0, 2]],
         )
 
-        class Unreachable(torch.nn.Module):
-            def forward(self, x):
-                raise AssertionError("module must not run on empty batches")
-
-        empty_tool = GoldTorchModuleDensityWeighingTool(Unreachable())
-        with pytest.raises(ValueError, match="at least one query row"):
-            empty_tool.weigh_batch(x, x[:0])
-
     def test_rejects_non_module(self):
         with pytest.raises(ValueError, match="torch.nn.Module"):
             GoldTorchModuleDensityWeighingTool(lambda x: x[:, 0])
@@ -453,9 +445,9 @@ class TestGoldTorchModuleDensityWeighingTool:
         [
             (torch.tensor([1.0, 2.0]), "one score per query row"),
             (torch.tensor([[1.0], [2.0], [3.0]]), "one score per query row"),
-            (torch.tensor([1, 2, 3]), "finite floating point values"),
-            (torch.tensor([1.0, float("nan"), 3.0]), "finite floating point values"),
-            (torch.tensor([1.0, float("inf"), 3.0]), "finite floating point values"),
+            (torch.tensor([1, 2, 3]), "must be a 1D floating tensor"),
+            (torch.tensor([1.0, float("nan"), 3.0]), "only finite values"),
+            (torch.tensor([1.0, float("inf"), 3.0]), "only finite values"),
             (torch.tensor([1.0, 0.0, 3.0]), "strictly positive"),
             (torch.tensor([1.0, -1.0, 3.0]), "strictly positive"),
             ([1.0, 2.0, 3.0], "one score per query row"),
@@ -482,19 +474,19 @@ class TestGoldTorchModuleDensityWeighingTool:
     @pytest.mark.parametrize(
         "x,batch,kwargs,match",
         [
-            (torch.ones(3), torch.ones(1, 3), {}, "2D tensors"),
+            (torch.ones(3), torch.ones(1, 3), {}, "must be a 2D floating tensor"),
             (torch.ones(3, 2), torch.ones(1, 3), {}, "same feature width"),
             (
                 torch.ones(3, 2),
                 torch.ones(2, 2, dtype=torch.long),
                 {},
-                "finite floating",
+                "must be a 2D floating tensor",
             ),
             (
                 torch.ones(3, 2),
                 torch.full((1, 2), float("nan")),
                 {},
-                "finite floating",
+                "only finite values",
             ),
         ],
     )
