@@ -316,6 +316,27 @@ weighted = weigher.weigh_in_table(vectors)
 sample_weights = GoldDensityWeigher.get_weights_per_idx(weighted)
 ```
 
+## Predicting labels from annotated examples
+
+If you've labeled part of a dataset, `GoldLabelPredictor` can suggest labels for the rest.
+It uses embeddings to find similar annotated examples. Each neighbor votes for its labels,
+and the scores show how many neighbors agree on each label. Use the suggestions to speed up
+annotation and focus review on samples where neighbors disagree.
+
+```python
+from goldener import GoldKnnLabelPredictionTool, GoldLabelPredictor
+
+# reference_vectors contains embeddings from labeled samples.
+# reference_targets marks their labels, with one column per class.
+# query_vectors is a PixelTable table of embeddings from unlabeled samples.
+tool = GoldKnnLabelPredictionTool(k=5)
+tool.fit(reference_vectors, reference_targets)
+predictor = GoldLabelPredictor("label_predictions", predictor=tool)
+predictions = predictor.predict_in_table(query_vectors)
+```
+
+The result table gives a score for each label based on votes from the five nearest annotated examples.
+
 # Installation
 
 Installing Goldener is as simple as running the following command:
