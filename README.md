@@ -284,6 +284,36 @@ batch_sampler = GoldClusterizedBatchSampler(
 )
 ```
 
+## Introduce atypical samples gradually
+
+When a model is new to a dataset, less common examples can be harder to learn from at the start of training. A curriculum sampler can begin with the most typical embedding neighborhoods and admit more atypical samples over later epochs. Density provides an embedding-space estimate of how typical a sample is. It can differ from task difficulty.
+
+```python
+from torch.utils.data import DataLoader
+from goldener import GoldDensityWeightsCurriculumBatchSampler, GoldDensityWeigher, PacingFunction
+
+# `training_data` contains mapping items with a `vectorized` tensor.
+# Configure a fresh or compatible persistent table for the ordered dataset.
+weigher = GoldDensityWeigher(table_path="training_density", vectorized_key="vectorized")
+sampler = GoldDensityWeightsCurriculumBatchSampler(
+    training_data,
+    batch_size=32,
+    weigher=weigher,
+    pacing=PacingFunction.LINEAR,
+    start_ratio=0.3,
+    full_data_epoch=10,
+)
+loader = DataLoader(training_data, batch_sampler=sampler)
+for epoch in range(30):
+    sampler.set_epoch(epoch)
+    for batch in loader:
+        ...
+```
+
+The sampler ranks samples once by their mean density score and grows the admitted prefix according to the pacing schedule.
+To evaluate a schedule directly, use `PacingFunction.LINEAR.pacing_function(0.5)`,
+which returns `0.5` halfway to the full-data epoch.
+
 ## Weighting samples by embedding density
 
 `GoldDensityWeigher` gives larger scores to samples in sparse embedding neighborhoods.
