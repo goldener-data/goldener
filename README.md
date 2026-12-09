@@ -337,6 +337,8 @@ predictions = predictor.predict_in_table(query_vectors)
 
 The result table gives a score for each label based on votes from the five nearest annotated examples.
 
+Try the predictor on synthetic audio clips and use the votes to decide which part of a recording to listen to first. [Which recordings contain an alarm?](docs/posts/GOLD_LABEL_PREDICTION.md)
+
 # Installation
 
 Installing Goldener is as simple as running the following command:
