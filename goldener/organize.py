@@ -1,15 +1,16 @@
 """Organize data into balanced or progressively expanding training batches.
 
-`GoldClusterizedBatchSampler` balances batches across clusters. `GoldCurriculumBatchSampler`
+`GoldClusterizedBatchSampler` balances batches across clusters. `GoldDensityWeightsCurriculumBatchSampler`
 admits samples in ascending embedding-density order according to a pacing schedule.
 
 - `ExhaustedClusterStrategy` controls how cluster-balanced sampling handles depleted pools.
 - `PacingFunction` selects the schedule used by the curriculum sampler.
 - `GoldClusterizedBatchSampler` orchestrates embedding, vectorization, clustering, and balanced batches.
-- `GoldCurriculumBatchSampler` orchestrates optional embedding and vectorization, density scoring, and easy-to-hard batches.
+- `GoldDensityWeightsCurriculumBatchSampler` orchestrates optional embedding and vectorization, density scoring, and easy-to-hard batches.
 """
 
 from enum import Enum
+from hashlib import sha256
 import math
 from statistics import mean
 from typing import Callable
@@ -522,7 +523,7 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         """
         if isinstance(dataset, IterableDataset):
             raise ValueError(
-                "GoldCurriculumBatchSampler requires a map-style dataset, not an iterable dataset."
+                "GoldDensityWeightsCurriculumBatchSampler requires a map-style dataset."
             )
 
         self._set_config(
@@ -546,6 +547,7 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
             else vectorizer.vectorize_in_table(description)
         )
         weight_table = weigher.weigh_in_table(vectorized)
+
         weights = weigher.get_weights_per_idx(
             weight_table,
             weight_key=weigher.weight_key,
@@ -557,6 +559,10 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         # sort the indices from lowest to highest weight, breaking ties by dataset position
         # small weight means high density
         self._ranked_indices = sorted(weights, key=lambda idx: (weights[idx], idx))
+        ranking_digest = sha256()
+        for idx in self._ranked_indices:
+            ranking_digest.update(idx.to_bytes(8, "big", signed=True))
+        self._ranking_fingerprint = ranking_digest.hexdigest()
 
     @property
     def batch_size(self) -> int:
@@ -623,6 +629,10 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
             require_nonnegative=True,
             allow_zero=False,
         )
+        if not isinstance(pacing, PacingFunction):
+            raise ValueError("pacing must be a PacingFunction.")
+        if not isinstance(shuffle, bool):
+            raise ValueError("shuffle must be a boolean.")
 
         self.shuffle = shuffle
         self.generator = generator
@@ -654,8 +664,9 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
             epoch: Nonnegative epoch number.
 
         Returns:
-            A dictionary with `epoch`, `ratio`, `num_samples` (admitted count),
-            `num_yielded_samples` (after `drop_last`), and `num_batches`.
+            A dictionary with `epoch`, `batch_size`, `ratio`, `num_samples`
+            (admitted count), `num_yielded_samples` (after `drop_last`), and
+            `num_batches`.
 
         Raises:
             ValueError: If `epoch` is not a nonnegative integer.
@@ -732,30 +743,38 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         """Return an independent epoch-boundary checkpoint.
 
         Returns:
-            A versioned state containing the next epoch, sampling configuration,
-            ranking fingerprint, and a cloned advanced generator state.
+            The next epoch, a fingerprint of the ordered sample indices, and the
+            sampling configuration with a cloned generator state when supplied.
         """
         return {
             "next_epoch": self._next_epoch,
+            "ranking_fingerprint": self._ranking_fingerprint,
             "config": self._current_config,
         }
 
     def load_state_dict(self, state: dict) -> None:
-        """Restore a compatible epoch-boundary checkpoint atomically.
+        """Restore saved settings and the next epoch for the same sample ranking.
 
         Args:
             state: Checkpoint returned by `state_dict`.
 
         Raises:
-            ValueError: If the version, configuration, ranking, epoch, or generator
-                state is invalid. The sampler remains unchanged on failure.
+            ValueError: If the ranking fingerprint is missing or differs from the
+                current ranking, or if the configuration, epoch, or generator state
+                is invalid. The sampler remains unchanged on failure.
         """
+        fingerprint = state.get("ranking_fingerprint")
+        if not isinstance(fingerprint, str) or fingerprint != self._ranking_fingerprint:
+            raise ValueError(
+                "Curriculum sampler checkpoint must contain a matching ranking fingerprint."
+            )
+
         next_epoch = state["next_epoch"]
         validate_scalar(
             next_epoch, "next_epoch", kind="integer", require_nonnegative=True
         )
 
-        generator_state = state["generator_state"]
+        generator_state = state["config"]["generator_state"]
         if generator_state is not None:
             if (
                 not isinstance(generator_state, torch.Tensor)

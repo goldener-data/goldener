@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 import torch
 from torch.utils.data import Dataset, Subset
@@ -46,6 +48,14 @@ class ColumnDensityWeigher(GoldDensityWeighingTool):
 
     def weigh_batch(self, x, batch, sample_idx=None, batch_sample_idx=None):
         return batch[:, 0]
+
+
+@pytest.fixture
+def pxt_unit_test_dir():
+    pxt.drop_dir("unit_test", force=True)
+    pxt.create_dir("unit_test", if_exists="ignore")
+    yield
+    pxt.drop_dir("unit_test", force=True)
 
 
 @pytest.fixture(scope="function")
@@ -153,14 +163,8 @@ def get_sampling_details_from_epochs(
     }
 
 
+@pytest.mark.usefixtures("pxt_unit_test_dir")
 class TestGoldClusterizedBatchSampler:
-    def setup_method(self):
-        pxt.drop_dir("unit_test", force=True)
-        pxt.create_dir("unit_test", if_exists="ignore")
-
-    def teardown_method(self):
-        pxt.drop_dir("unit_test", force=True)
-
     def test_simple_usage(self, clusterizer):
         dataset = DummyDataset(
             [{"vectorized": torch.rand(4), "idx": idx} for idx in range(20)]
@@ -471,119 +475,254 @@ class TestGoldClusterizedBatchSampler:
             batch_sampler.get_sampling_details(**duration)
 
 
-class TestGoldCurriculumBatchSampler:
-    def setup_method(self):
-        pxt.drop_dir("unit_test", force=True)
-        pxt.create_dir("unit_test", if_exists="ignore")
-
-    def teardown_method(self):
-        pxt.drop_dir("unit_test", force=True)
-
-    def make_sampler(self, *, name="curriculum", values=None, batch_size=2, **kwargs):
-        values = [4.0, 1.0, 3.0, 2.0, 5.0] if values is None else values
-        dataset = DummyDataset(
-            [
-                {"idx": 100 + i * 10, "vectorized": torch.tensor([v, 0.0])}
-                for i, v in enumerate(values)
-            ]
-        )
-        weigher = GoldDensityWeigher(
-            f"unit_test.{name}",
-            weigher=ColumnDensityWeigher(),
-            vectorized_key="vectorized",
-            weight_key="density",
-            batch_size=2,
-            allow_existing=False,
-        )
-        options = {
-            "start_ratio": 0.4,
-            "full_data_epoch": 4,
-            "shuffle": False,
-        }
+@pytest.fixture
+def make_curriculum_sampler():
+    def make_sampler(weights=None, **kwargs):
+        if weights is None:
+            weights = {0: 4.0, 1: 1.0, 2: 3.0, 3: 2.0, 4: 5.0}
+        dataset = DummyDataset([{} for _ in weights])
+        weigher = Mock(spec=GoldDensityWeigher)
+        weigher.weight_key = "density"
+        weigher.get_weights_per_idx.return_value = weights
+        options = dict(batch_size=2, start_ratio=0.4, full_data_epoch=4, shuffle=False)
         options.update(kwargs)
-        return dataset, GoldDensityWeightsCurriculumBatchSampler(
-            dataset=dataset,
-            batch_size=batch_size,
-            weigher=weigher,
-            **options,
+        return GoldDensityWeightsCurriculumBatchSampler(
+            dataset, weigher=weigher, **options
         )
 
+    return make_sampler
+
+
+class TestGoldDensityWeightsCurriculumBatchSampler:
     @pytest.mark.parametrize(
-        "pacing, expected, midpoint_progress",
+        "pacing, counts, midpoint_progress, midpoint_ratio",
         [
-            (PacingFunction.LINEAR, [2, 3, 4, 5, 5], 0.5),
-            (PacingFunction.ROOT, [2, 4, 5, 5, 5], 0.7071067812),
-            (PacingFunction.STEP, [2, 2, 2, 2, 5], 0.0),
-            (PacingFunction.EXPONENTIAL, [2, 3, 4, 4, 5], 0.3775406688),
+            pytest.param(
+                PacingFunction.LINEAR, [2, 3, 4, 5, 5, 5], 0.5, 0.7, id="linear"
+            ),
+            pytest.param(
+                PacingFunction.ROOT,
+                [2, 4, 5, 5, 5, 5],
+                0.7071067812,
+                0.8242640687,
+                id="root",
+            ),
+            pytest.param(PacingFunction.STEP, [2, 2, 2, 2, 5, 5], 0.0, 0.4, id="step"),
+            pytest.param(
+                PacingFunction.EXPONENTIAL,
+                [2, 3, 4, 4, 5, 5],
+                0.3775406688,
+                0.6265244013,
+                id="exponential",
+            ),
         ],
     )
-    def test_pacing_and_easy_to_hard_order(self, pacing, expected, midpoint_progress):
-        g = pacing.pacing_function
-        assert g(0.0) == 0.0
-        assert g(0.5) == pytest.approx(midpoint_progress)
-        assert g(1.0) == 1.0
-        _, sampler = self.make_sampler(pacing=pacing)
-        midpoint_ratio = (
-            sampler.start_ratio + (1 - sampler.start_ratio) * midpoint_progress
+    def test_pacing_and_easy_to_hard_order(
+        self, make_curriculum_sampler, pacing, counts, midpoint_progress, midpoint_ratio
+    ):
+        pacing_function = pacing.pacing_function
+        assert [pacing_function(t) for t in (0.0, 0.5, 1.0)] == pytest.approx(
+            [0.0, midpoint_progress, 1.0]
         )
-        assert sampler.get_info_for_epoch(2)["ratio"] == pytest.approx(midpoint_ratio)
-        for epoch, count in enumerate(expected):
-            info = sampler.get_info_for_epoch(epoch)
-            assert info["num_samples"] == count
-            sampler.set_epoch(epoch)
-            batches = list(sampler)
-            selected = [index for batch in batches for index in batch]
-            assert selected == [1, 3, 2, 0, 4][:count]
-        assert sampler.get_info_for_epoch(5)["ratio"] == 1.0
-        assert sampler.get_info_for_epoch(5)["num_samples"] == 5
 
-    def test_local_ids_rank_ties_and_subset_mapping(self):
+        sampler = make_curriculum_sampler(pacing=pacing)
+        assert sampler.get_info_for_epoch(2)["ratio"] == pytest.approx(midpoint_ratio)
+        assert sampler.get_info_for_epoch(5)["ratio"] == 1.0
+        for epoch, count in enumerate(counts):
+            assert sampler.get_info_for_epoch(epoch)["num_samples"] == count
+            assert [index for batch in sampler for index in batch] == [1, 3, 2, 0, 4][
+                :count
+            ]
+
+    @pytest.mark.parametrize(
+        "size, options, admitted, batches",
+        [
+            pytest.param(
+                5, {"start_ratio": 1}, 5, [[0, 1], [2, 3], [4]], id="partial-last"
+            ),
+            pytest.param(
+                5,
+                {"start_ratio": 1, "drop_last": True},
+                5,
+                [[0, 1], [2, 3]],
+                id="drop-last",
+            ),
+            pytest.param(
+                5, {"batch_size": 3, "drop_last": True}, 2, [], id="no-full-batch"
+            ),
+            pytest.param(
+                100,
+                {"start_ratio": 0.07, "batch_size": 3},
+                7,
+                [[0, 1, 2], [3, 4, 5], [6]],
+                id="integer-rounding",
+            ),
+        ],
+    )
+    def test_batch_counts_match_iteration(
+        self, make_curriculum_sampler, size, options, admitted, batches
+    ):
+        sampler = make_curriculum_sampler(
+            weights={idx: float(idx) for idx in range(size)}, **options
+        )
+        assert len(sampler) == len(batches)
+        assert sampler.get_info_for_epoch(0) == {
+            "epoch": 0,
+            "batch_size": sampler.batch_size,
+            "ratio": sampler.start_ratio,
+            "num_samples": admitted,
+            "num_yielded_samples": sum(map(len, batches)),
+            "num_batches": len(batches),
+        }
+        assert list(sampler) == batches
+        assert sampler.state_dict()["next_epoch"] == 1
+
+    def test_iterators_reserve_epoch_on_first_advance(self, make_curriculum_sampler):
+        sampler = make_curriculum_sampler()
+        pending = iter(sampler)
+        assert sampler.state_dict()["next_epoch"] == 0
+
+        first = iter(sampler)
+        assert next(first) == [1, 3]
+        assert sampler.state_dict()["next_epoch"] == 1
+
+        sampler.set_epoch(4)
+        assert list(first) == []
+        assert list(pending) == [[1, 3], [2, 0], [4]]
+        assert sampler.state_dict()["next_epoch"] == 5
+
+    def test_epoch_info_and_length_leave_shuffling_unchanged(
+        self, make_curriculum_sampler
+    ):
+        generator = torch.Generator().manual_seed(73)
+        sampler = make_curriculum_sampler(generator=generator, shuffle=True)
+        initial_state = generator.get_state()
+        assert len(sampler) == 1
+        assert sampler.get_info_for_epoch(3)["num_batches"] == 3
+        assert sampler.state_dict()["next_epoch"] == 0
+        assert torch.equal(generator.get_state(), initial_state)
+
+    def test_checkpoint_restores_settings_and_replays_advanced_generator(
+        self, make_curriculum_sampler
+    ):
+        generator = torch.Generator().manual_seed(812)
+        sampler = make_curriculum_sampler(generator=generator, shuffle=True)
+        initial_state = generator.get_state()
+        list(sampler)
+        state = sampler.state_dict()
+        saved_generator_state = state["config"]["generator_state"].clone()
+        assert not torch.equal(saved_generator_state, initial_state)
+        expected_batches = list(sampler)
+
+        resumed = make_curriculum_sampler(batch_size=3, start_ratio=1, drop_last=True)
+        resumed.load_state_dict(state)
+        assert resumed.batch_size == 2
+        assert resumed.start_ratio == 0.4
+        assert resumed.shuffle
+        assert not resumed.drop_last
+        assert torch.equal(resumed.generator.get_state(), saved_generator_state)
+        assert list(resumed) == expected_batches
+        assert torch.equal(state["config"]["generator_state"], saved_generator_state)
+
+        resumed_state = resumed.generator.get_state()
+        resumed.state_dict()["config"]["generator_state"].zero_()
+        assert torch.equal(resumed.generator.get_state(), resumed_state)
+
+    @pytest.mark.parametrize(
+        "change, weights, match",
+        [
+            pytest.param(
+                lambda state: state["config"].update(batch_size=0),
+                None,
+                "batch_size",
+                id="invalid-config",
+            ),
+            pytest.param(
+                lambda state: state["config"].update(generator_state=torch.zeros(2)),
+                None,
+                "CPU uint8 tensor",
+                id="invalid-generator-state",
+            ),
+            pytest.param(
+                lambda state: state.pop("ranking_fingerprint"),
+                None,
+                "ranking fingerprint",
+                id="missing-ranking",
+            ),
+            pytest.param(
+                None,
+                {0: 5.0, 1: 1.0, 2: 3.0, 3: 2.0, 4: 4.0},
+                "ranking fingerprint",
+                id="different-ranking",
+            ),
+        ],
+    )
+    def test_invalid_checkpoint_leaves_sampler_unchanged(
+        self, make_curriculum_sampler, change, weights, match
+    ):
+        sampler = make_curriculum_sampler(generator=torch.Generator().manual_seed(812))
+        sampler.set_epoch(4)
+        state = sampler.state_dict()
+        if change is not None:
+            change(state)
+
+        generator = torch.Generator().manual_seed(7)
+        resumed = make_curriculum_sampler(
+            weights=weights, batch_size=3, generator=generator
+        )
+        initial_state = generator.get_state()
+        with pytest.raises(ValueError, match=match):
+            resumed.load_state_dict(state)
+        assert resumed.state_dict()["next_epoch"] == 0
+        assert resumed.batch_size == 3
+        assert resumed.generator is generator
+        assert torch.equal(generator.get_state(), initial_state)
+
+    @pytest.mark.parametrize(
+        "options, match",
+        [
+            pytest.param({"batch_size": True}, "batch_size", id="boolean-batch-size"),
+            pytest.param({"start_ratio": 0}, "start_ratio", id="zero-start-ratio"),
+            pytest.param(
+                {"start_ratio": 1.1}, "start_ratio", id="start-ratio-above-one"
+            ),
+            pytest.param(
+                {"full_data_epoch": 0}, "full_data_epoch", id="zero-full-data-epoch"
+            ),
+            pytest.param({"pacing": "linear"}, "pacing", id="non-enum-pacing"),
+            pytest.param({"shuffle": 1}, "shuffle", id="non-boolean-shuffle"),
+        ],
+    )
+    def test_rejects_invalid_options(self, make_curriculum_sampler, options, match):
+        with pytest.raises(ValueError, match=match):
+            make_curriculum_sampler(**options)
+
+
+@pytest.mark.usefixtures("pxt_unit_test_dir")
+class TestCurriculumDensityIntegration:
+    def test_knn_ranks_nested_subset_positions_including_repeats_and_ties(self):
         base = DummyDataset(
             [
-                {"idx": 41, "vectorized": torch.tensor([2.0, 0.0])},
-                {"idx": 88, "vectorized": torch.tensor([1.0, 0.0])},
-                {"idx": 14, "vectorized": torch.tensor([1.0, 0.0])},
+                {
+                    "idx": idx,
+                    "idx_vector": idx + 100,
+                    "vectorized": torch.tensor([value, 0.0]),
+                }
+                for idx, value in [(41, 20.0), (88, 0.0), (14, 5.0), (9, -5.0)]
             ]
         )
-        subset = Subset(Subset(base, [2, 1, 2]), [2, 0, 1])
-        weigher = GoldDensityWeigher(
-            "unit_test.curriculum_subset",
-            weigher=ColumnDensityWeigher(),
-            vectorized_key="vectorized",
-            batch_size=2,
-            allow_existing=False,
-        )
-        sampler = GoldDensityWeightsCurriculumBatchSampler(
-            subset,
-            2,
-            weigher,
-            start_ratio=1,
-            shuffle=False,
-        )
-        assert list(sampler) == [[0, 1], [2]]
-
-    def test_real_knn_density_weigher(self):
-        dataset = DummyDataset(
-            [
-                {"vectorized": torch.tensor([value, 0.0])}
-                for value in [20.0, 0.1, 4.0, 0.0, 9.0, 0.2, 1.0]
-            ]
-        )
+        subset = Subset(Subset(base, [2, 0, 1, 3]), [1, 2, 3, 2, 0])
         weigher = GoldDensityWeigher(
             "unit_test.curriculum_knn",
             weigher=GoldKnnDensityWeighingTool(k=1),
             vectorized_key="vectorized",
-            batch_size=3,
-            allow_existing=False,
+            batch_size=2,
         )
         sampler = GoldDensityWeightsCurriculumBatchSampler(
-            dataset,
-            7,
-            weigher,
-            start_ratio=1,
-            shuffle=False,
+            subset, 2, weigher, start_ratio=1, shuffle=False
         )
-        assert [index for batch in sampler for index in batch] == [1, 3, 5, 6, 2, 4, 0]
+        assert list(sampler) == [[1, 3], [2, 4], [0]]
+        assert [sample["idx"] for sample in subset] == [41, 88, 9, 88, 14]
 
     def test_composed_stages_rank_mean_vector_scores_with_custom_weight_key(
         self, descriptor, vectorizer
@@ -617,123 +756,6 @@ class TestGoldCurriculumBatchSampler:
             shuffle=False,
         )
         assert list(sampler) == [[2, 1], [0, 3]]
-
-    def test_state_replays_advanced_generator_and_validates_config(self):
-        generator = torch.Generator().manual_seed(812)
-        _, sampler = self.make_sampler(generator=generator, shuffle=True)
-        initial_generator_state = generator.get_state().clone()
-        list(sampler)
-        state = sampler.state_dict()
-        state_copy = state["generator_state"].clone()
-        assert not torch.equal(initial_generator_state, state_copy)
-        next_batches = list(sampler)
-
-        _, resumed = self.make_sampler(
-            name="curriculum_resume", generator=torch.Generator(), shuffle=True
-        )
-        replay_state = dict(state, generator_state=state_copy)
-        resumed.load_state_dict(replay_state)
-        assert list(resumed) == next_batches
-        assert torch.equal(state["generator_state"], state_copy)
-
-        snapshot = resumed.state_dict()
-        snapshot["generator_state"].zero_()
-        assert not torch.equal(
-            snapshot["generator_state"], resumed.generator.get_state()
-        )
-
-        bad = dict(state)
-        bad["config"] = (*state["config"][:-1], 99)
-        before = resumed.state_dict()
-        with pytest.raises(ValueError, match="configuration"):
-            resumed.load_state_dict(bad)
-        assert resumed.state_dict()["next_epoch"] == before["next_epoch"]
-        assert torch.equal(
-            resumed.state_dict()["generator_state"], before["generator_state"]
-        )
-
-        bad_generator_state = dict(replay_state, generator_state=torch.zeros(2))
-        with pytest.raises(ValueError, match="CPU uint8 tensor"):
-            resumed.load_state_dict(bad_generator_state)
-        assert torch.equal(
-            resumed.state_dict()["generator_state"], before["generator_state"]
-        )
-
-        _, differently_ranked = self.make_sampler(
-            name="curriculum_different_rank",
-            values=[5.0, 1.0, 3.0, 2.0, 4.0],
-            shuffle=True,
-        )
-        with pytest.raises(ValueError, match="ranking"):
-            differently_ranked.load_state_dict(replay_state)
-
-    def test_len_info_drop_last_and_epoch_reservation(self):
-        generator = torch.Generator().manual_seed(73)
-        _, sampler = self.make_sampler(
-            start_ratio=1, drop_last=True, generator=generator
-        )
-        assert len(sampler) == 2
-        generator_state = generator.get_state().clone()
-        next_epoch = sampler.state_dict()["next_epoch"]
-        sampler.get_info_for_epoch(3)
-        len(sampler)
-        assert sampler.state_dict()["next_epoch"] == next_epoch
-        assert torch.equal(generator.get_state(), generator_state)
-        assert sampler.get_info_for_epoch(0) == {
-            "epoch": 0,
-            "ratio": 1.0,
-            "num_samples": 5,
-            "num_yielded_samples": 4,
-            "num_batches": 2,
-        }
-        first = iter(sampler)
-        second = iter(sampler)
-        assert next(first) == [1, 3]
-        assert next(second) == [1, 3]
-        assert list(first) == [[2, 0]]
-        assert len(sampler) == 2
-
-        _, variable = self.make_sampler(name="curriculum_variable_epoch")
-        first_epoch = iter(variable)
-        assert next(first_epoch) == [1, 3]
-        variable.set_epoch(4)
-        later_epoch = iter(variable)
-        assert next(later_epoch) == [1, 3]
-        assert list(first_epoch) == []
-        assert [index for batch in later_epoch for index in batch] == [2, 0, 4]
-        assert variable.state_dict()["next_epoch"] == 5
-
-        _, zero_batches = self.make_sampler(
-            name="curriculum_zero_batches",
-            batch_size=3,
-            start_ratio=0.4,
-            drop_last=True,
-        )
-        assert len(zero_batches) == 0
-        assert list(zero_batches) == []
-        assert zero_batches.state_dict()["next_epoch"] == 1
-
-    def test_rounding_and_invalid_inputs(self):
-        dataset, sampler = self.make_sampler(values=list(range(100)), start_ratio=0.07)
-        assert sampler.get_info_for_epoch(0)["num_samples"] == 7
-        for kwargs, match in [
-            ({"batch_size": True}, "batch_size"),
-            ({"start_ratio": 0}, "start_ratio"),
-            ({"start_ratio": 1.1}, "start_ratio"),
-            ({"full_data_epoch": 0}, "full_data_epoch"),
-            ({"pacing": "linear"}, "pacing"),
-            ({"shuffle": 1}, "shuffle"),
-        ]:
-            values = {
-                "batch_size": 2,
-                "weigher": sampler.weigher,
-                "start_ratio": 0.4,
-                "full_data_epoch": 4,
-                "shuffle": False,
-            }
-            values.update(kwargs)
-            with pytest.raises(ValueError, match=match):
-                GoldDensityWeightsCurriculumBatchSampler(dataset=dataset, **values)
 
     def test_incomplete_density_table_is_rejected(self):
         dataset = DummyDataset(
