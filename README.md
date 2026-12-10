@@ -319,6 +319,8 @@ The sampler ranks samples once by their mean density score and grows the admitte
 To evaluate a schedule directly, use `PacingFunction.LINEAR.pacing_function(0.5)`,
 which returns `0.5` halfway to the full-data epoch.
 
+Follow a runnable example that plots which synthetic bicycle routes enter training over time. [Start training on typical routes, then bring in the detours](docs/posts/GOLD_DENSITY_CURRICULUM.md)
+
 ## Weighting samples by embedding density
 
 `GoldDensityWeigher` gives larger scores to samples in sparse embedding neighborhoods.
