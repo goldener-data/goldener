@@ -14,7 +14,7 @@ already done:
 - `goldener.clusterize`: group the vectors in clusters.
 - `goldener.select`: select the most representative subset of samples.
 - `goldener.split`: split a dataset in multiple sets (train, validation, test, ...).
-- `goldener.organize`: balance the batches with the clusters of the data during training.
+- `goldener.organize`: balance training batches across clusters or introduce samples through a curriculum.
 - `goldener.labelize`: predict class confidences from annotated reference vectors.
 - `goldener.weigh`: compute per-sample weights from embedding-space density.
 
@@ -43,7 +43,11 @@ from goldener.labelize import (
     GoldKnnLabelPredictionTool,
     GoldLabelPredictor,
 )
-from goldener.organize import GoldClusterizedBatchSampler
+from goldener.organize import (
+    GoldClusterizedBatchSampler,
+    GoldDensityWeightsCurriculumBatchSampler,
+    PacingFunction,
+)
 from goldener.novelty import (
     GoldNearestNeighborNoveltyScoringTool,
     GoldNoveltyScorer,
@@ -93,6 +97,8 @@ __all__ = (
     "GoldTorchEmbeddingToolConfig",
     "GoldMultiModalTorchEmbeddingTool",
     "GoldClusterizedBatchSampler",
+    "GoldDensityWeightsCurriculumBatchSampler",
+    "PacingFunction",
     "GoldNoveltyScoringTool",
     "GoldNearestNeighborNoveltyScoringTool",
     "GoldNoveltyScorer",

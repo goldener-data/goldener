@@ -17,25 +17,40 @@ import torch
 from sklearn.cluster import KMeans
 from torch.utils.data import DataLoader
 
-from goldener import GoldClusterizedBatchSampler, GoldClusterizer, GoldSKLearnClusteringTool
+from goldener import (
+    GoldClusterizedBatchSampler,
+    GoldClusterizer,
+    GoldDescriptor,
+    GoldSKLearnClusteringTool,
+    GoldTensorVectorizationTool,
+    GoldTorchEmbeddingTool,
+    GoldTorchEmbeddingToolConfig,
+)
 from goldener.organize import ExhaustedClusterStrategy
 
 vectors = torch.tensor(
     [[0.0, 0.0], [0.1, 0.0], [0.0, 0.1], [0.1, 0.1], [5.0, 5.0], [5.1, 5.0]],
 )
 training_data = [
-    {"idx": pos, "vectorized": vector, "mode": "A" if pos < 4 else "B"}
+    {"idx": pos, "data": vector.unsqueeze(-1), "mode": "A" if pos < 4 else "B"}
     for pos, vector in enumerate(vectors)
 ]
+descriptor = GoldDescriptor(
+    table_path=f"batch_embeddings_{uuid4().hex}",
+    embedder=GoldTorchEmbeddingTool(GoldTorchEmbeddingToolConfig(model=torch.nn.Identity())),
+    vectorizer=GoldTensorVectorizationTool(),
+)
 clusterizer = GoldClusterizer(
     table_path=f"batch_clusters_{uuid4().hex}",
     clustering_tool=GoldSKLearnClusteringTool(KMeans(random_state=0)),
+    vectorized_key=descriptor.description_key,
 )
 batch_sampler = GoldClusterizedBatchSampler(
     dataset=training_data,
     batch_size=2,
     n_clusters=2,
     clusterizer=clusterizer,
+    descriptor=descriptor,
     shuffle=False,
     strategy=ExhaustedClusterStrategy.RESTART,
 )
@@ -71,6 +86,6 @@ Choose based on how much repetition you can tolerate and whether an epoch needs 
 
 ## Keep the clusters aligned with the training data
 
-Supply vectors as above, or pass a `GoldDescriptor` and an optional `GoldVectorizer` to the sampler before clustering. If you pass a descriptor alone, match the clusterizer's `vectorized_key` to the descriptor's `description_key`, which defaults to `"embeddings"`. One vector per item and a single fit over the training population give each item one batch pool. The sampler retrieves source `idx` values as dataset positions, so make sure they identify positions in the dataset fed to the loader. For a PyTorch `Subset`, supply base-dataset positions as `idx` so the sampler can map them to positions in the subset. [How to inspect an embedding partition](GOLD_CLUSTERIZER.md)
+Use a `GoldDescriptor` with a built-in vectorization tool, as above, or pass a separate `GoldVectorizer` to the sampler. Match the clusterizer's `vectorized_key` to the stage that produces the vectors. One vector per item and a single fit over the training population give each item one batch pool. The sampler yields positions in the dataset passed to the loader. For a PyTorch `Subset`, omit `idx` from the input samples so the descriptor assigns local positions, including a separate position for each repeated entry. [How to inspect an embedding partition](GOLD_CLUSTERIZER.md)
 
 Cluster balancing changes which examples meet in an optimizer update and, with `RESTART`, how often the smaller pools contribute. Embedding-density weights let you adjust a sample's draw frequency or loss contribution based on its local rarity. Compare the policies on the evaluation slices that matter to the model. [Weighting training samples by embedding density](GOLD_DENSITY_WEIGHING.md) · [Zhao and Zhang on stratified minibatch sampling](https://arxiv.org/abs/1405.3080)

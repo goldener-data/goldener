@@ -1,64 +1,34 @@
-"""Organization of the data during training.
+"""Organize data into balanced or progressively expanding training batches.
 
-With a random sampler, the content of the batches can vary a lot, which can harm the convergence of a model.
-The `GoldClusterizedBatchSampler` forces every batch to contain at least one sample of each cluster of the data
-(see `goldener.clusterize`), while keeping randomness in the selection of the samples within the clusters. When
-there are more clusters than the batch size, every batch contains samples from different clusters instead.
-`ExhaustedClusterStrategy` defines what to do when all the samples of a cluster have been used.
+`GoldClusterizedBatchSampler` balances batches across clusters. `GoldDensityWeightsCurriculumBatchSampler`
+admits samples in ascending embedding-density order according to a pacing schedule.
+
+- `ExhaustedClusterStrategy` controls how cluster-balanced sampling handles depleted pools.
+- `PacingFunction` selects the schedule used by the curriculum sampler.
+- `GoldClusterizedBatchSampler` orchestrates embedding, vectorization, clustering, and balanced batches.
+- `GoldDensityWeightsCurriculumBatchSampler` orchestrates embedding, optional vectorization, density scoring, and easy-to-hard batches.
 """
 
 from enum import Enum
+from hashlib import sha256
+import math
+from statistics import mean
+from typing import Callable
 from logging import getLogger
-from typing import Sequence
 from typing import Iterator
 
 import torch
-from torch.utils.data import Dataset, Sampler, Subset
+from torch.utils.data import Dataset, IterableDataset, Sampler, Subset
 from torch import Generator
 from goldener.describe import GoldDescriptor
 from goldener.clusterize import GoldClusterizer
-from goldener.torch_utils import shuffle_list
+from goldener.torch_utils import shuffle_list, get_dataset_sample_dict
 from goldener.utils import validate_scalar
 from goldener.vectorize import GoldVectorizer
+from goldener.weigh import GoldDensityWeigher
 
 
 logger = getLogger(__name__)
-
-
-def get_indices_per_cluster_for_subset(
-    indices_per_cluster: dict[int, list[int]],
-    indices_in_subset: Sequence[int],
-) -> dict[int, list[int]]:
-    """Get the indices per cluster corresponding to the subset of a dataset.
-
-    The initial dataset does not have any duplicate indices. A Subset of a dataset is storing the dataset
-    and the sequence of indices corresponding to the subset. The same dataset index can be present multiple
-    times in the subset. This function is adapted to this situation and include all the subset locations
-    in the output list of indices for each cluster.
-
-    Args:
-        indices_per_cluster: The list of indices pointing toward samples in the initial dataset for each cluster.
-        indices_in_subset: The indices specifying the subset of the initial dataset.
-
-    Returns: The converted indices_per_cluster mapping the cluster with the indices in the subset
-    """
-    # build a mapping from the dataset indices to their positions in the subset
-    dataset_pos_in_subset = {}
-
-    for subset_pos, subset_index in enumerate(indices_in_subset):
-        if subset_index not in dataset_pos_in_subset:
-            dataset_pos_in_subset[subset_index] = [subset_pos]
-        else:
-            dataset_pos_in_subset[subset_index].append(subset_pos)
-
-    return {
-        cluster_idx: [
-            subset_pos
-            for cluster_index in cluster_indices
-            for subset_pos in dataset_pos_in_subset[cluster_index]
-        ]
-        for cluster_idx, cluster_indices in indices_per_cluster.items()
-    }
 
 
 class ExhaustedClusterStrategy(Enum):
@@ -109,8 +79,8 @@ class GoldClusterizedBatchSampler(Sampler):
         dataset: Dataset,
         batch_size: int,
         clusterizer: GoldClusterizer,
+        descriptor: GoldDescriptor,
         n_clusters: int | None = None,
-        descriptor: GoldDescriptor | None = None,
         vectorizer: GoldVectorizer | None = None,
         force_same_size: bool = False,
         shuffle: bool = True,
@@ -127,7 +97,7 @@ class GoldClusterizedBatchSampler(Sampler):
             n_clusters: Number of clusters to create. If None, it is set to the batch size.
                 It can be different from the batch size if we want to have more clusters
                 than the batch size, and thus not all the clusters are present in each batch.
-            descriptor: optional descriptor to describe the dataset before clusterization.
+            descriptor: descriptor to describe the dataset before clusterization.
             vectorizer: optional vectorizer to vectorize the dataset before clusterization.
             force_same_size: if True, all the clusters are required to have the same size.
                 If False, the sampler will cycle through the clusters until all the samples are exhausted. It will
@@ -139,6 +109,16 @@ class GoldClusterizedBatchSampler(Sampler):
                 If None, a new generator will be created with a random seed.
             strategy: strategy to apply when a cluster is exhausted. See ExhaustedClusterStrategy for more details.
         """
+        if isinstance(dataset, Subset):
+            sample = get_dataset_sample_dict(
+                dataset,
+            )
+            if "idx" in sample:
+                raise ValueError(
+                    "The Subset dataset contains duplicate indices, which is not supported by the GoldClusterizedBatchSampler"
+                    " when the dataset include the `idx` value."
+                )
+
         self.shuffle = shuffle
         self.generator = generator
 
@@ -147,9 +127,7 @@ class GoldClusterizedBatchSampler(Sampler):
 
         # clusterize the dataset
         logger.info("Computing the clusters for the GoldClusterizedBatchSampler")
-        description = (
-            dataset if descriptor is None else descriptor.describe_in_table(dataset)
-        )
+        description = descriptor.describe_in_table(dataset)
         vectorized = (
             description
             if vectorizer is None
@@ -172,11 +150,6 @@ class GoldClusterizedBatchSampler(Sampler):
             )
             for cluster_idx in range(n_clusters)
         }
-        if isinstance(dataset, Subset):
-            indices_per_cluster = get_indices_per_cluster_for_subset(
-                indices_per_cluster,
-                dataset.indices,
-            )
 
         self._indices_per_cluster = {
             cluster_idx: cluster_indices
@@ -420,3 +393,396 @@ class GoldClusterizedBatchSampler(Sampler):
                 for cluster_idx, ptr in cluster_pointers.items()
                 if ptr != -1
             ]
+
+
+class PacingFunction(Enum):
+    """Schedule for expanding the admitted fraction of ranked samples.
+
+    Attributes:
+        pacing_function: The schedule callable `g(t)` for normalized epoch progress.
+    """
+
+    LINEAR = "linear"
+    ROOT = "root"
+    STEP = "step"
+    EXPONENTIAL = "exponential"
+
+    @property
+    def pacing_function(self) -> Callable[[float], float]:
+        """Return the callable that evaluates this schedule at `t`.
+
+        Returns:
+            A callable accepting normalized epoch progress `t` in `[0, 1]` and
+            returning the fraction of samples outside the initial prefix to
+            admit, in `[0, 1]`.
+        """
+        if self is PacingFunction.LINEAR:
+            return lambda t: t
+        if self is PacingFunction.ROOT:
+            return math.sqrt
+        if self is PacingFunction.STEP:
+            return lambda t: 0.0 if t < 1.0 else 1.0
+        if self is PacingFunction.EXPONENTIAL:
+            return lambda t: math.expm1(t) / math.expm1(1.0)
+
+
+class GoldDensityWeightsCurriculumBatchSampler(Sampler):
+    """Yield easy-to-hard batches ranked by embedding density.
+
+    The descriptor and optional vectorizer run before the density weigher. The
+    sampler ranks the scores in ascending order, with local dataset position
+    breaking ties. Each epoch draws from a progressively larger prefix without
+    replacement.
+
+    Epochs are zero-based. Iteration automatically reserves the next epoch when
+    its iterator first advances. Use `set_epoch` to select the next epoch.
+    Checkpoints restore the next complete epoch.
+
+    For epoch `e` and `F = full_data_epoch`, let `t = min(e / F, 1)`. The
+    admitted fraction is `start_ratio + (1 - start_ratio) * g(t)`, where `g`
+    is linear (`t`), root (`sqrt(t)`), step (zero until `t == 1`), or
+    exponential (`expm1(t) / expm1(1)`). The callable `g` is available as
+    `pacing.pacing_function`. `start_ratio` defines the initial fraction of samples
+    admitted.
+
+    The supplied weigher persists density results. Its tables must correspond to the same ordered dataset passed here.
+
+    Attributes:
+        shuffle: Whether to shuffle the admitted prefix.
+        generator: Persistent CPU generator used for shuffling.
+        drop_last: Whether to omit a final partial batch.
+    """
+
+    def __init__(
+        self,
+        dataset: Dataset,
+        batch_size: int,
+        weigher: GoldDensityWeigher,
+        descriptor: GoldDescriptor,
+        vectorizer: GoldVectorizer | None = None,
+        pacing: PacingFunction = PacingFunction.LINEAR,
+        start_ratio: float = 0.3,
+        full_data_epoch: int = 5,
+        shuffle: bool = True,
+        generator: Generator | None = None,
+        drop_last: bool = False,
+    ) -> None:
+        """Initialize the sampler and compute a stable sample ranking.
+
+        Args:
+            dataset: Dataset to sample from. Items in a `Subset` must omit `idx`
+                so the descriptor can assign positions within the subset.
+            batch_size: Positive number of samples per batch.
+            weigher: Weigher that scores sample density.
+            descriptor: Descriptor that embeds the dataset before weighing.
+            vectorizer: Optional separate vectorizer. Omit it when the descriptor
+                performs vectorization.
+            pacing: Schedule for expanding the admitted prefix. Defaults to linear.
+            start_ratio: Initial fraction of samples admitted. Defaults to `0.3`.
+            full_data_epoch: Positive epoch when all samples are admitted. Defaults to `5`.
+            shuffle: Whether to shuffle the admitted samples. Defaults to `True`.
+            generator: optional generator to manage the random shuffling.
+                If None, a new generator will be created with a random seed.
+            drop_last: Whether to omit a final partial batch. Defaults to `False`.
+
+        Raises:
+            ValueError: If the configuration or inputs are invalid, including a
+                subset whose items provide `idx`.
+            RuntimeError: If the density weigher finds unscored vectors or no scores.
+        """
+        if isinstance(dataset, IterableDataset):
+            raise ValueError(
+                "GoldDensityWeightsCurriculumBatchSampler requires a map-style dataset."
+            )
+
+        if isinstance(dataset, Subset):
+            sample = get_dataset_sample_dict(
+                dataset,
+            )
+            if "idx" in sample:
+                raise ValueError(
+                    "The Subset are not supported "
+                    "by the GoldDensityWeightsCurriculumBatchSampler"
+                    " when the dataset include the `idx` value."
+                )
+
+        self._set_config(
+            batch_size=batch_size,
+            pacing=pacing,
+            start_ratio=start_ratio,
+            full_data_epoch=full_data_epoch,
+            shuffle=shuffle,
+            generator=generator,
+            drop_last=drop_last,
+        )
+        self._next_epoch = 0
+
+        # compute weights from a vectorize version of the dataset
+        description = descriptor.describe_in_table(dataset)
+        vectorized = (
+            description
+            if vectorizer is None
+            else vectorizer.vectorize_in_table(description)
+        )
+        weight_table = weigher.weigh_in_table(vectorized)
+
+        weights = weigher.get_weights_per_idx(
+            weight_table,
+            weight_key=weigher.weight_key,
+            idx_key="idx",
+            aggregation=mean,
+            normalize=False,
+        )
+
+        # sort the indices from lowest to highest weight, breaking ties by dataset position
+        # small weight means high density
+        self._ranked_indices = sorted(weights, key=lambda idx: (weights[idx], idx))
+        ranking_digest = sha256()
+        for idx in self._ranked_indices:
+            ranking_digest.update(idx.to_bytes(8, "big", signed=True))
+        self._ranking_fingerprint = ranking_digest.hexdigest()
+
+    @property
+    def batch_size(self) -> int:
+        return self._batch_size
+
+    @property
+    def pacing(self) -> PacingFunction:
+        return self._pacing
+
+    @property
+    def start_ratio(self) -> float:
+        return self._start_ratio
+
+    @property
+    def full_data_epoch(self) -> int:
+        return self._full_data_epoch
+
+    @property
+    def _current_config(
+        self,
+    ) -> dict[str, str | int | float | bool | None | torch.Tensor]:
+        return {
+            "batch_size": self.batch_size,
+            "pacing": self.pacing.value,
+            "start_ratio": self.start_ratio,
+            "full_data_epoch": self.full_data_epoch,
+            "shuffle": self.shuffle,
+            "generator_state": self.generator.get_state().clone()
+            if self.generator is not None
+            else None,
+            "drop_last": self.drop_last,
+        }
+
+    def _set_config(
+        self,
+        batch_size: int,
+        pacing: PacingFunction,
+        start_ratio: float,
+        full_data_epoch: int,
+        shuffle: bool,
+        generator: Generator | None,
+        drop_last: bool,
+    ) -> None:
+        validate_scalar(
+            batch_size,
+            "batch_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            start_ratio,
+            "start_ratio",
+            kind="real",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        if start_ratio > 1:
+            raise ValueError("start_ratio must be in (0, 1].")
+        validate_scalar(
+            full_data_epoch,
+            "full_data_epoch",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        if not isinstance(pacing, PacingFunction):
+            raise ValueError("pacing must be a PacingFunction.")
+        if not isinstance(shuffle, bool):
+            raise ValueError("shuffle must be a boolean.")
+
+        self.shuffle = shuffle
+        self.generator = generator
+        self.drop_last = drop_last
+
+        self._batch_size = batch_size
+        self._pacing = pacing
+        self._start_ratio = start_ratio
+        self._full_data_epoch = full_data_epoch
+
+    def _ratio(self, epoch: int) -> float:
+        # t is the normalized epoch progress, capped at 1.0 for epochs beyond full_data_epoch
+        t = 1.0 if epoch >= self.full_data_epoch else epoch / self.full_data_epoch
+
+        # compute the admitted fraction of samples for this epoch
+        progress = self.pacing.pacing_function(t)
+
+        # compute the admitted fraction of samples for this epoch
+        return self.start_ratio + (1.0 - self.start_ratio) * progress
+
+    def _num_samples(self, epoch: int) -> int:
+        num_samples = len(self._ranked_indices)
+        ratio = self._ratio(epoch)
+        count = math.floor(num_samples * ratio)
+        # Compare fractions directly because the product can round at a whole-sample boundary.
+        if count < num_samples and ratio > count / num_samples:
+            count += 1
+        return min(num_samples, max(1, count))
+
+    def get_info_for_epoch(self, epoch: int) -> dict[str, int | float]:
+        """Return pure schedule and batch counts for a zero-based epoch.
+
+        Args:
+            epoch: Nonnegative epoch number.
+
+        Returns:
+            A dictionary with `epoch`, `batch_size`, `ratio`, `num_samples`
+            (admitted count rounded up to meet the ratio), `num_yielded_samples`
+            (after `drop_last`), and `num_batches`.
+
+        Raises:
+            ValueError: If `epoch` is not a nonnegative integer.
+        """
+        validate_scalar(epoch, "epoch", kind="integer", require_nonnegative=True)
+        admitted = self._num_samples(epoch)
+        yielded = admitted - admitted % self.batch_size if self.drop_last else admitted
+        batches = (
+            yielded // self.batch_size
+            if self.drop_last
+            else (yielded + self.batch_size - 1) // self.batch_size
+        )
+        return {
+            "epoch": epoch,
+            "batch_size": self.batch_size,
+            "ratio": self._ratio(epoch),
+            "num_samples": admitted,
+            "num_yielded_samples": yielded,
+            "num_batches": batches,
+        }
+
+    def set_epoch(self, epoch: int) -> None:
+        """Select the next epoch without reseeding the generator.
+
+        Args:
+            epoch: Nonnegative epoch number to use for the next iterator.
+
+        Raises:
+            ValueError: If `epoch` is not a nonnegative integer.
+        """
+        validate_scalar(epoch, "epoch", kind="integer", require_nonnegative=True)
+        self._next_epoch = epoch
+
+    def __len__(self) -> int:
+        """Return the number of batches in the next epoch without advancing state.
+
+        Returns:
+            Number of batches for `_next_epoch`.
+        """
+        return int(self.get_info_for_epoch(self._next_epoch)["num_batches"])
+
+    def __iter__(self) -> Iterator[list[int]]:
+        """Yield batches of positions into the original dataset.
+
+        The iterator reserves its epoch on the first advancement and builds its
+        admitted, optionally shuffled index sequence before yielding the first
+        batch.
+
+        Yields:
+            Lists of dataset-local positions, with a short final list unless
+            `drop_last` is enabled.
+        """
+
+        epoch = self._next_epoch
+        self._next_epoch += 1
+
+        count = self._num_samples(epoch)
+        indices = self._ranked_indices[:count]
+
+        if self.shuffle:
+            if self.generator is None:
+                seed = int(torch.empty((), dtype=torch.int64).random_().item())
+                generator = torch.Generator()
+                generator.manual_seed(seed)
+            else:
+                generator = self.generator
+            indices = shuffle_list(indices, generator)
+
+        stop = count - count % self.batch_size if self.drop_last else count
+        for start in range(0, stop, self.batch_size):
+            yield indices[start : min(start + self.batch_size, stop)]
+
+    def state_dict(self) -> dict:
+        """Return an independent epoch-boundary checkpoint.
+
+        Returns:
+            The next epoch, a fingerprint of the ordered sample indices, and the
+            sampling configuration with a cloned generator state when supplied.
+        """
+        return {
+            "next_epoch": self._next_epoch,
+            "ranking_fingerprint": self._ranking_fingerprint,
+            "config": self._current_config,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore saved settings and the next epoch for the same sample ranking.
+
+        Args:
+            state: Checkpoint returned by `state_dict`.
+
+        Raises:
+            ValueError: If the ranking fingerprint is missing or differs from the
+                current ranking, or if the configuration, epoch, or generator state
+                is invalid. The sampler remains unchanged on failure.
+        """
+        fingerprint = state.get("ranking_fingerprint")
+        if not isinstance(fingerprint, str) or fingerprint != self._ranking_fingerprint:
+            raise ValueError(
+                "Curriculum sampler checkpoint must contain a matching ranking fingerprint."
+            )
+
+        next_epoch = state["next_epoch"]
+        validate_scalar(
+            next_epoch, "next_epoch", kind="integer", require_nonnegative=True
+        )
+
+        generator_state = state["config"]["generator_state"]
+        if generator_state is not None:
+            if (
+                not isinstance(generator_state, torch.Tensor)
+                or generator_state.dtype != torch.uint8
+                or generator_state.device.type != "cpu"
+            ):
+                raise ValueError(
+                    "Curriculum sampler generator state must be a CPU uint8 tensor."
+                )
+            try:
+                candidate_state = generator_state.clone()
+                candidate_generator = torch.Generator(device="cpu")
+                candidate_generator.set_state(candidate_state)
+            except (KeyError, TypeError, RuntimeError) as exc:
+                raise ValueError("Invalid curriculum sampler state.") from exc
+        else:
+            candidate_generator = None
+
+        self._set_config(
+            batch_size=state["config"]["batch_size"],
+            pacing=PacingFunction(state["config"]["pacing"]),
+            start_ratio=state["config"]["start_ratio"],
+            full_data_epoch=state["config"]["full_data_epoch"],
+            shuffle=state["config"]["shuffle"],
+            generator=candidate_generator,
+            drop_last=state["config"]["drop_last"],
+        )
+        self._next_epoch = next_epoch
