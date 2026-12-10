@@ -270,7 +270,7 @@ Goldener proposes a batch sampler grouping data into groups of similar content, 
 from goldener import GoldClusterizedBatchSampler, GoldClusterizer, GoldDescriptor
 
 # Reuse the descriptor and clusterizer from earlier examples.
-# Keep vectorized_key aligned with gd.description_key on the clusterizer.
+# Configure the descriptor to vectorize its embeddings and match the clusterizer's vectorized_key.
 # my_dataset is user-supplied.
 gd = GoldDescriptor(...)
 gc = GoldClusterizer(...)
@@ -290,15 +290,20 @@ When a model is new to a dataset, less common examples can be harder to learn fr
 
 ```python
 from torch.utils.data import DataLoader
-from goldener import GoldDensityWeightsCurriculumBatchSampler, GoldDensityWeigher, PacingFunction
+from goldener import GoldDensityWeightsCurriculumBatchSampler, GoldDensityWeigher, GoldDescriptor, GoldTensorVectorizationTool, PacingFunction
 
-# `training_data` contains mapping items with a `vectorized` tensor.
-# Configure a fresh or compatible persistent table for the ordered dataset.
-weigher = GoldDensityWeigher(table_path="training_density", vectorized_key="vectorized")
+# `embedder` is a configured embedding tool with batched channel-first output.
+descriptor = GoldDescriptor(
+    table_path="training_embeddings",
+    embedder=embedder,
+    vectorizer=GoldTensorVectorizationTool(),
+)
+weigher = GoldDensityWeigher(table_path="training_density", vectorized_key=descriptor.description_key)
 sampler = GoldDensityWeightsCurriculumBatchSampler(
     training_data,
     batch_size=32,
     weigher=weigher,
+    descriptor=descriptor,
     pacing=PacingFunction.LINEAR,
     start_ratio=0.3,
     full_data_epoch=10,

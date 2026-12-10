@@ -6,7 +6,7 @@ admits samples in ascending embedding-density order according to a pacing schedu
 - `ExhaustedClusterStrategy` controls how cluster-balanced sampling handles depleted pools.
 - `PacingFunction` selects the schedule used by the curriculum sampler.
 - `GoldClusterizedBatchSampler` orchestrates embedding, vectorization, clustering, and balanced batches.
-- `GoldDensityWeightsCurriculumBatchSampler` orchestrates optional embedding and vectorization, density scoring, and easy-to-hard batches.
+- `GoldDensityWeightsCurriculumBatchSampler` orchestrates embedding, optional vectorization, density scoring, and easy-to-hard batches.
 """
 
 from enum import Enum
@@ -15,7 +15,6 @@ import math
 from statistics import mean
 from typing import Callable
 from logging import getLogger
-from typing import Sequence
 from typing import Iterator
 
 import torch
@@ -23,49 +22,13 @@ from torch.utils.data import Dataset, IterableDataset, Sampler, Subset
 from torch import Generator
 from goldener.describe import GoldDescriptor
 from goldener.clusterize import GoldClusterizer
-from goldener.torch_utils import shuffle_list
+from goldener.torch_utils import shuffle_list, get_dataset_sample_dict
 from goldener.utils import validate_scalar
 from goldener.vectorize import GoldVectorizer
 from goldener.weigh import GoldDensityWeigher
 
 
 logger = getLogger(__name__)
-
-
-def get_indices_per_cluster_for_subset(
-    indices_per_cluster: dict[int, list[int]],
-    indices_in_subset: Sequence[int],
-) -> dict[int, list[int]]:
-    """Get the indices per cluster corresponding to the subset of a dataset.
-
-    The initial dataset does not have any duplicate indices. A Subset of a dataset is storing the dataset
-    and the sequence of indices corresponding to the subset. The same dataset index can be present multiple
-    times in the subset. This function is adapted to this situation and include all the subset locations
-    in the output list of indices for each cluster.
-
-    Args:
-        indices_per_cluster: The list of indices pointing toward samples in the initial dataset for each cluster.
-        indices_in_subset: The indices specifying the subset of the initial dataset.
-
-    Returns: The converted indices_per_cluster mapping the cluster with the indices in the subset
-    """
-    # build a mapping from the dataset indices to their positions in the subset
-    dataset_pos_in_subset = {}
-
-    for subset_pos, subset_index in enumerate(indices_in_subset):
-        if subset_index not in dataset_pos_in_subset:
-            dataset_pos_in_subset[subset_index] = [subset_pos]
-        else:
-            dataset_pos_in_subset[subset_index].append(subset_pos)
-
-    return {
-        cluster_idx: [
-            subset_pos
-            for cluster_index in cluster_indices
-            for subset_pos in dataset_pos_in_subset[cluster_index]
-        ]
-        for cluster_idx, cluster_indices in indices_per_cluster.items()
-    }
 
 
 class ExhaustedClusterStrategy(Enum):
@@ -116,8 +79,8 @@ class GoldClusterizedBatchSampler(Sampler):
         dataset: Dataset,
         batch_size: int,
         clusterizer: GoldClusterizer,
+        descriptor: GoldDescriptor,
         n_clusters: int | None = None,
-        descriptor: GoldDescriptor | None = None,
         vectorizer: GoldVectorizer | None = None,
         force_same_size: bool = False,
         shuffle: bool = True,
@@ -134,7 +97,7 @@ class GoldClusterizedBatchSampler(Sampler):
             n_clusters: Number of clusters to create. If None, it is set to the batch size.
                 It can be different from the batch size if we want to have more clusters
                 than the batch size, and thus not all the clusters are present in each batch.
-            descriptor: optional descriptor to describe the dataset before clusterization.
+            descriptor: descriptor to describe the dataset before clusterization.
             vectorizer: optional vectorizer to vectorize the dataset before clusterization.
             force_same_size: if True, all the clusters are required to have the same size.
                 If False, the sampler will cycle through the clusters until all the samples are exhausted. It will
@@ -146,6 +109,16 @@ class GoldClusterizedBatchSampler(Sampler):
                 If None, a new generator will be created with a random seed.
             strategy: strategy to apply when a cluster is exhausted. See ExhaustedClusterStrategy for more details.
         """
+        if isinstance(dataset, Subset):
+            sample = get_dataset_sample_dict(
+                dataset,
+            )
+            if "idx" in sample:
+                raise ValueError(
+                    "The Subset dataset contains duplicate indices, which is not supported by the GoldClusterizedBatchSampler"
+                    " when the dataset include the `idx` value."
+                )
+
         self.shuffle = shuffle
         self.generator = generator
 
@@ -154,9 +127,7 @@ class GoldClusterizedBatchSampler(Sampler):
 
         # clusterize the dataset
         logger.info("Computing the clusters for the GoldClusterizedBatchSampler")
-        description = (
-            dataset if descriptor is None else descriptor.describe_in_table(dataset)
-        )
+        description = descriptor.describe_in_table(dataset)
         vectorized = (
             description
             if vectorizer is None
@@ -179,11 +150,6 @@ class GoldClusterizedBatchSampler(Sampler):
             )
             for cluster_idx in range(n_clusters)
         }
-        if isinstance(dataset, Subset):
-            indices_per_cluster = get_indices_per_cluster_for_subset(
-                indices_per_cluster,
-                dataset.indices,
-            )
 
         self._indices_per_cluster = {
             cluster_idx: cluster_indices
@@ -463,10 +429,10 @@ class PacingFunction(Enum):
 class GoldDensityWeightsCurriculumBatchSampler(Sampler):
     """Yield easy-to-hard batches ranked by embedding density.
 
-    Optional descriptor and vectorizer stages run before the required density
-    weigher. The weigher's score per sample is ranked once in
-    ascending order, with local dataset position breaking ties. Each epoch draws
-    from a progressively larger prefix without replacement.
+    The descriptor and optional vectorizer run before the density weigher. The
+    sampler ranks the scores in ascending order, with local dataset position
+    breaking ties. Each epoch draws from a progressively larger prefix without
+    replacement.
 
     Epochs are zero-based. Iteration automatically reserves the next epoch when
     its iterator first advances. Use `set_epoch` to select the next epoch.
@@ -476,7 +442,8 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
     admitted fraction is `start_ratio + (1 - start_ratio) * g(t)`, where `g`
     is linear (`t`), root (`sqrt(t)`), step (zero until `t == 1`), or
     exponential (`expm1(t) / expm1(1)`). The callable `g` is available as
-    `pacing.pacing_function`. `start_ratio` defines the initial fraction of samples admitted.
+    `pacing.pacing_function`. `start_ratio` defines the initial fraction of samples
+    admitted.
 
     The supplied weigher persists density results. Its tables must correspond to the same ordered dataset passed here.
 
@@ -491,7 +458,7 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         dataset: Dataset,
         batch_size: int,
         weigher: GoldDensityWeigher,
-        descriptor: GoldDescriptor | None = None,
+        descriptor: GoldDescriptor,
         vectorizer: GoldVectorizer | None = None,
         pacing: PacingFunction = PacingFunction.LINEAR,
         start_ratio: float = 0.3,
@@ -503,11 +470,13 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         """Initialize the sampler and compute a stable sample ranking.
 
         Args:
-            dataset: Dataset to sample from.
+            dataset: Dataset to sample from. Items in a `Subset` must omit `idx`
+                so the descriptor can assign positions within the subset.
             batch_size: Positive number of samples per batch.
-            weigher: weigher to score the density of every sample.
-            descriptor: optional descriptor to describe the dataset before weighing.
-            vectorizer: optional vectorizer to vectorize the dataset before weighing.
+            weigher: Weigher that scores sample density.
+            descriptor: Descriptor that embeds the dataset before weighing.
+            vectorizer: Optional separate vectorizer. Omit it when the descriptor
+                performs vectorization.
             pacing: Schedule for expanding the admitted prefix. Defaults to linear.
             start_ratio: Initial fraction of samples admitted. Defaults to `0.3`.
             full_data_epoch: Positive epoch when all samples are admitted. Defaults to `5`.
@@ -517,14 +486,25 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
             drop_last: Whether to omit a final partial batch. Defaults to `False`.
 
         Raises:
-            ValueError: If configuration, dataset items, density scores, or score
-                identities are invalid or incomplete.
+            ValueError: If the configuration or inputs are invalid, including a
+                subset whose items provide `idx`.
             RuntimeError: If the density weigher finds unscored vectors or no scores.
         """
         if isinstance(dataset, IterableDataset):
             raise ValueError(
                 "GoldDensityWeightsCurriculumBatchSampler requires a map-style dataset."
             )
+
+        if isinstance(dataset, Subset):
+            sample = get_dataset_sample_dict(
+                dataset,
+            )
+            if "idx" in sample:
+                raise ValueError(
+                    "The Subset are not supported "
+                    "by the GoldDensityWeightsCurriculumBatchSampler"
+                    " when the dataset include the `idx` value."
+                )
 
         self._set_config(
             batch_size=batch_size,
@@ -538,9 +518,7 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         self._next_epoch = 0
 
         # compute weights from a vectorize version of the dataset
-        description = (
-            dataset if descriptor is None else descriptor.describe_in_table(dataset)
-        )
+        description = descriptor.describe_in_table(dataset)
         vectorized = (
             description
             if vectorizer is None
@@ -654,8 +632,13 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         return self.start_ratio + (1.0 - self.start_ratio) * progress
 
     def _num_samples(self, epoch: int) -> int:
-        product = len(self._ranked_indices) * self._ratio(epoch)
-        return min(len(self._ranked_indices), max(1, math.ceil(product)))
+        num_samples = len(self._ranked_indices)
+        ratio = self._ratio(epoch)
+        count = math.floor(num_samples * ratio)
+        # Compare fractions directly because the product can round at a whole-sample boundary.
+        if count < num_samples and ratio > count / num_samples:
+            count += 1
+        return min(num_samples, max(1, count))
 
     def get_info_for_epoch(self, epoch: int) -> dict[str, int | float]:
         """Return pure schedule and batch counts for a zero-based epoch.
@@ -665,8 +648,8 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
 
         Returns:
             A dictionary with `epoch`, `batch_size`, `ratio`, `num_samples`
-            (admitted count), `num_yielded_samples` (after `drop_last`), and
-            `num_batches`.
+            (admitted count rounded up to meet the ratio), `num_yielded_samples`
+            (after `drop_last`), and `num_batches`.
 
         Raises:
             ValueError: If `epoch` is not a nonnegative integer.
