@@ -374,6 +374,29 @@ The result table gives a score for each label based on votes from the five neare
 
 Try the predictor on synthetic audio clips and use the votes to decide which part of a recording to listen to first. [Which recordings contain an alarm?](docs/posts/GOLD_LABEL_PREDICTION.md)
 
+## Finding model failures by semantic slice
+
+Global metrics can hide groups of related examples where a model performs poorly. `GoldPredictionAnalyzer`
+combines precomputed embeddings, cluster assignments, and per-vector losses or probabilities. It reports
+the mean severity for each cluster and ranks its members for review. In the default loss mode, larger finite
+losses mean worse performance; probability mode uses `1 - p(true)` when targets are available.
+
+```python
+from goldener import GoldPredictionAnalyzer
+
+analyzer = GoldPredictionAnalyzer(
+    table_path="prediction_analysis",
+    vectorized_key="vectorized",
+    prediction_key="loss",
+    cluster_key="cluster",
+)
+analysis_table = analyzer.analyze_in_table(clustered_table)
+clusters = analyzer.get_cluster_analysis(analysis_table)
+```
+
+The input table must keep one vector, prediction, cluster assignment, and unique `idx_vector` per row.
+Inspect the highest-scoring clusters first, then review their highest-scoring examples.
+
 # Installation
 
 Installing Goldener is as simple as running the following command:

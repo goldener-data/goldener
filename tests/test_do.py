@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
+from goldener.analyze import GoldPredictionAnalyzer
 from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
 from goldener.embed import GoldTorchEmbeddingTool, GoldTorchEmbeddingToolConfig
@@ -27,6 +28,7 @@ from goldener.weigh import GoldDensityWeigher
         GoldNoveltyScorer,
         GoldDensityWeigher,
         GoldLabelPredictor,
+        GoldPredictionAnalyzer,
     ],
     ids=lambda cls: cls.__name__,
 )
@@ -53,6 +55,8 @@ def _table_doer(cls):
         kwargs["selection_tool"] = GoldGreedyKCenterSelectionTool(device="cpu")
     elif cls is GoldLabelPredictor:
         kwargs["predictor"] = GoldKnnLabelPredictionTool()
+    elif cls is GoldPredictionAnalyzer:
+        kwargs["cluster_key"] = None
     return partial(cls, **kwargs)
 
 
