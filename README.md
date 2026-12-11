@@ -378,8 +378,9 @@ Try the predictor on synthetic audio clips and use the votes to decide which par
 
 Global metrics can hide groups of related examples where a model performs poorly. `GoldPredictionAnalyzer`
 combines precomputed embeddings, cluster assignments, and per-vector losses or probabilities. It reports
-the mean severity for each cluster and ranks its members for review. In the default loss mode, larger finite
-losses mean worse performance; probability mode uses `1 - p(true)` when targets are available.
+the mean severity for each cluster and ranks its members for review. With `GoldHardPredictionAnalysisTool`,
+larger losses mean worse performance. Its probability mode uses one minus the mean probability of the active
+labels. For unlabeled examples, including all-zero target rows, it uses one minus the highest probability.
 
 ```python
 from goldener import GoldPredictionAnalyzer

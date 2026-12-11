@@ -6,7 +6,7 @@ and group summaries. Dataset and table orchestration persist the results.
 
 - `GoldPredictionAnalysisTool` defines the tensor interface for analyzing a group
   of vectors and their predictions.
-- `GoldTorchPredictionAnalysisTool` computes severity from losses or class
+- `GoldHardPredictionAnalysisTool` computes severity from losses or class
   probabilities and summarizes the scores for the group.
 - `GoldPredictionAnalyzer` persists analysis per vector and retrieves group
   summaries with member scores by vector or sample ID.
@@ -50,14 +50,25 @@ class PredictionAnalysis:
     """Tensor results for one cluster analysis.
 
     Attributes:
-        cluster_score: Mean severity over all vectors in the cluster.
+        cluster_score: Scalar tensor with the mean severity over all vectors.
         vector_scores: One severity per input vector, with larger values worse.
-        details: JSON-safe summary fields, including population variance and range.
+        variance: Scalar tensor with the population variance of vector severity.
+        min_score: Scalar tensor with the lowest vector severity.
+        max_score: Scalar tensor with the highest vector severity.
+        mode: Optional name of the scoring mode used by the tool.
     """
 
-    cluster_score: float
+    cluster_score: torch.Tensor
     vector_scores: torch.Tensor
-    details: dict[str, Any]
+    variance: torch.Tensor
+    min_score: torch.Tensor
+    max_score: torch.Tensor
+    mode: str | None = None
+
+    @property
+    def n_vectors(self) -> int:
+        """Number of vectors represented by `vector_scores`."""
+        return self.vector_scores.shape[0]
 
 
 @dataclass(frozen=True)
@@ -103,15 +114,17 @@ class GoldPredictionAnalysisTool(ABC):
             target: Optional targets with one row per input vector.
 
         Returns:
-            A group score, one score per vector in input order, and JSON-safe details.
+            A group score, one score per vector in input order, and summary tensors.
         """
 
 
-class GoldTorchPredictionAnalysisTool(GoldPredictionAnalysisTool):
+class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
     """Compute deterministic loss or probability-based prediction severity.
 
-    Loss values are already severity scores. Probability mode uses `1 - p(true)`
-    when targets are present and `1 - max(p)` as uncertainty otherwise.
+    Loss values are already severity scores. Probability mode uses one minus the
+    mean probability of the active labels, or `1 - max(p)` for an unlabeled row.
+    Predictions determine the output device and dtype. Callers supply probabilities
+    on their chosen scale and place any targets on the prediction device.
 
     Attributes:
         mode: Whether predictions are scalar losses or class probabilities.
@@ -122,7 +135,7 @@ class GoldTorchPredictionAnalysisTool(GoldPredictionAnalysisTool):
 
         Args:
             mode: `"loss"` expects one scalar per vector. `"probability"` expects
-                normalized class probabilities and accepts integer or one-hot targets.
+                class probabilities and accepts integer class indices or multi-hot targets.
 
         Raises:
             ValueError: If `mode` is unsupported.
@@ -141,123 +154,70 @@ class GoldTorchPredictionAnalysisTool(GoldPredictionAnalysisTool):
 
         Args:
             x: Finite floating tensor shaped `(num_vectors, feature_dim)`.
-            preds: Finite scalar losses shaped `(num_vectors,)` or class
-                probabilities shaped `(num_vectors, num_classes)`.
+            preds: Finite scalar losses shaped `(num_vectors,)` or class probabilities
+                shaped `(num_vectors, num_classes)` with values at most one.
             target: Optional integer class indices shaped `(num_vectors,)` or
-                one-hot values with the same shape as probability predictions.
-                Ignored in loss mode.
+                binary values with the same shape as probability predictions.
+                All-zero binary rows are treated as unlabeled. Ignored in loss mode.
 
         Returns:
-            A mean cluster score, per-vector scores, and JSON-safe statistics.
+            A mean cluster score, per-vector scores, population variance, and
+            minimum and maximum scores, all with the prediction device and dtype.
 
         Raises:
             ValueError: If tensor shapes, values, probabilities, or targets are invalid.
         """
-        validate_batched_tensor(x, 2, None, self.__class__.__name__, kind="floating")
-        if not torch.isfinite(x).all():
-            raise ValueError("x must contain only finite values.")
-        if not isinstance(preds, torch.Tensor) or not preds.dtype.is_floating_point:
-            raise ValueError("preds must be a floating tensor.")
-        if not torch.isfinite(preds).all():
-            raise ValueError("preds must contain only finite values.")
-
+        validate_batched_tensor(x, dim=2, batch_size=None, name="x", kind="floating")
+        validate_batched_tensor(
+            preds,
+            dim=1 if self.mode == "loss" else 2,
+            batch_size=len(x),
+            name="preds",
+            kind="floating",
+        )
         if self.mode == "loss":
-            if preds.ndim != 1 or len(preds) != len(x):
-                raise ValueError("loss predictions must have shape (num_vectors,).")
-            compute_dtype = (
-                torch.float64
-                if preds.dtype == torch.float64 and x.device.type != "mps"
-                else torch.float32
-            )
-            scores = preds.to(device=x.device, dtype=compute_dtype)
+            scores = preds
         else:
-            if preds.ndim != 2 or preds.shape[0] != len(x) or preds.shape[1] < 2:
-                raise ValueError(
-                    "probability predictions must have shape (num_vectors, num_classes) "
-                    "with at least two classes."
-                )
-            compute_dtype = (
-                torch.float64
-                if preds.dtype == torch.float64 and x.device.type != "mps"
-                else torch.float32
-            )
-            probs = preds.to(device=x.device, dtype=compute_dtype)
-            tolerance = {torch.float16: 1e-3, torch.bfloat16: 8e-3}.get(
-                preds.dtype, 1e-6
-            )
-            if (
-                (probs < 0).any()
-                or (probs > 1).any()
-                or not torch.allclose(
-                    probs.sum(dim=1),
-                    torch.ones(len(x), device=x.device, dtype=probs.dtype),
-                    rtol=0,
-                    atol=tolerance,
-                )
-            ):
-                raise ValueError(
-                    "probability rows must be normalized values in [0, 1]."
-                )
-            if target is None:
-                scores = 1 - probs.max(dim=1).values
-            else:
-                if not isinstance(target, torch.Tensor):
-                    raise ValueError("target must be a tensor.")
-                if target.dtype.is_complex:
-                    raise ValueError("target values must be real.")
-                if target.ndim == 1:
-                    if len(target) != len(x) or target.dtype not in (
-                        torch.int8,
-                        torch.int16,
-                        torch.int32,
-                        torch.int64,
-                        torch.uint8,
-                    ):
-                        raise ValueError(
-                            "integer targets must have shape (num_vectors,)."
-                        )
-                    if ((target < 0) | (target >= probs.shape[1])).any():
-                        raise ValueError(
-                            "target class indices are outside the probability width."
-                        )
-                    true_prob = probs.gather(
-                        1, target.to(x.device, torch.int64)[:, None]
-                    ).squeeze(1)
-                elif target.ndim == 2 and target.shape == probs.shape:
-                    target_float = target.to(device=x.device, dtype=probs.dtype)
-                    if (
-                        not torch.isfinite(target_float).all()
-                        or ((target_float != 0) & (target_float != 1)).any()
-                        or not torch.all(target_float.sum(dim=1) == 1)
-                    ):
-                        raise ValueError(
-                            "one-hot targets must contain exactly one active class per row."
-                        )
-                    true_prob = (probs * target_float).sum(dim=1)
-                else:
-                    raise ValueError(
-                        "target must have shape (num_vectors,) or match preds."
-                    )
-                scores = 1 - true_prob
+            scores = self._score_probabilities(preds, target)
+        return PredictionAnalysis(
+            cluster_score=scores.mean(),
+            vector_scores=scores,
+            variance=scores.var(unbiased=False),
+            min_score=scores.min(),
+            max_score=scores.max(),
+            mode=self.mode,
+        )
 
-        if not torch.isfinite(scores).all():
-            raise ValueError("computed vector scores must be finite.")
-        mean = scores.mean()
-        details = {
-            "n_vectors": int(len(scores)),
-            "cluster_score": float(mean.item()),
-            "variance": float(scores.var(unbiased=False).item()),
-            "min": float(scores.min().item()),
-            "max": float(scores.max().item()),
-            "mode": self.mode,
-        }
-        if not all(
-            math.isfinite(value)
-            for value in details.values()
-            if isinstance(value, float)
-        ):
-            raise ValueError("computed analysis statistics must be finite.")
-        return PredictionAnalysis(float(mean.item()), scores, details)
+    @staticmethod
+    def _score_probabilities(
+        preds: torch.Tensor, target: torch.Tensor | None
+    ) -> torch.Tensor:
+        if (preds > 1).any():
+            raise ValueError("preds probabilities must be at most one.")
+        if target is None:
+            return 1 - preds.max(dim=1).values
+        if not isinstance(target, torch.Tensor) or target.device != preds.device:
+            raise ValueError("target must be a tensor on the prediction device.")
+
+        if target.ndim == 1:
+            validate_batched_tensor(
+                target, dim=1, batch_size=len(preds), name="target", kind="integer"
+            )
+            indices = target.to(dtype=torch.int64)
+            if ((indices < 0) | (indices >= preds.shape[1])).any():
+                raise ValueError(
+                    "target class indices are outside the probability width."
+                )
+            return 1 - preds.gather(1, indices[:, None]).squeeze(1)
+
+        if target.shape != preds.shape:
+            raise ValueError("target must have shape (num_vectors,) or match preds.")
+        if target.is_complex() or ((target != 0) & (target != 1)).any():
+            raise ValueError("multi-hot targets must contain only zeros and ones.")
+        active = target == 1
+        counts = active.sum(dim=1)
+        mean_active = (preds * active).sum(dim=1) / counts.clamp_min(1)
+        return 1 - torch.where(counts > 0, mean_active, preds.max(dim=1).values)
 
 
 class GoldPredictionAnalyzer(GoldDoerWithTable):
@@ -276,8 +236,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
 
     Dataset tensors are converted to NumPy arrays for storage. The analyzer casts
     `bfloat16` values to `float32` because PixelTable does not support `bfloat16`
-    arrays. With the built-in probability tool, it renormalizes `bfloat16`
-    probability rows in `[0, 1]` whose sum is within `0.008` of one.
+    arrays.
 
     Attributes:
         table_path: Path to the PixelTable table where analysis results will be stored locally.
@@ -430,7 +389,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         self.analysis_tool = (
             analysis_tool
             if analysis_tool is not None
-            else GoldTorchPredictionAnalysisTool()
+            else GoldHardPredictionAnalysisTool()
         )
         if to_keep_schema is not None and analysis_key in to_keep_schema:
             raise ValueError("to_keep_schema cannot redefine the analysis_key column.")
@@ -684,8 +643,13 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             .collect()
         )
         tool_id = self._analysis_tool_id()
+        compatible_tool_ids = [tool_id]
+        if type(self.analysis_tool) is GoldHardPredictionAnalysisTool:
+            compatible_tool_ids.append(
+                tool_id | {"class": "goldener.analyze.GoldTorchPredictionAnalysisTool"}
+            )
         if any(
-            row[self.analysis_key].get("analysis_tool") != tool_id
+            row[self.analysis_key].get("analysis_tool") not in compatible_tool_ids
             for row in completed_payloads
         ):
             raise ValueError(
@@ -759,7 +723,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 "idx": batch.get("idx", batch.get("idx_vector", fallback))[offset],
                 "idx_vector": batch.get("idx_vector", fallback)[offset],
                 self.vectorized_key: self._storage_tensor(vectors[offset]),
-                self.prediction_key: self._prediction_storage(predictions[offset]),
+                self.prediction_key: self._storage_tensor(predictions[offset]),
             }
             for key in (
                 self.cluster_key,
@@ -775,25 +739,6 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 row[key] = self._storage_tensor(batch[key][offset])
             raw_rows.append(row)
         return raw_rows
-
-    def _prediction_storage(self, prediction: torch.Tensor) -> Any:
-        if (
-            prediction.dtype == torch.bfloat16
-            and isinstance(self.analysis_tool, GoldTorchPredictionAnalysisTool)
-            and self.analysis_tool.mode == "probability"
-        ):
-            prediction = prediction.to(torch.float32)
-            mass = prediction.sum()
-            if (
-                torch.isfinite(prediction).all()
-                and (prediction >= 0).all()
-                and (prediction <= 1).all()
-                and torch.isfinite(mass)
-                and mass > 0
-                and abs(float(mass) - 1.0) <= 8e-3
-            ):
-                prediction = prediction / mass
-        return self._storage_tensor(prediction)
 
     def _validate_dataset_batch(self, batch: Any) -> None:
         if not isinstance(batch, dict):
@@ -983,7 +928,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         )
         preds = torch.as_tensor(np.stack([row[self.prediction_key] for row in members]))
         if (
-            isinstance(self.analysis_tool, GoldTorchPredictionAnalysisTool)
+            isinstance(self.analysis_tool, GoldHardPredictionAnalysisTool)
             and self.analysis_tool.mode == "loss"
         ):
             preds = preds.reshape(len(members), -1)
@@ -995,11 +940,19 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             target = torch.as_tensor(
                 np.stack([row[self.target_key] for row in members])
             )
-            if target.ndim == 2 and target.shape[1] == 1:
+            if (
+                target.ndim == 2
+                and target.shape[1] == 1
+                and not (
+                    isinstance(self.analysis_tool, GoldHardPredictionAnalysisTool)
+                    and self.analysis_tool.mode == "probability"
+                    and target.shape == preds.shape
+                )
+            ):
                 target = target.squeeze(1)
 
         result = self.analysis_tool.analyse(vectors, preds, target)
-        self._validate_result(result, len(members))
+        details = self._result_details(result, len(members))
         group_details = {
             "scope_id": key[0],
             "label": key[1],
@@ -1008,10 +961,10 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         }
         summary = {
             **group_details,
-            "cluster_score": result.cluster_score,
-            "n_vectors": len(members),
+            "cluster_score": details["cluster_score"],
+            "n_vectors": result.n_vectors,
             "n_samples": len({int(row["idx"]) for row in member_metadata}),
-            "details": result.details | group_details,
+            "details": {**details, **group_details},
         }
         analysis_table.batch_update(
             [
@@ -1071,26 +1024,44 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         return scope, label, cluster
 
     @staticmethod
-    def _validate_result(result: PredictionAnalysis, expected: int) -> None:
-        if (
-            not isinstance(result, PredictionAnalysis)
-            or not isinstance(result.vector_scores, torch.Tensor)
-            or result.vector_scores.shape != (expected,)
-            or not isinstance(result.details, dict)
+    def _result_details(
+        result: PredictionAnalysis, expected: int
+    ) -> dict[str, float | int | str | None]:
+        """Validate a tool result and convert its scalar statistics for storage."""
+        if not isinstance(result, PredictionAnalysis):
+            raise ValueError("analysis tool must return a PredictionAnalysis.")
+        validate_batched_tensor(
+            result.vector_scores,
+            dim=1,
+            batch_size=expected,
+            name="analysis tool vector scores",
+            kind="floating",
+        )
+        if result.mode is not None and not isinstance(result.mode, str):
+            raise ValueError("analysis tool result mode must be a string or None.")
+        details: dict[str, float | int | str | None] = {
+            "n_vectors": result.n_vectors,
+            "mode": result.mode,
+        }
+        for name, stat in (
+            ("cluster_score", result.cluster_score),
+            ("variance", result.variance),
+            ("min", result.min_score),
+            ("max", result.max_score),
         ):
-            raise ValueError(
-                "analysis tool must return one vector score per input row."
-            )
-        if not torch.isfinite(result.vector_scores).all() or not math.isfinite(
-            result.cluster_score
-        ):
-            raise ValueError("analysis tool scores must be finite.")
-        try:
-            json.dumps(result.details, allow_nan=False)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "analysis tool details must be JSON-safe and finite."
-            ) from exc
+            if (
+                not isinstance(stat, torch.Tensor)
+                or stat.ndim != 0
+                or not stat.is_floating_point()
+            ):
+                raise ValueError(
+                    f"analysis tool {name} must be a floating scalar tensor."
+                )
+            value = float(stat.item())
+            if not math.isfinite(value):
+                raise ValueError(f"analysis tool {name} must be finite.")
+            details[name] = value
+        return details
 
     @staticmethod
     def get_cluster_analysis(

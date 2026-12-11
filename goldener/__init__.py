@@ -32,9 +32,9 @@ from goldener.describe import (
 )
 from goldener.analyze import (
     ClusterAnalysis,
+    GoldHardPredictionAnalysisTool,
     GoldPredictionAnalysisTool,
     GoldPredictionAnalyzer,
-    GoldTorchPredictionAnalysisTool,
     PredictionAnalysis,
 )
 from goldener.embed import (
@@ -98,7 +98,7 @@ __all__ = (
     "GoldClusterizer",
     "GoldDescriptor",
     "GoldPredictionAnalysisTool",
-    "GoldTorchPredictionAnalysisTool",
+    "GoldHardPredictionAnalysisTool",
     "GoldPredictionAnalyzer",
     "PredictionAnalysis",
     "ClusterAnalysis",
