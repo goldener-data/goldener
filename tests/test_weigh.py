@@ -443,14 +443,13 @@ class TestGoldTorchModuleDensityWeighingTool:
     @pytest.mark.parametrize(
         "output,match",
         [
-            (torch.tensor([1.0, 2.0]), "one score per query row"),
-            (torch.tensor([[1.0], [2.0], [3.0]]), "one score per query row"),
+            (torch.tensor([1.0, 2.0]), "one entry per row"),
+            (torch.tensor([[1.0], [2.0], [3.0]]), "must be a 1D floating tensor"),
             (torch.tensor([1, 2, 3]), "must be a 1D floating tensor"),
             (torch.tensor([1.0, float("nan"), 3.0]), "only finite values"),
             (torch.tensor([1.0, float("inf"), 3.0]), "only finite values"),
-            (torch.tensor([1.0, 0.0, 3.0]), "strictly positive"),
-            (torch.tensor([1.0, -1.0, 3.0]), "strictly positive"),
-            ([1.0, 2.0, 3.0], "one score per query row"),
+            (torch.tensor([1.0, -1.0, 3.0]), "only nonnegative values"),
+            ([1.0, 2.0, 3.0], "must be a 1D floating tensor"),
         ],
         ids=[
             "wrong-count",
@@ -458,7 +457,6 @@ class TestGoldTorchModuleDensityWeighingTool:
             "integer",
             "nan",
             "inf",
-            "zero",
             "negative",
             "not-a-tensor",
         ],
@@ -470,6 +468,26 @@ class TestGoldTorchModuleDensityWeighingTool:
 
         with pytest.raises(ValueError, match=match):
             GoldTorchModuleDensityWeighingTool(Fixed()).weigh(torch.ones(3, 2))
+
+    def test_accepts_zero_scores(self):
+        class Zero(torch.nn.Module):
+            def forward(self, x):
+                return torch.zeros(x.shape[0])
+
+        scores = GoldTorchModuleDensityWeighingTool(Zero()).weigh(torch.ones(3, 2))
+        torch.testing.assert_close(scores, torch.zeros(3))
+
+    def test_scoring_runs_without_grad(self):
+        seen = []
+
+        class Recorder(torch.nn.Module):
+            def forward(self, x):
+                seen.append(torch.is_grad_enabled())
+                return x.pow(2).sum(dim=1) + 1
+
+        scores = GoldTorchModuleDensityWeighingTool(Recorder()).weigh(torch.ones(3, 2))
+        assert seen == [False]
+        assert not scores.requires_grad
 
     @pytest.mark.parametrize(
         "x,batch,kwargs,match",
