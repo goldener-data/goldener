@@ -442,9 +442,9 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
 class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
     """Score vectors with an already trained torch `Module`.
 
-    The module maps query rows `(batch_size, feature_dim)` to one positive finite
-    floating score per row, shaped `(batch_size,)`. The reference tensor and the
-    sample ids are never passed to the module. Call
+    The module maps query rows `(batch_size, feature_dim)` to one nonnegative
+    finite floating score per row, shaped `(batch_size,)`. The reference tensor and
+    the sample ids are never passed to the module. Call
     `module.eval()` first: the tool does not change the train/eval mode, and
     layers such as BatchNorm make scores depend on the batch in train mode.
     Scoring runs under `torch.no_grad()`. Queries reach the module as given, so
@@ -475,43 +475,6 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
             raise ValueError("module must be a torch.nn.Module.")
         self.module = module.to(self.device)
 
-    def _validate_query_inputs(self, x: torch.Tensor, batch: torch.Tensor) -> None:
-        """Validate the reference and query tensors of `weigh_batch`.
-
-        Args:
-            x: Reference tensor shaped `(num_vectors, feature_dim)`.
-            batch: Query tensor shaped `(batch_size, feature_dim)`.
-
-        Raises:
-            ValueError: If either tensor is not a nonempty finite floating 2D tensor
-                with positive feature width, or their feature widths differ.
-        """
-        name = self.__class__.__name__
-        validate_batched_tensor(x, 2, None, name, kind="floating")
-        validate_batched_tensor(batch, 2, None, f"{name} batch", kind="floating")
-        if batch.shape[1] != x.shape[1]:
-            raise ValueError("batch must have the same feature width as x.")
-
-    def _validate_scores(self, scores: torch.Tensor, batch_size: int) -> None:
-        """Validate the scores returned by the module.
-
-        Args:
-            scores: Value returned by the module.
-            batch_size: Number of query rows scored.
-
-        Raises:
-            ValueError: If `scores` is not a finite floating tensor shaped
-                `(batch_size,)` with strictly positive values.
-        """
-        name = f"{self.__class__.__name__} module output"
-        if not isinstance(scores, torch.Tensor) or scores.shape != (batch_size,):
-            raise ValueError(
-                f"{name} must be one score per query row, shaped ({batch_size},)."
-            )
-        validate_batched_tensor(scores, 1, batch_size, name, kind="floating")
-        if not bool((scores > 0).all()):
-            raise ValueError(f"{name} must be strictly positive.")
-
     def weigh(
         self, x: torch.Tensor, sample_idx: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -526,7 +489,7 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
 
         Raises:
             ValueError: If the inputs are invalid or the module output is not one
-                positive finite floating score per row.
+                nonnegative finite floating score per row.
         """
         return self.weigh_batch(
             x, x, sample_idx=sample_idx, batch_sample_idx=sample_idx
@@ -553,13 +516,25 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
 
         Raises:
             ValueError: If the inputs are invalid or the module output is not one
-                positive finite floating score per row.
+                nonnegative finite floating score per row.
         """
-        self._validate_query_inputs(x, batch)
+        name = self.__class__.__name__
+        validate_batched_tensor(x, 2, None, name, kind="floating")
+        validate_batched_tensor(batch, 2, None, f"{name} batch", kind="floating")
+        if batch.shape[1] != x.shape[1]:
+            raise ValueError("batch must have the same feature width as x.")
 
         with torch.no_grad():
             scores = self.module(batch.to(self.device))
-        self._validate_scores(scores, len(batch))
+
+        validate_batched_tensor(
+            scores,
+            1,
+            len(batch),
+            f"{name} module output",
+            kind="floating",
+            require_nonnegative=True,
+        )
         return scores.detach()
 
 
