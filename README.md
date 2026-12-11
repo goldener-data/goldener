@@ -394,7 +394,8 @@ analysis_table = analyzer.analyze_in_table(clustered_table)
 clusters = analyzer.get_cluster_analysis(analysis_table)
 ```
 
-The input table must keep one vector, prediction, cluster assignment, and unique `idx_vector` per row.
+The input table must keep one vector, prediction, cluster assignment, sample `idx`, and unique `idx_vector` per row.
+Use `idx_key="idx"` to rank samples within each cluster by their highest vector score.
 Inspect the highest-scoring clusters first, then review their highest-scoring examples.
 
 # Installation
