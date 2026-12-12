@@ -13,6 +13,7 @@ from goldener.weigh import (
     GoldDensityWeigher,
     GoldDensityWeighingTool,
     GoldKnnDensityWeighingTool,
+    GoldTorchModuleDensityWeighingTool,
 )
 
 
@@ -406,6 +407,111 @@ class TestGoldKnnDensityWeighingTool:
         tool = GoldKnnDensityWeighingTool(k=2)
         with pytest.raises(ValueError, match=match):
             call(tool, x, sample_idx)
+
+
+class SquaredNormScorer(torch.nn.Module):
+    def forward(self, x):
+        return x.pow(2).sum(dim=1) + 1
+
+
+class TestGoldTorchModuleDensityWeighingTool:
+    def test_module_scores_match_direct_module_output_for_weigh_and_batches(self):
+        x = torch.tensor([[0.0, 1.0], [2.0, 0.0], [1.0, 1.0]])
+        tool = GoldTorchModuleDensityWeighingTool(SquaredNormScorer())
+        expected = torch.tensor([2.0, 5.0, 3.0])
+
+        scores = tool.weigh(x)
+        assert scores.shape == (3,)
+        assert scores.dtype == torch.float32
+        torch.testing.assert_close(scores, expected)
+        assert not scores.requires_grad
+
+        batch = x[[2, 0, 2]]
+        batch_ids = torch.tensor([2, 0, 2])
+        torch.testing.assert_close(tool.weigh_batch(x, batch), expected[[2, 0, 2]])
+        torch.testing.assert_close(
+            tool.weigh_batch(
+                x, batch, sample_idx=torch.arange(3), batch_sample_idx=batch_ids
+            ),
+            expected[[2, 0, 2]],
+        )
+
+    def test_rejects_non_module(self):
+        with pytest.raises(ValueError, match="torch.nn.Module"):
+            GoldTorchModuleDensityWeighingTool(lambda x: x[:, 0])
+
+    @pytest.mark.parametrize(
+        "output,match",
+        [
+            (torch.tensor([1.0, 2.0]), "one entry per row"),
+            (torch.tensor([[1.0], [2.0], [3.0]]), "must be a 1D floating tensor"),
+            (torch.tensor([1, 2, 3]), "must be a 1D floating tensor"),
+            (torch.tensor([1.0, float("nan"), 3.0]), "only finite values"),
+            (torch.tensor([1.0, float("inf"), 3.0]), "only finite values"),
+            (torch.tensor([1.0, -1.0, 3.0]), "only nonnegative values"),
+            ([1.0, 2.0, 3.0], "must be a 1D floating tensor"),
+        ],
+        ids=[
+            "wrong-count",
+            "extra-dimension",
+            "integer",
+            "nan",
+            "inf",
+            "negative",
+            "not-a-tensor",
+        ],
+    )
+    def test_rejects_invalid_module_output(self, output, match):
+        class Fixed(torch.nn.Module):
+            def forward(self, x):
+                return output
+
+        with pytest.raises(ValueError, match=match):
+            GoldTorchModuleDensityWeighingTool(Fixed()).weigh(torch.ones(3, 2))
+
+    def test_accepts_zero_scores(self):
+        class Zero(torch.nn.Module):
+            def forward(self, x):
+                return torch.zeros(x.shape[0])
+
+        scores = GoldTorchModuleDensityWeighingTool(Zero()).weigh(torch.ones(3, 2))
+        torch.testing.assert_close(scores, torch.zeros(3))
+
+    def test_scoring_runs_without_grad(self):
+        seen = []
+
+        class Recorder(torch.nn.Module):
+            def forward(self, x):
+                seen.append(torch.is_grad_enabled())
+                return x.pow(2).sum(dim=1) + 1
+
+        scores = GoldTorchModuleDensityWeighingTool(Recorder()).weigh(torch.ones(3, 2))
+        assert seen == [False]
+        assert not scores.requires_grad
+
+    @pytest.mark.parametrize(
+        "x,batch,kwargs,match",
+        [
+            (torch.ones(3), torch.ones(1, 3), {}, "must be a 2D floating tensor"),
+            (torch.ones(3, 2), torch.ones(1, 3), {}, "same feature width"),
+            (
+                torch.ones(3, 2),
+                torch.ones(2, 2, dtype=torch.long),
+                {},
+                "must be a 2D floating tensor",
+            ),
+            (
+                torch.ones(3, 2),
+                torch.full((1, 2), float("nan")),
+                {},
+                "only finite values",
+            ),
+        ],
+    )
+    def test_rejects_invalid_input(self, x, batch, kwargs, match):
+        tool = GoldTorchModuleDensityWeighingTool(SquaredNormScorer())
+        with pytest.raises(ValueError, match=match):
+            tool.weigh_batch(x, batch, **kwargs)
 
 
 class TestGoldDensityWeigherConfiguration:
