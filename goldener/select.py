@@ -1393,11 +1393,22 @@ class GoldSelector(GoldDoerWithTable):
 
         filled: set[int] = set()
         shapes: set[tuple[int, ...]] = set()
-        for batch in tqdm(
-            dataloader, desc="Filling the vectors of the selection table"
+        for batch_idx, batch in tqdm(
+            enumerate(dataloader),
+            desc="Filling the vectors of the selection table",
+            total=(
+                None if hasattr(select_from, "__len__") is False else len(dataloader)
+            ),
         ):
-            if "idx_vector" not in batch or self.vectorized_key not in batch:
+            if self.vectorized_key not in batch:
                 continue
+            if "idx_vector" not in batch:
+                # a dataset sample may carry no index; the insertion path derives it from
+                # the batch position, so the fill uses the same positional indices
+                starts = batch_idx * self.batch_size
+                batch["idx_vector"] = [
+                    starts + idx for idx in range(len(batch[self.vectorized_key]))
+                ]
 
             batch_rows: list[dict[str, Any]] = []
             for position, idx_value in enumerate(batch["idx_vector"]):
