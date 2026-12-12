@@ -501,6 +501,13 @@ workflow manually from the Actions tab of the repository, on the branch or tag t
       </a>
     </td>
     <td align="center">
+      <a href="https://github.com/amarjithkumar2007-wq">
+        <img src="https://avatars.githubusercontent.com/u/230118264?v=4" width="100" alt="amarjithkumar2007-wq"/>
+        <br />
+        <sub><b>amarjithkumar2007-wq</b></sub>
+      </a>
+    </td>
+    <td align="center">
       <a href="https://github.com/AnayGarodia">
         <img src="https://avatars.githubusercontent.com/u/76836303?v=4" width="100" alt="AnayGarodia"/>
         <br />
@@ -519,13 +526,6 @@ workflow manually from the Actions tab of the repository, on the branch or tag t
         <img src="https://avatars.githubusercontent.com/u/125787623?v=4" width="100" alt="AshleyAHuang"/>
         <br />
         <sub><b>AshleyAHuang</b></sub>
-      </a>
-    </td>
-    <td align="center">
-      <a href="https://github.com/bfs2021">
-        <img src="https://avatars.githubusercontent.com/u/101915083?v=4" width="100" alt="bfs2021"/>
-        <br />
-        <sub><b>bfs2021</b></sub>
       </a>
     </td>
   </tr>
