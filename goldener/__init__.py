@@ -30,6 +30,13 @@ from goldener.clusterize import (
 from goldener.describe import (
     GoldDescriptor,
 )
+from goldener.analyze import (
+    ClusterAnalysis,
+    GoldHardPredictionAnalysisTool,
+    GoldPredictionAnalysisTool,
+    GoldPredictionAnalyzer,
+    PredictionAnalysis,
+)
 from goldener.embed import (
     EmbeddingFusionStrategy,
     GoldEmbeddingFusionTool,
@@ -91,6 +98,11 @@ __all__ = (
     "GoldRandomClusteringTool",
     "GoldClusterizer",
     "GoldDescriptor",
+    "GoldPredictionAnalysisTool",
+    "GoldHardPredictionAnalysisTool",
+    "GoldPredictionAnalyzer",
+    "PredictionAnalysis",
+    "ClusterAnalysis",
     "EmbeddingFusionStrategy",
     "GoldEmbeddingFusionTool",
     "GoldEmbeddingTool",
