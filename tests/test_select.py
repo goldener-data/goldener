@@ -740,6 +740,138 @@ class TestGoldSelector:
             == 6
         )
 
+    def test_select_in_table_fills_vectors_of_existing_rows(self):
+        src_path = "unit_test.test_select_fill_vectors_src"
+
+        src_table = pxt.create_table(
+            src_path,
+            source=[
+                {
+                    "vectorized": torch.rand(5).numpy().astype(np.float32),
+                    "idx": idx % 10,
+                    "idx_vector": idx,
+                }
+                for idx in range(100)
+            ],
+            if_exists="replace_force",
+            primary_key="idx_vector",
+        )
+
+        # a first run that leaves a selection table without the vectorized column
+        selector = GoldSelector(
+            table_path="unit_test.test_select_fill_vectors",
+            allow_existing=True,
+            batch_size=10,
+            max_batches=2,
+        )
+        selector.select_in_table(src_table, select_size=3, value="train")
+
+        partial_table = pxt.get_table("unit_test.test_select_fill_vectors")
+        assert selector.vectorized_key not in partial_table.columns()
+        assert partial_table.count() == 20
+
+        # resuming with the vectors in the table fills the rows that were already there
+        selector = GoldSelector(
+            table_path="unit_test.test_select_fill_vectors",
+            allow_existing=True,
+            batch_size=10,
+            max_batches=None,
+            include_vectorized_in_table=True,
+        )
+        selection_table = selector.select_in_table(
+            src_table, select_size=6, value="train"
+        )
+
+        assert selection_table.count() == 100
+        assert selector.vectorized_key in selection_table.columns()
+
+        source_vectors = {
+            row["idx_vector"]: row["vectorized"]
+            for row in src_table.select(
+                src_table.idx_vector, src_table.vectorized
+            ).collect()
+        }
+        table_rows = selection_table.select(
+            selection_table.idx_vector, selection_table.vectorized
+        ).collect()
+        assert len(table_rows) == 100
+        for row in table_rows:
+            assert row["vectorized"] is not None
+            np.testing.assert_allclose(
+                np.asarray(row["vectorized"]),
+                np.asarray(source_vectors[row["idx_vector"]]),
+            )
+
+        # a second call changes nothing and duplicates nothing
+        again = selector.select_in_table(src_table, select_size=6, value="train")
+        assert again.count() == 100
+        for row in again.select(again.idx_vector, again.vectorized).collect():
+            np.testing.assert_allclose(
+                np.asarray(row["vectorized"]),
+                np.asarray(source_vectors[row["idx_vector"]]),
+            )
+
+        # the selections of the first run are kept and the new ones are added
+        assert (
+            len(
+                selector.get_selection_indices(
+                    selection_table, "train", selector.selection_key
+                )
+            )
+            == 6
+        )
+
+    def test_select_in_table_reports_vectors_missing_from_source(self, caplog):
+        src_path = "unit_test.test_select_fill_vectors_missing_src"
+
+        src_table = pxt.create_table(
+            src_path,
+            source=[
+                {
+                    "vectorized": torch.rand(5).numpy().astype(np.float32),
+                    "idx": idx % 10,
+                    "idx_vector": idx,
+                }
+                for idx in range(30)
+            ],
+            if_exists="replace_force",
+            primary_key="idx_vector",
+        )
+
+        selector = GoldSelector(
+            table_path="unit_test.test_select_fill_vectors_missing",
+            allow_existing=True,
+            batch_size=10,
+            max_batches=1,
+        )
+        selector.select_in_table(src_table, select_size=2, value="train")
+
+        # one sample of the selection table is removed from the source before the vectors are added
+        src_table.delete(where=src_table.idx_vector == 3)
+
+        selector = GoldSelector(
+            table_path="unit_test.test_select_fill_vectors_missing",
+            allow_existing=True,
+            batch_size=10,
+            include_vectorized_in_table=True,
+        )
+        with caplog.at_level("WARNING"):
+            selection_table = selector.select_in_table(
+                src_table, select_size=4, value="train"
+            )
+
+        assert "keep an empty vectorized" in caplog.text
+        rows = {
+            row["idx_vector"]: row["vectorized"]
+            for row in selection_table.select(
+                selection_table.idx_vector, selection_table.vectorized
+            ).collect()
+        }
+        assert rows[3] is None
+        assert all(
+            vector is not None for idx_vector, vector in rows.items() if idx_vector != 3
+        )
+
     def test_select_in_dataset_from_dataset(self):
         table_path = "unit_test.test_select_from_dataset"
 
