@@ -750,6 +750,7 @@ class TestGoldSelector:
                     "vectorized": torch.rand(5).numpy().astype(np.float32),
                     "idx": idx % 10,
                     "idx_vector": idx,
+                    "meta": f"row-{idx}",
                 }
                 for idx in range(100)
             ],
@@ -762,13 +763,20 @@ class TestGoldSelector:
             table_path="unit_test.test_select_fill_vectors",
             allow_existing=True,
             batch_size=10,
-            max_batches=2,
+            to_keep_schema={"meta": pxt.String},
         )
         selector.select_in_table(src_table, select_size=3, value="train")
 
         partial_table = pxt.get_table("unit_test.test_select_fill_vectors")
         assert selector.vectorized_key not in partial_table.columns()
-        assert partial_table.count() == 20
+        assert partial_table.count() == 100
+        selected_before = selector.get_selection_indices(
+            partial_table, "train", selector.selection_key
+        )
+        assert len(selected_before) == 3
+        meta_before = {
+            row["idx_vector"]: row["meta"] for row in partial_table.collect()
+        }
 
         # resuming with the vectors in the table fills the rows that were already there
         selector = GoldSelector(
@@ -777,6 +785,7 @@ class TestGoldSelector:
             batch_size=10,
             max_batches=None,
             include_vectorized_in_table=True,
+            to_keep_schema={"meta": pxt.String},
         )
         selection_table = selector.select_in_table(
             src_table, select_size=6, value="train"
@@ -792,7 +801,7 @@ class TestGoldSelector:
             ).collect()
         }
         table_rows = selection_table.select(
-            selection_table.idx_vector, selection_table.vectorized
+            selection_table.idx_vector, selection_table.vectorized, selection_table.meta
         ).collect()
         assert len(table_rows) == 100
         for row in table_rows:
@@ -801,6 +810,7 @@ class TestGoldSelector:
                 np.asarray(row["vectorized"]),
                 np.asarray(source_vectors[row["idx_vector"]]),
             )
+            assert row["meta"] == meta_before[row["idx_vector"]]
 
         # a second call changes nothing and duplicates nothing
         again = selector.select_in_table(src_table, select_size=6, value="train")
@@ -811,17 +821,14 @@ class TestGoldSelector:
                 np.asarray(source_vectors[row["idx_vector"]]),
             )
 
-        # the selections of the first run are kept and the new ones are added
-        assert (
-            len(
-                selector.get_selection_indices(
-                    selection_table, "train", selector.selection_key
-                )
-            )
-            == 6
+        # the rows selected before the resume are still selected, and the new ones are added
+        selected_after = selector.get_selection_indices(
+            selection_table, "train", selector.selection_key
         )
+        assert selected_before <= selected_after
+        assert len(selected_after) == 6
 
-    def test_select_in_table_reports_vectors_missing_from_source(self, caplog):
+    def test_select_in_table_rejects_rows_missing_from_source(self):
         src_path = "unit_test.test_select_fill_vectors_missing_src"
 
         src_table = pxt.create_table(
@@ -855,22 +862,8 @@ class TestGoldSelector:
             batch_size=10,
             include_vectorized_in_table=True,
         )
-        with caplog.at_level("WARNING"):
-            selection_table = selector.select_in_table(
-                src_table, select_size=4, value="train"
-            )
-
-        assert "keep an empty vectorized" in caplog.text
-        rows = {
-            row["idx_vector"]: row["vectorized"]
-            for row in selection_table.select(
-                selection_table.idx_vector, selection_table.vectorized
-            ).collect()
-        }
-        assert rows[3] is None
-        assert all(
-            vector is not None for idx_vector, vector in rows.items() if idx_vector != 3
-        )
+        with pytest.raises(ValueError, match=r"cannot be filled: \[3\]"):
+            selector.select_in_table(src_table, select_size=4, value="train")
 
     def test_select_in_dataset_from_dataset(self):
         table_path = "unit_test.test_select_from_dataset"
