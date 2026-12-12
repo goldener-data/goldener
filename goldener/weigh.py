@@ -11,6 +11,9 @@ those scores for later retrieval.
   distance, an absolute distance floor, and a configurable exponent. Supplied
   sample ids exclude every reference from the query sample. Omitted ids drop one
   nearest reference.
+- `GoldTorchModuleDensityWeighingTool` implements the interface with a trained
+  torch `Module` that maps each query row to a positive finite score. The module
+  sees only the query rows, never the reference population or sample ids.
 - `GoldDensityWeigher` orchestrates scoring of Dataset or PixelTable inputs and
   persists raw scores per vector. Its `exclude_same_sample` attribute decides
   whether stored sample ids are passed to the weighing tool. Its
@@ -434,6 +437,105 @@ class GoldKnnDensityWeighingTool(GoldDensityWeighingTool):
             )
         masked = distances.masked_fill(~eligible, torch.inf)
         return masked.topk(self.k, largest=False, dim=1).values.mean(dim=1)
+
+
+class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
+    """Score vectors with an already trained torch `Module`.
+
+    The module maps query rows `(batch_size, feature_dim)` to one nonnegative
+    finite floating score per row, shaped `(batch_size,)`. The reference tensor and
+    the sample ids are never passed to the module. Call
+    `module.eval()` first: the tool does not change the train/eval mode, and
+    layers such as BatchNorm make scores depend on the batch in train mode.
+    Scoring runs under `torch.no_grad()`. Queries reach the module as given, so
+    the caller aligns the dtype of the module and of the data.
+
+    Attributes:
+        module: The trained torch module that computes the scores.
+        device: Device the module and the query rows are moved to. Defaults to
+            CPU.
+    """
+
+    def __init__(
+        self, module: torch.nn.Module, device: torch.device | str = "cpu"
+    ) -> None:
+        """Wrap a trained module as a density weighing tool.
+
+        Args:
+            module: Trained module mapping `(batch_size, feature_dim)` rows to
+                `(batch_size,)` scores.
+            device: Device the module and the query rows are moved to. Defaults
+                to CPU.
+
+        Raises:
+            ValueError: If `module` is not a `torch.nn.Module`.
+        """
+        super().__init__(device)
+        if not isinstance(module, torch.nn.Module):
+            raise ValueError("module must be a torch.nn.Module.")
+        self.module = module.to(self.device)
+
+    def weigh(
+        self, x: torch.Tensor, sample_idx: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Return the module score for every input vector.
+
+        Args:
+            x: Finite floating tensor `(num_vectors, feature_dim)`.
+            sample_idx: Optional sample id per row. Not used.
+
+        Returns:
+            Scores `(num_vectors,)` in input order.
+
+        Raises:
+            ValueError: If the inputs are invalid or the module output is not one
+                nonnegative finite floating score per row.
+        """
+        return self.weigh_batch(
+            x, x, sample_idx=sample_idx, batch_sample_idx=sample_idx
+        )
+
+    def weigh_batch(
+        self,
+        x: torch.Tensor,
+        batch: torch.Tensor,
+        sample_idx: torch.Tensor | None = None,
+        batch_sample_idx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return the module score for every query row.
+
+        Args:
+            x: Finite floating reference tensor `(num_vectors, feature_dim)`.
+                Only validated.
+            batch: Finite floating query tensor `(batch_size, feature_dim)`.
+            sample_idx: Optional sample id per reference row. Not used.
+            batch_sample_idx: Optional sample id per query row. Not used.
+
+        Returns:
+            Scores `(batch_size,)` with the module's dtype, on the module device.
+
+        Raises:
+            ValueError: If the inputs are invalid or the module output is not one
+                nonnegative finite floating score per row.
+        """
+        name = self.__class__.__name__
+        validate_batched_tensor(x, 2, None, name, kind="floating")
+        validate_batched_tensor(batch, 2, None, f"{name} batch", kind="floating")
+        if batch.shape[1] != x.shape[1]:
+            raise ValueError("batch must have the same feature width as x.")
+
+        with torch.no_grad():
+            scores = self.module(batch.to(self.device))
+
+        validate_batched_tensor(
+            scores,
+            1,
+            len(batch),
+            f"{name} module output",
+            kind="floating",
+            require_nonnegative=True,
+        )
+        return scores.detach()
 
 
 class GoldDensityWeigher(GoldDoerWithTable):
