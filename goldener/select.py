@@ -732,6 +732,8 @@ class GoldSelector(GoldDoerWithTable):
             fields as one sequence per sample.
         vectorized_key: Key in the batch dictionary that contains the vectorized data for selection. Default is "vectorized".
         include_vectorized_in_table: Whether to include the vectorized data in the selection table. Defaults to False.
+            When an existing selection table was created without it, the vectors of the rows already in the
+            table are read from the source table and filled in, keeping their selection and metadata.
         It is only applied if the cluster table is created from a Table (it is forced anyway for Dataset).
         selection_key: Column name to store the selection value in the PixelTable table. Default is "selected".
         label_key: Optional key for label-based stratified selection.
@@ -789,6 +791,8 @@ class GoldSelector(GoldDoerWithTable):
                 If None, `collate_keeping_sequences_as_sequences` is used.
             vectorized_key: Key pointing to the vector for selection. Defaults to "vectorized".
             include_vectorized_in_table: Whether to include the vectorized data in the selection table. Defaults to False.
+            When an existing selection table was created without it, the vectors of the rows already in the
+            table are read from the source table and filled in, keeping their selection and metadata.
                 It is only applied if the selection table is created from a Table (it is forced anyway for Dataset).
             selection_key: Key for storing selection values. Defaults to "selected".
             label_key: Optional key for label stratification.
@@ -1198,6 +1202,10 @@ class GoldSelector(GoldDoerWithTable):
                 }
             )
 
+            # the table may already hold rows created before the column existed: they get their
+            # vectors from the source table, keeping their selection and metadata untouched
+            self._fill_vectorized_column_from_table(select_from, selection_table)
+
         if selection_table.count() > 0:
             to_select_indices = set(
                 [
@@ -1306,6 +1314,77 @@ class GoldSelector(GoldDoerWithTable):
         )
 
         return selection_table
+
+    def _fill_vectorized_column_from_table(
+        self, select_from: Table, selection_table: Table
+    ) -> None:
+        """Fill the vectorized column of the rows created before it was added.
+
+        An existing selection table can predate `include_vectorized_in_table`: its rows then carry no
+        vector. The vectors are read from the source table by `idx_vector` and written in place, so the
+        selection values, the sample indices and the retained metadata of these rows are left as they are.
+
+        Only the rows whose vector is still missing are written, which makes repeated and interrupted
+        calls safe. Rows whose sample is no longer in the source table stay without a vector and are
+        reported in a warning.
+
+        Args:
+            select_from: The source table holding the vectors, indexed by `idx_vector`.
+            selection_table: The selection table to complete.
+
+        Raises:
+            ValueError: If the vectors read for the missing rows do not all have the same shape.
+        """
+        vector_col = get_expr_from_column_name(selection_table, self.vectorized_key)
+        missing_idx = [
+            row["idx_vector"]
+            for row in selection_table.where(vector_col == None)  # noqa: E711
+            .select(selection_table.idx_vector)
+            .collect()
+        ]
+        if not missing_idx:
+            return
+
+        source_idx = get_expr_from_column_name(select_from, "idx_vector")
+        source_vector = get_expr_from_column_name(select_from, self.vectorized_key)
+
+        vectors: dict[str, np.ndarray] = {}
+        for start in range(0, len(missing_idx), self.batch_size):
+            batch_idx = set(missing_idx[start : start + self.batch_size])
+            for row in (
+                select_from.where(source_idx.isin(batch_idx))
+                .select(source_idx, source_vector)
+                .collect()
+            ):
+                vectors[str(row["idx_vector"])] = np.asarray(row[self.vectorized_key])
+
+        shapes = {vectors[key].shape for key in vectors}
+        if len(shapes) > 1:
+            raise ValueError(
+                f"The vectors read from the source table for {self.vectorized_key} have "
+                f"inconsistent shapes {sorted(shapes)}: they cannot fill a single column."
+            )
+
+        not_in_source = [idx for idx in missing_idx if str(idx) not in vectors]
+        if not_in_source:
+            logger.warning(
+                f"{len(not_in_source)} rows of the selection table in {self.table_path} have no "
+                f"sample in the source table and keep an empty {self.vectorized_key}: "
+                f"{sorted(not_in_source)[:10]}"
+            )
+
+        if not vectors:
+            return
+
+        # PixelTable updates one value at a time here: the vectors differ per row, and a column
+        # expression cannot read the source table. Only the rows still missing their vector are
+        # written, so an interrupted call can simply be started again.
+        for idx_vector, vector in tqdm(
+            vectors.items(), desc="Filling the vectors of the selection table"
+        ):
+            selection_table.where(
+                selection_table.idx_vector == int(idx_vector)
+            ).update({vector_col.display_str(): vector})
 
     def _add_rows_to_selection_table_from_dataset(
         self,
