@@ -1203,9 +1203,16 @@ class GoldSelector(GoldDoerWithTable):
             )
 
         if self.include_vectorized_in_table:
-            # rows created before the column existed, or left empty by an interrupted run, get
-            # their vectors from the source table
-            self._fill_vectorized_column_from_table(select_from, selection_table)
+            missing_idx = set(self._missing_vectorized_idx(selection_table))
+            if missing_idx:
+                source_idx = get_expr_from_column_name(select_from, "idx_vector")
+                missing_view = select_from.where(source_idx.isin(missing_idx)).select(
+                    source_idx,
+                    get_expr_from_column_name(select_from, self.vectorized_key),
+                )
+                self._fill_vectorized_column_from_dataset(
+                    GoldPxtTorchDataset(missing_view, keep_cache=False), selection_table
+                )
 
         if selection_table.count() > 0:
             to_select_indices = set(
@@ -1321,87 +1328,31 @@ class GoldSelector(GoldDoerWithTable):
 
         return selection_table
 
-    def _fill_vectorized_column_from_table(
-        self, select_from: Table, selection_table: Table
-    ) -> None:
-        """Fill the vectorized column of the rows created before it was added.
-
-        An existing selection table can predate `include_vectorized_in_table`: its rows then carry no
-        vector, and an interrupted fill can leave some of them empty. The vectors are read from the
-        source table by `idx_vector` and written in place, so the selection values, the sample indices
-        and the retained metadata of these rows are left as they are.
-
-        Only the rows whose vector is still missing are read from the source, which makes repeated and
-        interrupted calls safe.
-
-        Args:
-            select_from: The source table holding the vectors, indexed by `idx_vector`.
-            selection_table: The selection table to complete.
-
-        Raises:
-            ValueError: If a row of the selection table has no sample in the source table, or if the
-                vectors read for the missing rows do not all have the same shape.
-        """
-        missing_idx = self._missing_vectorized_idx(selection_table)
-        if not missing_idx:
-            return
-
-        source_idx = get_expr_from_column_name(select_from, "idx_vector")
-        missing_view = select_from.where(source_idx.isin(set(missing_idx))).select(
-            source_idx, get_expr_from_column_name(select_from, self.vectorized_key)
-        )
-
-        self._fill_vectorized_column_from_dataset(
-            GoldPxtTorchDataset(missing_view, keep_cache=False),
-            selection_table,
-            missing_idx=set(missing_idx),
-        )
-
     def _fill_vectorized_column_from_dataset(
-        self,
-        select_from: Dataset,
-        selection_table: Table,
-        missing_idx: set[int] | None = None,
+        self, vectors_dataset: Dataset, selection_table: Table
     ) -> None:
-        """Fill the missing vectors of the selection table from a dataset.
+        """Fill missing vectors in the selection table.
 
-        The dataset is read in batches with the configured `collate_fn`, so the vectors written for
-        the rows already in the table go through the same collation as the rows added by
-        `_add_rows_to_selection_table_from_dataset`.
-
-        Args:
-            select_from: The dataset holding the vectors, indexed by `idx_vector`.
-            selection_table: The selection table to complete.
-            missing_idx: The `idx_vector` values still missing a vector. When omitted, the empty
-                rows of the selection table are used.
-
-        Raises:
-            ValueError: If a row of the selection table has no sample in the source, or if the
-                vectors read for the missing rows do not all have the same shape.
+        The dataset is read in batches with the configured `collate_fn`.
+        Raise `ValueError` if a row to fill has no matching source sample.
         """
-        if missing_idx is None:
-            missing_idx = set(self._missing_vectorized_idx(selection_table))
+        missing_idx = set(self._missing_vectorized_idx(selection_table))
         if not missing_idx:
             return
 
         dataloader = DataLoader(
-            select_from,
+            vectors_dataset,
             batch_size=self.batch_size,
             num_workers=self.num_workers,
             collate_fn=self.collate_fn,
         )
 
         filled: set[int] = set()
-        shapes: set[tuple[int, ...]] = set()
         for batch_idx, batch in tqdm(
             enumerate(dataloader),
             desc="Filling the vectors of the selection table",
-            total=(
-                None if hasattr(select_from, "__len__") is False else len(dataloader)
-            ),
+            total=(len(dataloader) if hasattr(vectors_dataset, "__len__") else None),
         ):
-            if self.vectorized_key not in batch:
-                continue
             if "idx_vector" not in batch:
                 # a dataset sample may carry no index; the insertion path derives it from
                 # the batch position, so the fill uses the same positional indices
@@ -1417,7 +1368,7 @@ class GoldSelector(GoldDoerWithTable):
                     if isinstance(idx_value, torch.Tensor)
                     else int(idx_value)
                 )
-                if idx_vector not in missing_idx or idx_vector in filled:
+                if idx_vector not in missing_idx:
                     continue
 
                 vectorized_value = batch[self.vectorized_key][position]
@@ -1426,7 +1377,6 @@ class GoldSelector(GoldDoerWithTable):
                     if isinstance(vectorized_value, torch.Tensor)
                     else np.asarray(vectorized_value)
                 )
-                shapes.add(vectorized_value.shape)
                 batch_rows.append(
                     {
                         "idx_vector": idx_vector,
@@ -1437,12 +1387,6 @@ class GoldSelector(GoldDoerWithTable):
 
             if batch_rows:
                 selection_table.batch_update(batch_rows)
-
-        if len(shapes) > 1:
-            raise ValueError(
-                f"The vectors read from the source for {self.vectorized_key} have "
-                f"inconsistent shapes {sorted(shapes)}: they cannot fill a single column."
-            )
 
         not_in_source = sorted(missing_idx - filled)
         if not_in_source:
