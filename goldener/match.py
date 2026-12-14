@@ -52,6 +52,8 @@ class GoldDatasetMatchingTool(ABC):
             distance: Metric used by the test.
             device: Device on which to compute the test.
         """
+        if not isinstance(distance, DistanceType):
+            raise ValueError("distance must be a DistanceType.")
         self.distance = distance
         self.device = torch.device(device)
 
@@ -69,7 +71,7 @@ class GoldDatasetMatchingTool(ABC):
         """
 
     @abstractmethod
-    def match(self, x: torch.Tensor) -> dict[str, float]:
+    def detect(self, x: torch.Tensor) -> dict[str, float]:
         """Compare a query population to the fitted reference.
 
         Args:
@@ -85,9 +87,8 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
 
     The biased estimate includes self-pairs and supports singleton groups. The
     kernel is exp(-distance) for cosine and exp(-distance² / 2) for Euclidean
-    distance.
-
-    The pooled kernel requires quadratic memory in the combined number of rows.
+    distance. Choose the scale of Euclidean features accordingly. The pooled
+    kernel requires quadratic memory in the combined number of rows.
 
     Attributes:
         distance: Cosine (default) or Euclidean.
@@ -102,6 +103,7 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
         distance: DistanceType = DistanceType.COSINE,
         device: torch.device | str = "cpu",
         n_permutations: int = 99,
+        random_state: int | None = None,
         generator: torch.Generator | None = None,
     ) -> None:
         """Configure the permutation test.
@@ -110,7 +112,7 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
             distance: Metric for the kernel.
             device: Computation device.
             n_permutations: Positive permutation count.
-            random_state: Optional generator.
+            random_state: Optional seed for a local generator.
             generator: Optional caller-owned generator advanced by detection.
 
         Raises:
@@ -124,10 +126,15 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
             require_nonnegative=True,
             allow_zero=False,
         )
-
+        validate_scalar(random_state, "random_state", kind="integer", allow_none=True)
+        if generator is not None and random_state is not None:
+            raise ValueError("Specify only one of random_state and generator.")
         self.n_permutations = n_permutations
         self._generator = generator if generator is not None else torch.Generator()
-
+        if random_state is not None:
+            self._generator.manual_seed(random_state)
+        elif generator is None:
+            self._generator.seed()
         self._reference: torch.Tensor | None = None
 
     @property
@@ -148,6 +155,11 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
         """Whether reference vectors are available."""
         return self._reference is not None
 
+    def _vectors(self, x: torch.Tensor) -> torch.Tensor:
+        validate_batched_tensor(x, 2, None, "x", kind="floating")
+        dtype = torch.float32 if self.device.type == "mps" else torch.float64
+        return x.detach().to(self.device, dtype=dtype)
+
     def fit(self, x: torch.Tensor) -> None:
         """Store an independent reference copy.
 
@@ -157,10 +169,9 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
         Raises:
             ValueError: If the reference matrix is invalid.
         """
-        validate_batched_tensor(x, 2, None, "x", kind="floating")
-        self._reference = x.detach().to(self.device).clone()
+        self._reference = self._vectors(x).clone()
 
-    def match(self, x: torch.Tensor) -> dict[str, float]:
+    def detect(self, x: torch.Tensor) -> dict[str, float]:
         """Test equality of distributions by shuffling the pooled group labels.
 
         Args:
@@ -173,14 +184,11 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
         Raises:
             ValueError: If unfitted or given an invalid query matrix.
         """
-        if not self.fitted:
+        if self._reference is None:
             raise ValueError("Call fit before detect.")
-        validate_batched_tensor(x, 2, None, "x", kind="floating")
-        query = x.detach().to(self.device)
-
+        query = self._vectors(x)
         if query.shape[1] != self._reference.shape[1]:
             raise ValueError("Query and reference must have the same feature width.")
-
         pooled = torch.cat((self._reference, query))
         kernel = self.distance.distance_function(pooled, pooled)
         if self.distance == DistanceType.EUCLIDEAN:
@@ -538,7 +546,7 @@ class GoldDatasetMatcher(GoldDoerWithTable):
         x = self._vectors(checked)
         if self.reducer is not None:
             x = self.reducer.transform(x)
-        result = self.matcher.match(x)
+        result = self.matcher.detect(x)
         if history is None:
             history = get_valid_table(
                 self.table_path,
