@@ -765,9 +765,15 @@ class TestGoldSelector:
             batch_size=10,
             to_keep_schema={"meta": pxt.String},
         )
-        partial_table = selector.select_in_table(src_table, select_size=3, value="train")
-
-        partial_table = pxt.get_table("unit_test.test_select_fill_vectors")
+        partial_table = selector.select_in_table(
+            src_table, select_size=3, value="train"
+        )
+        selected_before = selector.get_selection_indices(
+            partial_table, "train", selector.selection_key
+        )
+        meta_before = {
+            row["idx_vector"]: row["meta"] for row in partial_table.collect()
+        }
 
         # resuming with the vectors in the table fills the rows that were already there
         selector.include_vectorized_in_table = True
@@ -1595,4 +1601,4 @@ class TestGoldZCoreSelectionTool:
                 n_redundancy=3,
                 random_state=0,
                 eps=0,
-            )
+        )
