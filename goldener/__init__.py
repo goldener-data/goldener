@@ -17,6 +17,7 @@ already done:
 - `goldener.organize`: balance training batches across clusters or introduce samples through a curriculum.
 - `goldener.labelize`: predict class confidences from annotated reference vectors.
 - `goldener.weigh`: compute per-sample weights from embedding-space density.
+- `goldener.match`: compare vector distributions and track drift reports.
 
 Most of the main classes are re-exported at the root of the package, e.g. `from goldener import GoldSplitter`.
 """
@@ -42,6 +43,11 @@ from goldener.labelize import (
     GoldLabelPredictionTool,
     GoldKnnLabelPredictionTool,
     GoldLabelPredictor,
+)
+from goldener.match import (
+    GoldDatasetMatcher,
+    GoldDatasetMatchingTool,
+    GoldMMDMatchingTool,
 )
 from goldener.organize import (
     GoldClusterizedBatchSampler,
@@ -85,6 +91,9 @@ from goldener.weigh import (
 
 
 __all__ = (
+    "GoldDatasetMatcher",
+    "GoldDatasetMatchingTool",
+    "GoldMMDMatchingTool",
     "GoldClusteringTool",
     "GoldSKLearnClusteringTool",
     "GoldRandomClusteringTool",

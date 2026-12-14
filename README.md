@@ -163,6 +163,28 @@ most_novel = GoldNoveltyScorer.get_novelty_scores_per_idx(
 
 See [Find wrong labels with a reference you trust](docs/posts/GOLD_NOVELTY_SCORING.md) for a runnable label check, results on synthetic embeddings, and triage of unlabeled data.
 
+## Check for distribution shift
+
+A production batch can look different from the training population even when individual samples look familiar.
+Use `GoldDatasetMatcher` to compare whole populations, or to check how closely a split resembles a reference.
+Prepare both tables with the same embedding model and vectorization settings, with one vector per row.
+
+```python
+from goldener import GoldDatasetMatcher
+
+monitor = GoldDatasetMatcher("drift_reports", chunk=500, random_state=42)
+monitor.fit_detector(training_vectors)
+history = monitor.match_in_table(production_vectors, name="week_01")
+print(monitor.get_match("week_01"))
+```
+
+Each unique name adds one report to the history with the full checked vector count and a JSON result.
+The default test returns squared maximum mean discrepancy (`mmd2`) and a permutation `p_value`.
+Larger discrepancies and small p-values warrant investigation. They cannot establish that accuracy fell.
+The kernel needs quadratic memory, so `chunk` limits each population to one uniform sample without replacement.
+See [interpreting distribution comparisons](docs/posts/GOLD_SELECTION.md#compare-a-selection-with-its-reference)
+for assumptions and limitations.
+
 ## Splitting annotated data in train and validation sets
 
 Goldener can split data between the train and validation sets ensuring that the training set is containing

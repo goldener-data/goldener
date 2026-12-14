@@ -9,6 +9,7 @@ from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
 from goldener.embed import GoldTorchEmbeddingTool, GoldTorchEmbeddingToolConfig
 from goldener.labelize import GoldKnnLabelPredictionTool, GoldLabelPredictor
+from goldener.match import GoldDatasetMatcher
 from goldener.novelty import GoldNearestNeighborNoveltyScoringTool, GoldNoveltyScorer
 from goldener.select import GoldGreedyKCenterSelectionTool, GoldSelector
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
@@ -21,6 +22,7 @@ from goldener.weigh import GoldDensityWeigher
         GoldDoer,
         GoldDoerWithTable,
         GoldDescriptor,
+        GoldDatasetMatcher,
         GoldSelector,
         GoldClusterizer,
         GoldVectorizer,
@@ -75,7 +77,10 @@ def test_defaults(make_doer):
         assert doer.num_workers == 0
         assert doer.table_path == "unit_test.doer"
         assert doer.label_key is None
-        assert doer._MINIMAL_SCHEMA["idx"] == pxt.Required[pxt.Int]
+        if isinstance(doer, GoldDatasetMatcher):
+            assert doer._MINIMAL_SCHEMA["name"] == pxt.Required[pxt.String]
+        else:
+            assert doer._MINIMAL_SCHEMA["idx"] == pxt.Required[pxt.Int]
 
 
 def test_custom_settings(make_doer):
@@ -87,12 +92,13 @@ def test_custom_settings(make_doer):
     if make_doer is not GoldDoer:
         kwargs.update(
             collate_fn=collate_fn,
-            to_keep_schema=schema,
             min_pxt_insert_size=10,
             batch_size=4,
             num_workers=2,
         )
-        if make_doer.func is not GoldLabelPredictor:
+        if make_doer.func is not GoldDatasetMatcher:
+            kwargs["to_keep_schema"] = schema
+        if make_doer.func not in (GoldLabelPredictor, GoldDatasetMatcher):
             kwargs["label_key"] = "labels"
 
     doer = make_doer(**kwargs)
@@ -102,7 +108,7 @@ def test_custom_settings(make_doer):
     assert doer.max_batches == 3
     if make_doer is not GoldDoer:
         assert doer.collate_fn is collate_fn
-        assert doer.to_keep_schema is schema
+        assert doer.to_keep_schema is kwargs.get("to_keep_schema")
         assert doer.min_pxt_insert_size == 10
         assert doer.batch_size == 4
         assert doer.num_workers == 2
