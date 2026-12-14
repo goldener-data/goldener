@@ -1601,4 +1601,4 @@ class TestGoldZCoreSelectionTool:
                 n_redundancy=3,
                 random_state=0,
                 eps=0,
-        )
+            )
