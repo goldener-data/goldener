@@ -237,7 +237,7 @@ def get_random_chunk_assignment(
 
     to_chunk_size = len(to_chunk)
     if max_chunk_size is None or max_chunk_size >= to_chunk_size:
-        return [to_chunk]  # all in one chunk
+        return [sorted(to_chunk)]  # all in one chunk
 
     chunk_count = math.ceil(
         to_chunk_size / max_chunk_size

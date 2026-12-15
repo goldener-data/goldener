@@ -384,10 +384,11 @@ larger losses mean worse performance. With targets, the probability mode scores 
 The global score is the mean vector score.
 
 ```python
-from goldener import GoldPredictionAnalyzer
+from goldener import GoldPredictionAnalyzer, GoldHardPredictionAnalysisTool
 
 analyzer = GoldPredictionAnalyzer(
     table_path="prediction_analysis",
+    analyzer=GoldHardPredictionAnalysisTool(),
     vectorized_key="vectorized",
     prediction_key="loss",
     cluster_key="cluster",

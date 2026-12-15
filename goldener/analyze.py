@@ -121,28 +121,24 @@ class PredictionAnalysis:
             raise ValueError("All analyses must have the same mode.")
 
         vector_scores = torch.cat([chunk.vector_scores for chunk in analyses])
-        min_target_probability = torch.cat(
-            [
-                chunk.min_target_probability
-                for chunk in analyses
-                if chunk.min_target_probability is not None
-            ]
-        )
-        max_non_target_probability = torch.cat(
-            [
-                chunk.max_non_target_probability
-                for chunk in analyses
-                if chunk.max_non_target_probability is not None
-            ]
-        )
+        min_target_probabilities = [
+            chunk.min_target_probability
+            for chunk in analyses
+            if chunk.min_target_probability is not None
+        ]
+        max_non_target_probabilities = [
+            chunk.max_non_target_probability
+            for chunk in analyses
+            if chunk.max_non_target_probability is not None
+        ]
         return cls.from_scores(
             vector_scores,
             mode=mode,
-            min_target_probability=min_target_probability
-            if len(min_target_probability) > 0
+            min_target_probability=torch.cat(min_target_probabilities)
+            if len(min_target_probabilities) > 0
             else None,
-            max_non_target_probability=max_non_target_probability
-            if len(max_non_target_probability) > 0
+            max_non_target_probability=torch.cat(max_non_target_probabilities)
+            if len(max_non_target_probabilities) > 0
             else None,
         )
 
@@ -151,6 +147,7 @@ class PredictionAnalysis:
         return {
             "score": self.score,
             "n_vectors": self.n_vectors,
+            "vector_scores": self.vector_scores.tolist(),
             "variance": self.variance,
             "min_score": self.min_score,
             "max_score": self.max_score,
@@ -172,7 +169,7 @@ class PredictionAnalysis:
         """Deserialize the analysis from a dictionary."""
         return cls(
             score=data["score"],
-            vector_scores=torch.tensor(data.get("vector_scores", [])),
+            vector_scores=torch.tensor(data["vector_scores"]),
             n_vectors=data["n_vectors"],
             variance=data["variance"],
             min_score=data["min_score"],
@@ -188,7 +185,39 @@ class PredictionAnalysis:
 
 
 class GoldPredictionAnalysisTool(ABC):
-    """Compute per-vector severity and one summary for a vector group."""
+    """Compute per-vector severity and one summary for a vector group.
+
+    Attributes:
+        mode: Whether predictions are scalar losses or class probabilities.
+        include_non_target: Whether non-target probabilities contribute to severity.
+            Defaults to True. Ignored in loss mode and when targets are omitted.
+    """
+
+    def __init__(
+        self,
+        mode: Literal["loss", "probability"] = "loss",
+        include_non_target: bool = True,
+    ) -> None:
+        """Select the prediction interpretation used to calculate severity.
+
+        Args:
+            mode: `"loss"` expects one scalar per vector. `"probability"` expects
+                class probabilities and accepts binary or multi-hot targets.
+            include_non_target: Include the maximum non-target probability in
+                target-based severity. Defaults to True. If False, use only one
+                minus the minimum target probability, or zero for all-zero target
+                rows. Ignored in loss mode and when targets are omitted.
+
+        Raises:
+            ValueError: If `mode` is unsupported or `include_non_target` is not
+                a boolean.
+        """
+        if mode not in ("loss", "probability"):
+            raise ValueError("mode must be 'loss' or 'probability'.")
+        self.mode = mode
+        if not isinstance(include_non_target, bool):
+            raise ValueError("include_non_target must be a boolean.")
+        self.include_non_target = include_non_target
 
     @abstractmethod
     def analyse(
@@ -230,32 +259,6 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
         include_non_target: Whether non-target probabilities contribute to severity.
             Defaults to True. Ignored in loss mode and when targets are omitted.
     """
-
-    def __init__(
-        self,
-        mode: Literal["loss", "probability"] = "loss",
-        include_non_target: bool = True,
-    ) -> None:
-        """Select the prediction interpretation used to calculate severity.
-
-        Args:
-            mode: `"loss"` expects one scalar per vector. `"probability"` expects
-                class probabilities and accepts binary or multi-hot targets.
-            include_non_target: Include the maximum non-target probability in
-                target-based severity. Defaults to True. If False, use only one
-                minus the minimum target probability, or zero for all-zero target
-                rows. Ignored in loss mode and when targets are omitted.
-
-        Raises:
-            ValueError: If `mode` is unsupported or `include_non_target` is not
-                a boolean.
-        """
-        if mode not in ("loss", "probability"):
-            raise ValueError("mode must be 'loss' or 'probability'.")
-        self.mode = mode
-        if not isinstance(include_non_target, bool):
-            raise ValueError("include_non_target must be a boolean.")
-        self.include_non_target = include_non_target
 
     def analyse(
         self,
@@ -877,6 +880,8 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             minimal_schema |= self.to_keep_schema
         if self.label_key is not None:
             minimal_schema[self.label_key] = pxt.String
+        if self.cluster_key is not None:
+            minimal_schema[self.cluster_key] = pxt.Int
 
         analysis_table = get_valid_table(
             table=old_analysis_table
@@ -987,7 +992,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 break
             validate_batched_tensor(
                 batch[self.vectorized_key],
-                2,
+                2 if self.analyzer.mode == "probability" else 1,
                 None,
                 self.__class__.__name__,
                 kind="floating",
@@ -1203,13 +1208,12 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         Even when a group already have element completed, the analysis is run again
         to complete the missing vectors.
         """
-
         pending_filter = None
 
         label_scope = ""
         if label is not None:
             assert self.label_key is not None
-            label_col = get_expr_from_column_name(analysis_table, self.label_key)
+            label_col = get_expr_from_column_name(analyze_from, self.label_key)
             label_filter = label_col == label
             pending_filter = label_filter
             label_scope = f" for label '{label}'"
@@ -1217,7 +1221,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         cluster_scope = ""
         if cluster is not None:
             assert self.cluster_key is not None
-            cluster_col = get_expr_from_column_name(analysis_table, self.cluster_key)
+            cluster_col = get_expr_from_column_name(analyze_from, self.cluster_key)
             cluster_filter = cluster_col == cluster
             pending_filter = (
                 cluster_filter
@@ -1318,18 +1322,14 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         analysis_table.batch_update(
             [
                 {
+                    "idx_vector": idx_vector,
                     self.analysis_key: {
-                        **combined_analysis.to_dict(),
-                        "vector_score": float(score),
+                        "analysis": combined_analysis.to_dict(),
+                        "vector_indices": vector_indices,
+                        "sample_indices": sample_indices,
                     },
-                    "vector_indices": vector_indices,
-                    "sample_indices": sample_indices,
                 }
-                for idx, score in zip(
-                    vector_indices,
-                    combined_analysis.vector_scores.tolist(),
-                    strict=True,
-                )
+                for idx_vector in vector_indices
             ]
         )
 
@@ -1382,9 +1382,9 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
 
         prediction_analyses: list[dict[str, torch.Tensor | PredictionAnalysis]] = [
             {
-                "vector_indices": torch.as_tensor(row["vector_indices"]),
-                "sample_indices": torch.as_tensor(row["sample_indices"]),
-                analysis_key: PredictionAnalysis.from_dict(row[analysis_key]),
+                "vector_indices": torch.as_tensor(row[analysis_key]["vector_indices"]),
+                "sample_indices": torch.as_tensor(row[analysis_key]["sample_indices"]),
+                "analysis": PredictionAnalysis.from_dict(row[analysis_key]["analysis"]),
             }
             for row in analysed.select(analysis_col).where(filter).distinct().collect()
             if row[analysis_key] is not None
