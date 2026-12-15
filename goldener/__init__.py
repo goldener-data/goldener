@@ -31,7 +31,6 @@ from goldener.describe import (
     GoldDescriptor,
 )
 from goldener.analyze import (
-    ClusterAnalysis,
     GoldHardPredictionAnalysisTool,
     GoldPredictionAnalysisTool,
     GoldPredictionAnalyzer,

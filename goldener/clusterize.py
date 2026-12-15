@@ -218,7 +218,7 @@ def get_random_chunk_assignment(
 
     Returns:
         A list of chunks, where each chunk is a list of indices
-        from `to_chunk` randomly assigned.
+        from `to_chunk` randomly assigned and sorted.
 
     Raises:
         ValueError: If `to_chunk` is empty or if `max_chunk_size` is not a positive integer or None.
@@ -252,11 +252,13 @@ def get_random_chunk_assignment(
     )
 
     return [
-        [
-            idx_vector
-            for vect_pos, idx_vector in enumerate(to_chunk)
-            if random_assignment[vect_pos] == chunk_idx
-        ]
+        sorted(
+            [
+                idx_vector
+                for vect_pos, idx_vector in enumerate(to_chunk)
+                if random_assignment[vect_pos] == chunk_idx
+            ]
+        )
         for chunk_idx in range(chunk_count)
     ]
 

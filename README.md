@@ -379,8 +379,9 @@ Try the predictor on synthetic audio clips and use the votes to decide which par
 Global metrics can hide groups of related examples where a model performs poorly. `GoldPredictionAnalyzer`
 combines precomputed embeddings, cluster assignments, and per-vector losses or probabilities. It reports
 the mean severity for each cluster and ranks its members for review. With `GoldHardPredictionAnalysisTool`,
-larger losses mean worse performance. Its probability mode uses one minus the mean probability of the active
-labels. For unlabeled examples, including all-zero target rows, it uses one minus the highest probability.
+larger losses mean worse performance. With targets, the probability mode scores each vector as
+`(1 - min_target_probability + max_non_target_probability) / 2` and saves both probabilities.
+The global score is the mean vector score.
 
 ```python
 from goldener import GoldPredictionAnalyzer
@@ -392,12 +393,11 @@ analyzer = GoldPredictionAnalyzer(
     cluster_key="cluster",
 )
 analysis_table = analyzer.analyze_in_table(clustered_table)
-clusters = analyzer.get_cluster_analysis(analysis_table)
+analyses = analyzer.get_prediction_analyses(analysis_table)
 ```
 
 The input table must keep one vector, prediction, cluster assignment, sample `idx`, and unique `idx_vector` per row.
-Use `idx_key="idx"` to rank samples within each cluster by their highest vector score.
-Inspect the highest-scoring clusters first, then review their highest-scoring examples.
+Inspect the highest-scoring clusters first (order followed by default), then review their highest-scoring examples.
 
 # Installation
 

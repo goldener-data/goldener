@@ -10,35 +10,38 @@ and group summaries. Dataset and table orchestration persist the results.
   probabilities and summarizes the scores for the group.
 - `GoldPredictionAnalyzer` persists analysis per vector and retrieves group
   summaries with member scores by vector or sample ID.
-- `PredictionAnalysis` and `ClusterAnalysis` describe tool and retrieval results.
+- `PredictionAnalysis` describe tool and retrieval results.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import math
 from abc import ABC, abstractmethod
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from itertools import chain
 from typing import Any, Callable, Literal
 
-import numpy as np
 import pixeltable as pxt
 import torch
 from pixeltable import Error
+from pixeltable._query import Query
 from pixeltable.catalog import Table
 from pixeltable.type_system import ArrayType
 from torch.utils.data import DataLoader, Dataset
 
+from tqdm import tqdm
+
+from goldener.clusterize import get_random_chunk_assignment
+from goldener.torch_utils import get_dataset_sample_dict
+from goldener.utils import filter_batch_from_indices
 from goldener.do import GoldDoerWithTable
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,
     get_expr_from_column_name,
     get_valid_table,
+    make_batch_ready_for_table,
+    validate_vector_column,
+    get_sample_row_from_idx,
 )
 from goldener.utils import validate_batched_tensor, validate_scalar
 
@@ -47,53 +50,141 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class PredictionAnalysis:
-    """Tensor results for one cluster analysis.
+    """Scalar statistics and per-vector tensor scores for prediction analysis over vectors.
 
     Attributes:
-        cluster_score: Scalar tensor with the mean severity over all vectors.
+        score: The mean severity over all vectors.
         vector_scores: One severity per input vector, with larger values worse.
-        variance: Scalar tensor with the population variance of vector severity.
-        min_score: Scalar tensor with the lowest vector severity.
-        max_score: Scalar tensor with the highest vector severity.
+        n_vectors: The number of vectors analyzed.
+        variance: The population variance of vector severity.
+        min_score: The lowest vector severity.
+        max_score: The highest vector severity.
         mode: Optional name of the scoring mode used by the tool.
+        min_target_probability: Optional per-vector minimum target probability
+            (legacy field name). Missing target classes are represented by NaN.
+        max_non_target_probability: Optional per-vector maximum non-target probability
+            (legacy field name). Missing non-target classes are represented by NaN.
     """
 
-    cluster_score: torch.Tensor
+    score: float
     vector_scores: torch.Tensor
-    variance: torch.Tensor
-    min_score: torch.Tensor
-    max_score: torch.Tensor
-    mode: str | None = None
-
-    @property
-    def n_vectors(self) -> int:
-        """Number of vectors represented by `vector_scores`."""
-        return self.vector_scores.shape[0]
-
-
-@dataclass(frozen=True)
-class ClusterAnalysis:
-    """Persisted summary and ranked members for one analysis group.
-
-    Attributes:
-        scope_id: Optional caller-supplied scope identifying a clustering fit.
-        label: Optional string label for this group.
-        cluster_idx: Cluster ID, or None when cluster grouping is disabled.
-        n_vectors: Number of analyzed vector rows.
-        n_samples: Number of distinct sample IDs represented.
-        cluster_score: Mean vector severity for the group.
-        details: JSON-safe aggregate details.
-        member_scores: Selected vector or sample IDs mapped to severity in descending order.
-    """
-
-    scope_id: int | None
-    label: str | None
-    cluster_idx: int | None
     n_vectors: int
-    n_samples: int
-    cluster_score: float
-    details: dict[str, Any]
-    member_scores: dict[int, float]
+    variance: float
+    min_score: float
+    max_score: float
+    mode: str | None = None
+    min_target_probability: torch.Tensor | None = None
+    max_non_target_probability: torch.Tensor | None = None
+
+    @classmethod
+    def from_scores(
+        cls,
+        scores: torch.Tensor,
+        mode: str | None = None,
+        min_target_probability: torch.Tensor | None = None,
+        max_non_target_probability: torch.Tensor | None = None,
+    ) -> PredictionAnalysis:
+        """Create a VectorsPredictionAnalysis from per-vector severity scores.
+
+        Args:
+            scores: One severity score per vector.
+            mode: Optional name of the scoring mode used by the tool.
+            min_target_probability: Optional per-vector minimum target probability.
+                Missing target classes are represented by NaN.
+            max_non_target_probability: Optional per-vector maximum non-target probability.
+                Missing non-target classes are represented by NaN.
+        """
+        return cls(
+            score=float(scores.mean().item()),
+            vector_scores=scores,
+            n_vectors=len(scores),
+            variance=float(scores.var(unbiased=False).item()),
+            min_score=float(scores.min().item()),
+            max_score=float(scores.max().item()),
+            mode=mode,
+            min_target_probability=min_target_probability,
+            max_non_target_probability=max_non_target_probability,
+        )
+
+    @classmethod
+    def from_analyses(
+        cls,
+        analyses: list[PredictionAnalysis],
+    ) -> PredictionAnalysis:
+        """Create a PredictionAnalysis from a list of PredictionAnalysis.
+
+        Args:
+            analyses: List of analysis of the vectors to group together.
+        """
+        mode = analyses[0].mode
+        if any(chunk.mode != mode for chunk in analyses):
+            raise ValueError("All analyses must have the same mode.")
+
+        vector_scores = torch.cat([chunk.vector_scores for chunk in analyses])
+        min_target_probability = torch.cat(
+            [
+                chunk.min_target_probability
+                for chunk in analyses
+                if chunk.min_target_probability is not None
+            ]
+        )
+        max_non_target_probability = torch.cat(
+            [
+                chunk.max_non_target_probability
+                for chunk in analyses
+                if chunk.max_non_target_probability is not None
+            ]
+        )
+        return cls.from_scores(
+            vector_scores,
+            mode=mode,
+            min_target_probability=min_target_probability
+            if len(min_target_probability) > 0
+            else None,
+            max_non_target_probability=max_non_target_probability
+            if len(max_non_target_probability) > 0
+            else None,
+        )
+
+    def to_dict(self) -> dict:
+        """Serialize the analysis to a dictionary."""
+        return {
+            "score": self.score,
+            "n_vectors": self.n_vectors,
+            "variance": self.variance,
+            "min_score": self.min_score,
+            "max_score": self.max_score,
+            "mode": self.mode,
+            "min_target_probability": (
+                self.min_target_probability.tolist()
+                if self.min_target_probability is not None
+                else None
+            ),
+            "max_non_target_probability": (
+                self.max_non_target_probability.tolist()
+                if self.max_non_target_probability is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> PredictionAnalysis:
+        """Deserialize the analysis from a dictionary."""
+        return cls(
+            score=data["score"],
+            vector_scores=torch.tensor(data.get("vector_scores", [])),
+            n_vectors=data["n_vectors"],
+            variance=data["variance"],
+            min_score=data["min_score"],
+            max_score=data["max_score"],
+            mode=data.get("mode"),
+            min_target_probability=torch.tensor(data["min_target_probability"])
+            if data.get("min_target_probability") is not None
+            else None,
+            max_non_target_probability=torch.tensor(data["max_non_target_probability"])
+            if data.get("max_non_target_probability") is not None
+            else None,
+        )
 
 
 class GoldPredictionAnalysisTool(ABC):
@@ -121,28 +212,50 @@ class GoldPredictionAnalysisTool(ABC):
 class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
     """Compute deterministic loss or probability-based prediction severity.
 
-    Loss values are already severity scores. Probability mode uses one minus the
-    mean probability of the active labels, or `1 - max(p)` for an unlabeled row.
-    Predictions determine the output device and dtype. Callers supply probabilities
-    on their chosen scale and place any targets on the prediction device.
+    Loss values are already severity scores.
+
+    Probability mode uses one minus the minimum target probability plus the
+    maximum non-target probability, divided by two. Set `include_non_target` to
+    False to score only missing target confidence, using one minus the minimum
+    target probability.
+
+    With no non-target classes it uses one minus the minimum target probability.
+
+    All-zero target rows use `max(p)` when non-targets are included, otherwise
+    zero. When targets are omitted entirely, severity instead measures uncertainty
+    using `1 - max(p)`.
 
     Attributes:
         mode: Whether predictions are scalar losses or class probabilities.
+        include_non_target: Whether non-target probabilities contribute to severity.
+            Defaults to True. Ignored in loss mode and when targets are omitted.
     """
 
-    def __init__(self, mode: Literal["loss", "probability"] = "loss") -> None:
+    def __init__(
+        self,
+        mode: Literal["loss", "probability"] = "loss",
+        include_non_target: bool = True,
+    ) -> None:
         """Select the prediction interpretation used to calculate severity.
 
         Args:
             mode: `"loss"` expects one scalar per vector. `"probability"` expects
-                class probabilities and accepts integer class indices or multi-hot targets.
+                class probabilities and accepts binary or multi-hot targets.
+            include_non_target: Include the maximum non-target probability in
+                target-based severity. Defaults to True. If False, use only one
+                minus the minimum target probability, or zero for all-zero target
+                rows. Ignored in loss mode and when targets are omitted.
 
         Raises:
-            ValueError: If `mode` is unsupported.
+            ValueError: If `mode` is unsupported or `include_non_target` is not
+                a boolean.
         """
         if mode not in ("loss", "probability"):
             raise ValueError("mode must be 'loss' or 'probability'.")
         self.mode = mode
+        if not isinstance(include_non_target, bool):
+            raise ValueError("include_non_target must be a boolean.")
+        self.include_non_target = include_non_target
 
     def analyse(
         self,
@@ -156,13 +269,15 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
             x: Finite floating tensor shaped `(num_vectors, feature_dim)`.
             preds: Finite scalar losses shaped `(num_vectors,)` or class probabilities
                 shaped `(num_vectors, num_classes)` with values at most one.
-            target: Optional integer class indices shaped `(num_vectors,)` or
-                binary values with the same shape as probability predictions.
-                All-zero binary rows are treated as unlabeled. Ignored in loss mode.
+            target: Optional binary values with the same shape as predictions.
+                One-dimensional predictions and targets represent one class.
+                With `include_non_target=True`, all-zero rows use the maximum
+                predicted probability as severity; otherwise they score zero.
+                Omitting targets uses one minus the maximum prediction regardless
+                of `include_non_target`. Ignored in loss mode.
 
         Returns:
-            A mean cluster score, per-vector scores, population variance, and
-            minimum and maximum scores, all with the prediction device and dtype.
+            A Prediction analysis of the inputs
 
         Raises:
             ValueError: If tensor shapes, values, probabilities, or targets are invalid.
@@ -170,90 +285,155 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
         validate_batched_tensor(x, dim=2, batch_size=None, name="x", kind="floating")
         validate_batched_tensor(
             preds,
-            dim=1 if self.mode == "loss" else 2,
+            dim=1 if preds.ndim == 1 else 2,
             batch_size=len(x),
             name="preds",
             kind="floating",
         )
+
+        min_target = max_non_target = None
         if self.mode == "loss":
+            if preds.ndim != 1:
+                raise ValueError("preds must be a 1D tensor of scalar losses.")
             scores = preds
         else:
-            scores = self._score_probabilities(preds, target)
-        return PredictionAnalysis(
-            cluster_score=scores.mean(),
-            vector_scores=scores,
-            variance=scores.var(unbiased=False),
-            min_score=scores.min(),
-            max_score=scores.max(),
-            mode=self.mode,
+            scores, min_target, max_non_target = self._severity_from_probability(
+                preds, target
+            )
+        return PredictionAnalysis.from_scores(
+            scores, self.mode, min_target, max_non_target
         )
 
-    @staticmethod
-    def _score_probabilities(
-        preds: torch.Tensor, target: torch.Tensor | None
-    ) -> torch.Tensor:
-        if (preds > 1).any():
-            raise ValueError("preds probabilities must be at most one.")
+    def _severity_from_probability(
+        self, preds: torch.Tensor, target: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Compute probability severity and class extrema for each input vector.
+
+        Each row represents one vector and each column one class. Target entries
+        equal to one identify target classes; zeros identify non-target classes.
+        Let ``p_target`` be the minimum probability among target classes and
+        ``p_non_target`` the maximum among non-target classes. Scores are computed
+        independently for each row when ``include_non_target=True``:
+
+        - With both kinds of class: ``(1 - p_target + p_non_target) / 2``.
+        - With only target classes: ``1 - p_target``.
+        - With only non-target classes (an all-zero target row): ``max(preds)``.
+        - With ``target=None``: ``1 - max(preds)`` for every row.
+
+        When ``include_non_target=False``, rows with any target classes use
+        ``1 - p_target`` and all-zero target rows score zero. Omitting targets
+        still uses ``1 - max(preds)`` regardless of this option. Class extrema
+        are returned even when non-target probabilities are excluded from scores.
+
+        With non-targets included, all-zero targets penalize confident predictions,
+        whereas omitted targets measure uncertainty. The mixed-target formula
+        uses class extrema, rather than averaging errors over classes.
+        Probabilities need not sum to one. Scores lie in ``[0, 1]`` for valid inputs.
+
+        Args:
+            preds: Finite floating probabilities in ``[0, 1]``, shaped
+                ``(num_vectors, num_classes)`` or ``(num_vectors,)`` for one
+                class. Both dimensions must be nonempty. The caller validates
+                rank, floating dtype, and finiteness; this helper checks bounds.
+            target: Optional integer binary or multi-hot tensor on the same
+                device as ``preds``, with matching shape after one-dimensional
+                inputs are interpreted as single-column tensors. Boolean and
+                floating targets are not accepted. ``None`` selects uncertainty
+                scoring instead of target-based severity.
+
+        Returns:
+            A tuple ``(scores, min_target, max_non_target)`` in input row order.
+            Each tensor has shape ``(num_vectors,)`` and retains the prediction
+            dtype and device. ``min_target`` contains NaN for rows without target
+            classes; ``max_non_target`` contains NaN for rows without non-target
+            classes. Both summaries are ``None`` when ``target`` is ``None``.
+            Input tensors are not modified.
+
+        Raises:
+            ValueError: If a probability is outside ``[0, 1]``, or targets have
+                an invalid rank, dtype, empty dimension, mismatched shape, or
+                values other than zero and one.
+        """
+        assert self.mode == "probability"
+        if preds.ndim == 1:
+            preds = preds.unsqueeze(1)
+        if ((preds < 0) | (preds > 1)).any():
+            raise ValueError("Probabilities must be between 0 and 1.")
+
         if target is None:
-            return 1 - preds.max(dim=1).values
-        if not isinstance(target, torch.Tensor) or target.device != preds.device:
-            raise ValueError("target must be a tensor on the prediction device.")
+            return 1 - preds.max(dim=1).values, None, None
+
+        validate_batched_tensor(
+            target,
+            dim=1 if target.ndim == 1 else 2,
+            batch_size=len(preds),
+            name="target",
+            kind="integer",
+            require_nonnegative=True,
+        )
 
         if target.ndim == 1:
-            validate_batched_tensor(
-                target, dim=1, batch_size=len(preds), name="target", kind="integer"
-            )
-            indices = target.to(dtype=torch.int64)
-            if ((indices < 0) | (indices >= preds.shape[1])).any():
-                raise ValueError(
-                    "target class indices are outside the probability width."
-                )
-            return 1 - preds.gather(1, indices[:, None]).squeeze(1)
+            target = target.unsqueeze(1)
 
         if target.shape != preds.shape:
-            raise ValueError("target must have shape (num_vectors,) or match preds.")
-        if target.is_complex() or ((target != 0) & (target != 1)).any():
+            raise ValueError("target must match preds shape.")
+
+        if ((target != 0) & (target != 1)).any():
             raise ValueError("multi-hot targets must contain only zeros and ones.")
+
         active = target == 1
-        counts = active.sum(dim=1)
-        mean_active = (preds * active).sum(dim=1) / counts.clamp_min(1)
-        return 1 - torch.where(counts > 0, mean_active, preds.max(dim=1).values)
+        has_target = active.any(dim=1)
+        has_non_target = (~active).any(dim=1)
+
+        min_target = preds.masked_fill(~active, torch.inf).min(dim=1).values
+        max_non_target = preds.masked_fill(active, -torch.inf).max(dim=1).values
+
+        if not self.include_non_target:
+            scores = torch.where(
+                has_target, 1 - min_target, torch.zeros_like(min_target)
+            )
+        else:
+            scores = torch.where(
+                has_target & has_non_target,
+                (1 - min_target + max_non_target) / 2,
+                torch.where(has_target, 1 - min_target, max_non_target),
+            )
+
+        return (
+            scores,
+            min_target.masked_fill(~has_target, torch.nan),
+            max_non_target.masked_fill(~has_non_target, torch.nan),
+        )
 
 
 class GoldPredictionAnalyzer(GoldDoerWithTable):
     """Persist prediction analysis for groups of vectorized samples.
 
-    The GoldPredictionAnalyzer processes a dataset or PixelTable table to analyze
-    predictions using a prediction analysis tool. Vectors, predictions, optional
-    targets, and grouping columns are staged in a local PixelTable table (specified
-    by `table_path`) before analysis. Results are stored as JSON per vector so that
-    repeated calls reuse completed groups without duplicating or recomputing them.
+    The GoldPredictionAnalyzer processes a dataset or PixelTable table using a
+    shared prediction analysis tool or one tool per label. Results are stored in
+    a local PixelTable table specified by `table_path`. Repeated calls reuse
+    completed groups. Each label is analyzed independently, with one tool call
+    per chunk and cluster within that label.
 
-    Analysis operates in sequential (single-process) mode. The table schema is
-    created or validated automatically and includes `idx` and `idx_vector` to link
-    results to source samples and vectors. Each group is analyzed as a unit, and the
-    default tool weights all vectors in a group equally.
-
-    Dataset tensors are converted to NumPy arrays for storage. The analyzer casts
-    `bfloat16` values to `float32` because PixelTable does not support `bfloat16`
-    arrays.
+    Analysis runs sequentially in a single process. Distributed processing is
+    not implemented. The table is created or validated automatically and links
+    each result to its sample (`idx`) and vector (`idx_vector`). Dataset tensors
+    are stored as NumPy arrays, converting bfloat16 to float32.
 
     Attributes:
         table_path: Path to the PixelTable table where analysis results will be stored locally.
-        analysis_tool: Prediction analysis tool. Defaults to scalar loss severity.
+        analyzer: Tool to analyze prediction.
         label_key: Optional column used to group vectors by label. Defaults to None.
         vectorized_key: Key containing vectorized data for analysis. Defaults to "vectorized".
         prediction_key: Key containing losses or class probabilities. Defaults to "performance".
         target_key: Optional column containing class targets. Defaults to None.
         cluster_key: Column containing integer cluster IDs. Defaults to "cluster".
-            None pools rows within each scope and label.
-        scope_key: Optional integer column identifying a clustering fit. Defaults to None.
-        analysis_key: Column name for JSON analysis results. Defaults to "analysis".
-        target_to_label: Optional mapping from target tuples to string labels.
-            Requires `label_key` and `target_key`.
-        exclude_labels: Labels omitted before grouping. Defaults to an empty set.
+            None pools rows within each chunk and label.
+        analysis_key: Column name for analysis results. Defaults to "analysis".
+        include_vectorized_in_table: Whether to copy vectors, predictions, and targets from Table inputs.
+            Defaults to False. Dataset inputs always retain vectors.
         chunk: Positive integer maximum number of source Table rows read together
-            during staging. Defaults to None, which uses `min_pxt_insert_size`.
+            during staging. Defaults to None, which uses `batch_size`.
         distribute: Whether to use distributed processing. Only False is supported. Defaults to False.
         collate_fn: Optional collate function for the DataLoader. If None,
             `collate_keeping_sequences_as_sequences` is used.
@@ -266,9 +446,9 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         allow_existing: Whether to allow using an existing table. Defaults to True.
         drop_table: Whether to drop the analysis table after creating the dataset when
             using `analyze_in_dataset`. Defaults to False.
-        max_batches: Nonnegative integer limit on the number of pending groups analyzed
-            per call. Defaults to None, which analyzes all pending groups. Zero stages
-            inputs for a later call.
+        max_batches: Positive limit on input batches examined during staging.
+            Defaults to None for all batches. All staged groups are analyzed.
+        random_state: Optional integer seed for reproducible chunk assignment. Defaults to None.
     """
 
     _MINIMAL_SCHEMA: dict[str, type] = {
@@ -279,13 +459,12 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
     def __init__(
         self,
         table_path: str,
+        analyzer: GoldPredictionAnalysisTool,
         cluster_key: str | None = "cluster",
         vectorized_key: str = "vectorized",
         prediction_key: str = "performance",
         analysis_key: str = "analysis",
         label_key: str | None = None,
-        target_to_label: dict[tuple[int, ...], str] | None = None,
-        exclude_labels: set[str] | None = None,
         to_keep_schema: dict[str, type] | None = None,
         min_pxt_insert_size: int = 100,
         chunk: int | None = None,
@@ -295,30 +474,28 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         allow_existing: bool = True,
         distribute: bool = False,
         max_batches: int | None = None,
-        analysis_tool: GoldPredictionAnalysisTool | None = None,
         target_key: str | None = None,
-        scope_key: str | None = None,
         drop_table: bool = False,
+        include_vectorized_in_table: bool = False,
+        random_state: int | None = None,
     ) -> None:
         """Initialize the GoldPredictionAnalyzer.
 
         Args:
             table_path: Path to store the PixelTable table.
-            cluster_key: Integer cluster column, or None to pool by label and scope.
+            analyzer:  tool to analyze prediction.
+            cluster_key: Integer cluster column, or None to pool by label and chunk.
             vectorized_key: Input vector column/key. Table input also requires `idx`
                 and `idx_vector`. Dataset input preserves them when present, otherwise
                 row positions supply `idx_vector` and then `idx`.
             prediction_key: Input column containing a scalar loss or class probabilities.
-            analysis_key: Output column for JSON analysis results.
+            analysis_key: Output column for analysis results.
             label_key: Optional label column for grouping vectors.
-            target_to_label: Optional target tuple to string mapping. Requires both
-                `label_key` and `target_key`.
-            exclude_labels: Labels excluded before group analysis.
             to_keep_schema: Optional schema for additional columns to preserve.
             min_pxt_insert_size: Positive integer minimum number of source rows to
                 accumulate before inserting into PixelTable. Defaults to 100.
             chunk: Positive integer maximum number of source Table rows read together
-                during staging. Defaults to None, which uses `min_pxt_insert_size`.
+                during computation. Defaults to None.
             collate_fn: Optional collate function for the DataLoader.
                 If None, `collate_keeping_sequences_as_sequences` is used.
             batch_size: Positive integer batch size used for dataset ingestion. Defaults to 1.
@@ -326,13 +503,14 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 Defaults to 0.
             allow_existing: Whether to allow using an existing table. Defaults to True.
             distribute: Whether to use distributed analysis. Only False is supported. Defaults to False.
-            max_batches: Nonnegative integer limit on pending groups analyzed per call.
-                Defaults to None for all groups. Zero stages inputs only.
-            analysis_tool: Prediction analysis tool. Defaults to scalar loss severity.
+            max_batches: Positive limit on input batches examined while staging.
+                Defaults to None for the complete input.
+            include_vectorized_in_table: Copy Table vectors, predictions and targets into the analysis table.
+                Defaults to False. Dataset vectors, predictions and targets are always stored.
             target_key: Optional numeric class target column.
-            scope_key: Optional integer identifier for independently fitted cluster sets.
             drop_table: Whether to drop the table after dataset creation when using
                 `analyze_in_dataset`. Defaults to False.
+            random_state: Optional integer seed for reproducible chunk assignment. Defaults to None.
 
         Raises:
             ValueError: If grouping or batching options are invalid, two column keys
@@ -345,7 +523,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             "max_batches",
             kind="integer",
             require_nonnegative=True,
-            allow_zero=True,
+            allow_zero=False,
             allow_none=True,
         )
         validate_scalar(
@@ -377,28 +555,24 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             require_nonnegative=True,
             allow_zero=False,
         )
+        validate_scalar(
+            random_state,
+            "random_state",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=True,
+            allow_none=True,
+        )
+        self.include_vectorized_in_table = include_vectorized_in_table
         self.cluster_key = cluster_key
         self.vectorized_key = vectorized_key
         self.prediction_key = prediction_key
         self.analysis_key = analysis_key
         self.target_key = target_key
-        self.scope_key = scope_key
-        self.target_to_label = target_to_label
-        self.exclude_labels = exclude_labels or set()
         self.chunk = chunk
-        self.analysis_tool = (
-            analysis_tool
-            if analysis_tool is not None
-            else GoldHardPredictionAnalysisTool()
-        )
-        if to_keep_schema is not None and analysis_key in to_keep_schema:
-            raise ValueError("to_keep_schema cannot redefine the analysis_key column.")
-        if exclude_labels and label_key is None:
-            raise ValueError("label_key is required when exclude_labels is provided.")
-        if self.target_to_label is not None and (
-            label_key is None or target_key is None
-        ):
-            raise ValueError("target_to_label requires both label_key and target_key.")
+        self.analyzer = analyzer
+        self.random_state = random_state
+
         self.distribute = distribute
 
         super().__init__(
@@ -436,12 +610,13 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         """Analyze predictions and store results in a PixelTable table.
 
         The analysis tool processes each group of already vectorized representations
-        and stores results in the table specified by `table_path`.
+        and stores results in the table specified by `table_path`. For table inputs, `chunk` sets the staging batch size.
 
-        This method is idempotent. Repeated calls reuse completed groups. Inputs,
+        This method is idempotent: Repeated calls reuse completed groups. Inputs,
         tool state, and analysis settings must remain unchanged when resuming.
-        `max_batches` limits the number of pending groups analyzed after staging.
-        Increase or remove the limit to analyze further groups on subsequent calls.
+        `max_batches` limits input batches examined during staging.
+        Increase or remove the limit to stage more rows. Groups that gain
+        members are analyzed again so their statistics cover all staged vectors.
 
         Args:
             to_analyse: Dataset or Table to analyze. Dataset items must contain a 1D
@@ -451,23 +626,37 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 Missing `idx_vector` values default to row positions, and missing
                 `idx` values default to vector IDs. Table inputs require both ID
                 columns. Vector IDs must be unique. Both inputs require configured
-                cluster, scope, target, and retained columns. A configured label
-                column is required unless `target_to_label` is supplied.
+                cluster, label, scope, target, and retained columns.
 
         Returns:
-            A PixelTable Table containing JSON results in `analysis_key`, sample
+            A PixelTable Table containing results in `analysis_key`, sample
             indices in `idx`, vector indices in `idx_vector`, and staged columns.
+            Table vectors are omitted unless `include_vectorized_in_table` is True.
             Unprocessed vectors have null analysis values.
 
         Raises:
             ValueError: If inputs, the destination table, or analysis results are invalid.
         """
         analysis_table = self.setup_analysis_table(to_analyse)
-        self._sequential_analyze(analysis_table)
+
+        to_analyse = to_analyse if isinstance(to_analyse, Table) else analysis_table
+
+        if self.distribute:
+            self._distributed_analyze(
+                analysis_table=analysis_table, to_analyse=to_analyse
+            )
+        else:
+            self._sequential_analyze(
+                analysis_table=analysis_table, to_analyse=to_analyse
+            )
+
         return analysis_table
 
     def analyze_in_dataset(self, to_analyse: Dataset | Table) -> GoldPxtTorchDataset:
         """Analyze predictions and return a GoldPxtTorchDataset.
+
+        The analysis tool processes each cluster group of already vectorized representations
+        and stores results in the table specified by `table_path`.
 
         This method calls `analyze_in_table` to populate or resume the analysis
         table, then wraps the results in a `GoldPxtTorchDataset`. If `drop_table`
@@ -481,8 +670,9 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 The inputs and ID requirements are the same as for `analyze_in_table`.
 
         Returns:
-            A `GoldPxtTorchDataset` containing JSON results under `analysis_key`,
+            A `GoldPxtTorchDataset` containing results under `analysis_key`,
             sample IDs under `idx`, vector IDs under `idx_vector`, and staged columns.
+            Table vectors are omitted unless `include_vectorized_in_table` is True.
 
         Raises:
             ValueError: If validation in `analyze_in_table` fails.
@@ -506,6 +696,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
 
         Returns:
             A PixelTable Table populated with source indices and staged columns.
+            Table vectors are omitted unless `include_vectorized_in_table` is True.
             Existing results are preserved and new rows have null analysis values.
             This method stages rows without running the analysis tool.
 
@@ -513,11 +704,11 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             ValueError: If `allow_existing` is False and the table already exists,
                 or the source or existing table is incompatible with the analysis.
         """
-        logger.info("Loading the existing analysis table from %s", self.table_path)
+        logger.info(f"Loading the existing analysis table from {self.table_path}")
         try:
             old_analysis_table = pxt.get_table(self.table_path, if_not_exists="ignore")
         except Error:
-            logger.info("No existing analysis table from %s", self.table_path)
+            logger.info(f"No existing analysis table from {self.table_path}")
             old_analysis_table = None
 
         if old_analysis_table is not None:
@@ -527,651 +718,707 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 )
             check_pxt_table_has_primary_key(old_analysis_table, {"idx_vector"})
 
-        schema: dict[str, Any] = self._MINIMAL_SCHEMA.copy()
-        schema[self.analysis_key] = pxt.Json
-        if self.cluster_key is not None:
-            schema[self.cluster_key] = pxt.Int
-        if self.label_key is not None:
-            schema[self.label_key] = pxt.String
-        if self.scope_key is not None:
-            schema[self.scope_key] = pxt.Int
-        destination = (
-            old_analysis_table if old_analysis_table is not None else self.table_path
-        )
         if isinstance(to_analyse, Table):
-            return self._analysis_table_from_table(to_analyse, destination, schema)
-        return self._analysis_table_from_dataset(to_analyse, destination, schema)
+            analysis_table = self._analysis_table_from_table(
+                analyze_from=to_analyse, old_analysis_table=old_analysis_table
+            )
+        else:
+            analysis_table = self._analysis_table_from_dataset(
+                to_analyse, old_analysis_table
+            )
+        return analysis_table
 
     def _analysis_table_from_table(
-        self, analyze_from: Table, destination: Table | str, schema: dict[str, Any]
+        self, analyze_from: Table, old_analysis_table: Table | None
     ) -> Table:
-        """Create or validate the analysis table schema from a PixelTable table."""
-        source_schema = analyze_from.select().schema
-        data_keys = [self.vectorized_key, self.prediction_key]
-        if self.target_key is not None:
-            data_keys.append(self.target_key)
-        required = ["idx", "idx_vector", *data_keys]
-        required.extend(
-            key for key in (self.cluster_key, self.scope_key) if key is not None
-        )
-        if self.label_key is not None and (
-            self.target_to_label is None or self.label_key in source_schema
-        ):
-            required.append(self.label_key)
-        required.extend(self.to_keep_schema or {})
-        if missing := set(required) - source_schema.keys():
-            raise ValueError(f"Source table is missing required columns: {missing}.")
-        if not isinstance(source_schema[self.vectorized_key], ArrayType):
-            raise ValueError("vectorized_key must contain array vectors.")
-        schema.update({key: source_schema[key] for key in data_keys})
-        schema.update(self.to_keep_schema or {})
+        """Create or validate the analysis table schema from a PixelTable table.
+
+        Args:
+            analyze_from: The source table with vectors and predictions.
+            old_analysis_table: Existing result table when resuming, or None.
+
+        Returns:
+            The analysis table populated with source rows and any existing analyses.
+
+        Raises:
+            ValueError: If the source or result table has an incompatible schema.
+        """
+        minimal_schema: dict[str, Any] = self._MINIMAL_SCHEMA.copy()
+        if self.label_key is not None:
+            minimal_schema[self.label_key] = pxt.String
+        if self.to_keep_schema is not None:
+            minimal_schema |= self.to_keep_schema
+
         analysis_table = get_valid_table(
-            table=destination, minimal_schema=schema, primary_key="idx_vector"
+            table=old_analysis_table
+            if old_analysis_table is not None
+            else self.table_path,
+            minimal_schema=minimal_schema,
+            primary_key="idx_vector",
         )
-        query = analyze_from.select(
-            *[
-                get_expr_from_column_name(analyze_from, key)
-                for key in dict.fromkeys(required)
+
+        if self.vectorized_key not in analyze_from.columns():
+            raise ValueError(
+                f"Source table does not contain "
+                f"the required column {self.vectorized_key}."
+            )
+
+        analysis_table_cols = analysis_table.columns()
+        if self.analysis_key not in analysis_table_cols:
+            analysis_table.add_column(
+                if_exists="error", **{self.analysis_key: pxt.Json}
+            )
+
+        if (
+            self.include_vectorized_in_table
+            and self.vectorized_key not in analysis_table_cols
+        ):
+            idx_vectors = [
+                row["idx_vector"] for row in analyze_from.sample(1).collect()
             ]
-        ).order_by(analyze_from.idx_vector)
-        page_size = self.chunk or self.min_pxt_insert_size
+            if not idx_vectors:
+                raise ValueError(
+                    f"Source table at {self.table_path} is empty, cannot sample vectorized data for schema inference."
+                )
+            sample = get_sample_row_from_idx(
+                analyze_from,
+                idx_key="idx_vector",
+                # make sure to take an existing vector
+                idx=idx_vectors[0],
+                collate_fn=self.collate_fn,
+                expected_keys=[self.vectorized_key],
+            )
 
-        def source_batches() -> Iterator[list[dict[str, Any]]]:
-            position = 0
-            while page := query.limit(page_size, offset=position).collect():
-                yield list(page)
-                position += len(page)
+            vectorized_value = sample[self.vectorized_key].squeeze(0)
+            analysis_table.add_column(
+                **{
+                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
+                        vectorized_value.shape, pxt.Float
+                    ]
+                }
+            )
 
-        self._stage_analysis_rows(analysis_table, source_batches())
+        if self.include_vectorized_in_table:
+            validate_vector_column(analysis_table, self.vectorized_key)
+
+        if analysis_table.count() > 0:
+            to_analyze_indices = set(
+                [
+                    row["idx_vector"]
+                    for row in analyze_from.select(analyze_from.idx_vector)
+                    .distinct()
+                    .collect()
+                ]
+            )
+            already_in_analysis = set(
+                [
+                    row["idx_vector"]
+                    for row in analysis_table.select(analysis_table.idx_vector)
+                    .distinct()
+                    .collect()
+                ]
+            )
+            still_to_add = to_analyze_indices.difference(already_in_analysis)
+            if not still_to_add:
+                logger.info(
+                    f"The analysis table is already initialized in {self.table_path}"
+                )
+                return analysis_table
+
+        col_list = [
+            "idx",
+            self.vectorized_key,
+            self.prediction_key,
+        ]
+        analyze_from_cols = analyze_from.columns()
+        if self.to_keep_schema is not None:
+            col_list.extend(list(self.to_keep_schema.keys()))
+        if self.target_key is not None and self.target_key in analyze_from_cols:
+            col_list.append(self.target_key)
+        if self.cluster_key is not None and self.cluster_key in analyze_from_cols:
+            col_list.append(self.cluster_key)
+        if self.label_key is not None and self.label_key in analyze_from_cols:
+            col_list.append(self.label_key)
+
+        self._add_rows_to_analysis_table_from_dataset(
+            analyze_from=GoldPxtTorchDataset(
+                analyze_from.select(
+                    *[
+                        get_expr_from_column_name(analyze_from, col)
+                        for col in dict.fromkeys(col_list + ["idx_vector"])
+                    ]
+                ),
+                keep_cache=False,
+            ),
+            analysis_table=analysis_table,
+            include_vectorized=self.include_vectorized_in_table,
+        )
+
         return analysis_table
 
     def _analysis_table_from_dataset(
-        self, analyze_from: Dataset, destination: Table | str, schema: dict[str, Any]
+        self, analyze_from: Dataset, old_analysis_table: Table | None
     ) -> Table:
-        """Create or validate the analysis table schema from a PyTorch Dataset."""
+        """Create or validate the analysis table schema from a PyTorch Dataset.
+
+        Args:
+            analyze_from: The source dataset with vectors and predictions.
+            old_analysis_table: Existing result table when resuming, or None.
+
+        Returns:
+            The analysis table populated with source rows and any existing analyses.
+            Dataset inputs always retain their vectors, prediction and target in the result table.
+
+        Raises:
+            ValueError: If the result table has an incompatible schema.
+        """
+        minimal_schema = self._MINIMAL_SCHEMA.copy()
+        if self.to_keep_schema is not None:
+            minimal_schema |= self.to_keep_schema
+        if self.label_key is not None:
+            minimal_schema[self.label_key] = pxt.String
+
+        analysis_table = get_valid_table(
+            table=old_analysis_table
+            if old_analysis_table is not None
+            else self.table_path,
+            minimal_schema=minimal_schema,
+            primary_key="idx_vector",
+        )
+
+        analysis_table_cols = analysis_table.columns()
+        if (
+            self.vectorized_key not in analysis_table_cols
+            or self.prediction_key not in analysis_table_cols
+            or (
+                self.target_key is not None
+                and self.target_key not in analysis_table_cols
+            )
+        ):
+            sample = get_dataset_sample_dict(
+                analyze_from,
+                collate_fn=self.collate_fn,
+                expected=[self.vectorized_key],
+            )
+
+            to_add_as_col = {self.prediction_key, self.vectorized_key}
+            if self.target_key is not None:
+                to_add_as_col.add(self.target_key)
+
+            for col in to_add_as_col:
+                tensors = sample[col]
+                validate_batched_tensor(
+                    tensors,
+                    2,
+                    None,
+                    self.__class__.__name__,
+                    kind="floating",
+                )
+                tensor_value = tensors[0]
+                analysis_table.add_column(
+                    **{
+                        self.vectorized_key: pxt.Array[  # type: ignore[misc]
+                            tuple(tensor_value.shape), pxt.Float
+                        ]
+                    }
+                )
+
+        if self.analysis_key not in analysis_table_cols:
+            analysis_table.add_column(
+                if_exists="error", **{self.analysis_key: pxt.Json}
+            )
+
+        validate_vector_column(analysis_table, self.vectorized_key)
+        validate_vector_column(analysis_table, self.prediction_key)
+        if self.target_key is not None:
+            validate_vector_column(analysis_table, self.target_key)
+
+        self._add_rows_to_analysis_table_from_dataset(
+            analyze_from=analyze_from,
+            analysis_table=analysis_table,
+            include_vectorized=True,
+        )
+
+        return analysis_table
+
+    def _add_rows_to_analysis_table_from_dataset(
+        self,
+        analyze_from: Dataset,
+        analysis_table: Table,
+        include_vectorized: bool = False,
+    ) -> None:
+        """Populate the analysis table in batches, preserving completed rows.
+
+        Missing vector IDs default to row positions; missing sample IDs default to
+        vector IDs. `max_batches` limits input batches examined before analysis.
+
+        Args:
+            analyze_from: The source dataset with vectors and predictions.
+            analysis_table: The result table to populate.
+            include_vectorized: Whether to copy the vectors into the result table.
+
+        Raises:
+            ValueError: If vectors or required metadata are missing or invalid.
+        """
         dataloader = DataLoader(
             analyze_from,
-            batch_size=self.batch_size,
+            batch_size=(self.chunk or self.batch_size)
+            if isinstance(analyze_from, GoldPxtTorchDataset)
+            else self.batch_size,
             num_workers=self.num_workers,
             collate_fn=self.collate_fn,
         )
-        batches = iter(dataloader)
-        first_batch = next(batches, None)
-        if first_batch is None:
-            schema[self.vectorized_key] = ArrayType((1,), np.dtype("float32"))
-            schema[self.prediction_key] = pxt.Float
-            if self.target_key is not None:
-                schema[self.target_key] = pxt.Int
-        else:
-            self._validate_dataset_batch(first_batch)
-            vectors = torch.as_tensor(first_batch[self.vectorized_key])
-            schema[self.vectorized_key] = self._array_schema(vectors[0])
-            predictions = torch.as_tensor(first_batch[self.prediction_key])
-            schema[self.prediction_key] = self._value_schema(predictions[0])
-            if self.target_key is not None:
-                targets = torch.as_tensor(first_batch[self.target_key])
-                schema[self.target_key] = self._value_schema(targets[0])
-        schema.update(self.to_keep_schema or {})
-        analysis_table = get_valid_table(
-            table=destination, minimal_schema=schema, primary_key="idx_vector"
-        )
 
-        def source_batches() -> Iterator[list[dict[str, Any]]]:
-            if first_batch is None:
-                return
-            position = 0
-            for batch in chain((first_batch,), batches):
-                rows = self._dataset_batch_rows(batch, position)
-                yield rows
-                position += len(rows)
-
-        self._stage_analysis_rows(analysis_table, source_batches())
-        return analysis_table
-
-    def _stage_analysis_rows(
-        self, analysis_table: Table, source_batches: Iterable[list[dict[str, Any]]]
-    ) -> None:
-        """Populate the analysis table in batches, preserving the staged snapshot."""
-        existing_ids = {
+        # the vectors already present in the analysis table will be excluded
+        # from the batches to process to avoid duplicates and speed up processing
+        to_exclude_from_batch = {
             int(row["idx_vector"])
             for row in analysis_table.select(analysis_table.idx_vector).collect()
         }
-        analysis_col = get_expr_from_column_name(analysis_table, self.analysis_key)
-        completed_payloads = (
-            analysis_table.where(analysis_col != None)  # noqa: E711
-            .select(analysis_col)
-            .collect()
-        )
-        tool_id = self._analysis_tool_id()
-        compatible_tool_ids = [tool_id]
-        if type(self.analysis_tool) is GoldHardPredictionAnalysisTool:
-            compatible_tool_ids.append(
-                tool_id | {"class": "goldener.analyze.GoldTorchPredictionAnalysisTool"}
-            )
-        if any(
-            row[self.analysis_key].get("analysis_tool") not in compatible_tool_ids
-            for row in completed_payloads
+
+        ready_to_insert: list[dict[str, Any]] = []
+
+        for batch_idx, batch in tqdm(
+            enumerate(dataloader),
+            desc="Initializing rows for the analysis table",
+            total=len(dataloader) if hasattr(analyze_from, "__len__") else None,
         ):
-            raise ValueError(
-                "The analysis tool configuration changed; use a new table."
-            )
-        has_completed = bool(completed_payloads)
-        seen_ids: set[int] = set()
-        insert_buffer: list[dict[str, Any]] = []
-        insert_size = self.min_pxt_insert_size
-
-        for raw_rows in source_batches:
-            normalized = [
-                stored
-                for row in raw_rows
-                if (stored := self._normalized_row(row)) is not None
-            ]
-            if not normalized:
-                continue
-            page_ids = [int(row["idx_vector"]) for row in normalized]
-            if len(page_ids) != len(set(page_ids)) or seen_ids.intersection(page_ids):
-                raise ValueError("idx_vector values must be unique.")
-            seen_ids.update(page_ids)
-            old_rows = (
-                analysis_table.where(analysis_table.idx_vector.isin(page_ids))
-                .select()
-                .collect()
-            )
-            old_by_id = {int(row["idx_vector"]): row for row in old_rows}
-            for row in normalized:
-                vector_id = int(row["idx_vector"])
-                old = old_by_id.get(vector_id)
-                if old is not None:
-                    for key, value in row.items():
-                        if key != self.analysis_key and not self._values_equal(
-                            old.get(key), value
-                        ):
-                            raise ValueError(
-                                "Resumed analysis inputs must match the staged snapshot."
-                            )
-                else:
-                    if has_completed:
-                        raise ValueError(
-                            "Resumed analysis inputs must match the analyzed snapshot membership."
-                        )
-                    insert_buffer.append(row)
-            while len(insert_buffer) >= insert_size:
-                analysis_table.insert(insert_buffer[:insert_size])
-                del insert_buffer[:insert_size]
-
-        if insert_buffer:
-            analysis_table.insert(insert_buffer)
-        if existing_ids - seen_ids:
-            raise ValueError(
-                "Resumed analysis inputs must match the staged snapshot membership."
-            )
-        if has_completed and seen_ids != existing_ids:
-            raise ValueError(
-                "Resumed analysis inputs must match the analyzed snapshot membership."
-            )
-
-    def _dataset_batch_rows(
-        self, batch: dict[str, Any], position: int
-    ) -> list[dict[str, Any]]:
-        self._validate_dataset_batch(batch)
-        vectors = torch.as_tensor(batch[self.vectorized_key])
-        predictions = torch.as_tensor(batch[self.prediction_key])
-        raw_rows = []
-        fallback = torch.arange(position, position + len(vectors))
-        for offset in range(len(vectors)):
-            row: dict[str, Any] = {
-                "idx": batch.get("idx", batch.get("idx_vector", fallback))[offset],
-                "idx_vector": batch.get("idx_vector", fallback)[offset],
-                self.vectorized_key: self._storage_tensor(vectors[offset]),
-                self.prediction_key: self._storage_tensor(predictions[offset]),
-            }
-            for key in (
-                self.cluster_key,
-                self.label_key,
-                self.target_key,
-                self.scope_key,
-            ):
-                if key is not None and key in batch:
-                    row[key] = self._storage_tensor(batch[key][offset])
-            for key in self.to_keep_schema or {}:
-                if key not in batch:
-                    raise ValueError(f"Dataset is missing retained column {key}.")
-                row[key] = self._storage_tensor(batch[key][offset])
-            raw_rows.append(row)
-        return raw_rows
-
-    def _validate_dataset_batch(self, batch: Any) -> None:
-        if not isinstance(batch, dict):
-            raise ValueError("Dataset items must collate to dictionaries.")
-        required = [self.vectorized_key, self.prediction_key]
-        required.extend(
-            key
-            for key in (self.cluster_key, self.target_key, self.scope_key)
-            if key is not None
-        )
-        if self.label_key is not None and self.target_to_label is None:
-            required.append(self.label_key)
-        missing = [key for key in required if key not in batch]
-        if missing:
-            raise ValueError(f"Dataset is missing required columns: {missing}.")
-
-        vectors = torch.as_tensor(batch[self.vectorized_key])
-        predictions = torch.as_tensor(batch[self.prediction_key])
-        validate_batched_tensor(
-            vectors, 2, None, self.__class__.__name__, kind="floating"
-        )
-        if predictions.ndim == 0 or predictions.shape[0] != vectors.shape[0]:
-            raise ValueError("predictions must align with vectors.")
-        for key in (self.cluster_key, self.label_key, self.target_key, self.scope_key):
-            if key is not None and key in batch and len(batch[key]) != len(vectors):
-                raise ValueError(f"{key} values must align with vectors.")
-
-    @staticmethod
-    def _storage_tensor(value: Any) -> Any:
-        if isinstance(value, torch.Tensor):
-            if value.dtype == torch.bfloat16:
-                value = value.to(torch.float32)
-            value = value.detach().cpu().numpy()
-        if isinstance(value, np.ndarray) and value.ndim == 0:
-            return value.item()
-        if isinstance(value, np.generic):
-            return value.item()
-        return value
-
-    @staticmethod
-    def _array_schema(value: torch.Tensor) -> ArrayType:
-        stored = GoldPredictionAnalyzer._storage_tensor(value)
-        return ArrayType(tuple(stored.shape), stored.dtype)
-
-    @staticmethod
-    def _value_schema(value: torch.Tensor) -> Any:
-        stored = GoldPredictionAnalyzer._storage_tensor(value)
-        if not isinstance(stored, np.ndarray):
-            return pxt.Int if isinstance(stored, (int, np.integer)) else pxt.Float
-        return ArrayType(tuple(stored.shape), stored.dtype)
-
-    def _normalized_row(self, row: dict[str, Any]) -> dict[str, Any] | None:
-        vector = np.asarray(row[self.vectorized_key])
-        pred = np.asarray(row[self.prediction_key])
-        if (
-            vector.ndim != 1
-            or not np.issubdtype(vector.dtype, np.floating)
-            or not np.isfinite(vector).all()
-        ):
-            raise ValueError("each vector must be a finite floating 1D array.")
-        if not np.issubdtype(pred.dtype, np.floating):
-            raise ValueError("predictions must contain floating values.")
-        if not np.isfinite(pred).all():
-            raise ValueError("predictions must contain only finite values.")
-        idx_vector = self._index_value(row["idx_vector"], "idx_vector")
-        idx = self._index_value(row["idx"], "idx")
-        normalized = {
-            "idx": idx,
-            "idx_vector": idx_vector,
-            self.vectorized_key: vector,
-            self.prediction_key: pred.item() if pred.ndim == 0 else pred,
-            self.analysis_key: None,
-        }
-        for key in (self.cluster_key, self.label_key, self.target_key, self.scope_key):
-            if key is not None:
-                value = row.get(key)
-                if isinstance(value, np.ndarray) and value.ndim == 0:
-                    value = value.item()
-                normalized[key] = value
-        if self.label_key is not None:
-            normalized[self.label_key] = self._label(normalized)
-            if normalized[self.label_key] in self.exclude_labels:
-                return None
-        for key in self.to_keep_schema or {}:
-            if key in row and key not in normalized:
-                normalized[key] = self._storage_tensor(row[key])
-        return normalized
-
-    @staticmethod
-    def _index_value(value: Any, name: str) -> int:
-        if isinstance(value, torch.Tensor):
-            if value.ndim != 0 or value.dtype not in (
-                torch.int8,
-                torch.int16,
-                torch.int32,
-                torch.int64,
-                torch.uint8,
-            ):
-                raise ValueError(f"{name} values must be integers.")
-            value = value.item()
-        if isinstance(value, np.generic):
-            value = value.item()
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"{name} values must be integers.")
-        return value
-
-    @staticmethod
-    def _values_equal(left: Any, right: Any) -> bool:
-        if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
-            return np.array_equal(left, right)
-        return left == right
-
-    def _sequential_analyze(self, analysis_table: Table) -> None:
-        """Analyze pending groups and write each completed group by vector ID."""
-        metadata_columns = ["idx_vector", "idx", self.analysis_key]
-        metadata_columns.extend(
-            key
-            for key in (self.cluster_key, self.label_key, self.scope_key)
-            if key is not None
-        )
-        metadata = analysis_table.select(
-            *[
-                get_expr_from_column_name(analysis_table, key)
-                for key in metadata_columns
-            ]
-        ).collect()
-        grouped: dict[
-            tuple[int | None, str | None, int | None], list[dict[str, Any]]
-        ] = defaultdict(list)
-        for row in metadata:
-            grouped[self._group_key(row)].append(row)
-
-        pending_groups: list[
-            tuple[tuple[int | None, str | None, int | None], list[dict[str, Any]]]
-        ] = []
-        for key, members in grouped.items():
-            done = [row[self.analysis_key] is not None for row in members]
-            if any(done) and not all(done):
-                raise ValueError("An analysis group is only partially complete.")
-            if not all(done) and key[1] not in self.exclude_labels:
-                pending_groups.append((key, members))
-
-        pending_groups.sort(key=lambda item: str(item[0]))
-        for batch_idx, (key, members) in enumerate(pending_groups):
             if self.max_batches is not None and batch_idx >= self.max_batches:
                 break
-            self._analyze_group(analysis_table, key, members)
-            label_scope = f" for label '{key[1]}'" if key[1] is not None else ""
-            logger.info(
-                "Analyzed %d vectors%s in cluster %s, scope %s",
-                len(members),
-                label_scope,
-                key[2],
-                key[0],
+            validate_batched_tensor(
+                batch[self.vectorized_key],
+                2,
+                None,
+                self.__class__.__name__,
+                kind="floating",
+            )
+            validate_batched_tensor(
+                batch[self.prediction_key],
+                2,
+                None,
+                self.__class__.__name__,
+                kind="floating",
+            )
+            if self.target_key is not None and self.target_key in batch:
+                validate_batched_tensor(
+                    batch[self.target_key],
+                    2,
+                    None,
+                    self.__class__.__name__,
+                    kind="integer",
+                )
+
+            if "idx_vector" not in batch:
+                starts = batch_idx * self.batch_size
+                batch["idx_vector"] = [
+                    starts + idx for idx in range(len(batch[self.vectorized_key]))
+                ]
+
+            if "idx" not in batch:
+                batch["idx"] = batch["idx_vector"]
+
+            for key in ("idx", "idx_vector"):
+                indices = torch.as_tensor(batch[key])
+                validate_batched_tensor(
+                    indices, 1, len(batch[self.vectorized_key]), key, kind="integer"
+                )
+            # Remove the vectors already present in the analysis table to avoid duplicates and speed up processing
+            if to_exclude_from_batch:
+                batch = filter_batch_from_indices(
+                    batch,
+                    to_exclude_from_batch,
+                    index_key="idx_vector",
+                )
+
+                if len(batch) == 0:
+                    continue
+
+            if self.analysis_key not in batch:
+                batch[self.analysis_key] = [
+                    None for _ in range(len(batch[self.vectorized_key]))
+                ]
+
+            # add newly added vectors to the exclusion set to avoid duplicates in the next batches
+            to_exclude_from_batch.update(
+                [
+                    int(idx.item() if isinstance(idx, torch.Tensor) else idx)
+                    for idx in batch["idx_vector"]
+                ]
+            )
+            to_insert_keys = ["idx", self.analysis_key]
+            if self.to_keep_schema is not None:
+                to_insert_keys.extend(list(self.to_keep_schema.keys()))
+            if self.cluster_key is not None and self.cluster_key in batch:
+                to_insert_keys.append(self.cluster_key)
+            if self.label_key is not None and self.label_key in batch:
+                to_insert_keys.append(self.label_key)
+            if include_vectorized:
+                to_insert_keys.append(self.vectorized_key)
+                to_insert_keys.append(self.prediction_key)
+                if self.target_key is not None:
+                    to_insert_keys.append(self.target_key)
+            for key in to_insert_keys:
+                value = batch[key]
+                if isinstance(value, torch.Tensor) and isinstance(
+                    analysis_table.select().schema[key], ArrayType
+                ):
+                    if value.dtype == torch.bfloat16:
+                        value = value.float()
+                    batch[key] = value.detach().cpu().numpy()
+
+            batch_as_list = make_batch_ready_for_table(
+                batch,
+                to_insert_keys,
+                "idx_vector",
+            )
+
+            ready_to_insert.extend(batch_as_list)
+            if len(ready_to_insert) >= self.min_pxt_insert_size:
+                analysis_table.insert(ready_to_insert)
+                ready_to_insert = []
+
+        if ready_to_insert:
+            analysis_table.insert(ready_to_insert)
+
+    def _distributed_analyze(self, analysis_table: Table, to_analyse: Table) -> None:
+        """Reject distributed analysis.
+
+        Args:
+            analysis_table: The table in which to store prediction analysis.
+            to_analyse: The source table containing query vectors.
+
+        Raises:
+            NotImplementedError: Distributed analysis is unavailable.
+        """
+        raise NotImplementedError("Distributed prediction analysis is not implemented.")
+
+    def _sequential_analyze(self, analysis_table: Table, to_analyse: Table) -> None:
+        """Analyze staged vectors independently for each label.
+
+        Args:
+            analysis_table: Destination table with staged vector IDs and predictions.
+            to_analyse: Source table containing vectors.
+
+        Raises:
+            ValueError: If a label has no configured analysis tool.
+        """
+        labels: list[str | None]
+        if self.label_key is not None:
+            label_col = get_expr_from_column_name(analysis_table, self.label_key)
+            labels = sorted(
+                row[self.label_key]
+                for row in analysis_table.select(label_col).distinct().collect()
+            )
+        else:
+            labels = [None]
+
+        for label in labels:
+            label_scope = f" for label '{label}'" if label is not None else ""
+            logger.info(f"Analyzing predictions{label_scope}")
+            self._analyze_label(
+                to_analyse,
+                analysis_table,
+                label,
+            )
+
+    def _analyze_label(
+        self,
+        analyze_from: Table,
+        analysis_table: Table,
+        label: str | None = None,
+    ) -> None:
+        """Analyze pending groups for one label, or all vectors without labels.
+
+        Args:
+            analyze_from: Source table containing vectors.
+            analysis_table: Destination table containing predictions and results.
+            label: Label to analyze, or None when grouping without labels.
+
+        Raises:
+            ValueError: If a completed group used a different tool configuration.
+        """
+        label_scope = ""
+        label_pool: Table | Query = analysis_table
+        if label is not None:
+            assert self.label_key is not None
+            label_col = get_expr_from_column_name(analysis_table, self.label_key)
+            label_pool = analysis_table.where(label_col == label)
+            label_scope = f" for label '{label}'"
+
+        if self.cluster_key is not None:
+            cluster_col = get_expr_from_column_name(analysis_table, self.cluster_key)
+            clusters = sorted(
+                row[self.cluster_key]
+                for row in label_pool.select(cluster_col).distinct().collect()
+            )
+        else:
+            clusters = [None]
+
+        analysis_col = get_expr_from_column_name(analysis_table, self.analysis_key)
+        for cluster in clusters:
+            cluster_scope = (
+                f" for cluster {cluster}"
+                if cluster is not None
+                else " for all clusters"
+            )
+            pending_filter = analysis_col == None  # noqa: E711
+            if cluster is not None:
+                assert cluster_col is not None
+                pending_filter = pending_filter & (cluster_col == cluster)
+            if label is not None:
+                assert label_col is not None
+                pending_filter = pending_filter & (label_col == label)
+
+            pending_ids = {
+                int(row["idx_vector"])
+                for row in label_pool.select(analysis_table.idx_vector)
+                .where(pending_filter)
+                .collect()
+            }
+            if not pending_ids:
+                logger.info(
+                    f"No pending vectors to analyze{label_scope}{cluster_scope}"
+                )
+                continue
+
+            logger.info(f"Analyzing predictions{label_scope}{cluster_scope}")
+            self._analyze_group(
+                analyze_from=analyze_from,
+                analysis_table=analysis_table,
+                label=label,
+                cluster=cluster,
             )
 
     def _analyze_group(
         self,
+        analyze_from: Table,
         analysis_table: Table,
-        key: tuple[int | None, str | None, int | None],
-        member_metadata: list[dict[str, Any]],
+        label: str | None = None,
+        cluster: int | None = None,
     ) -> None:
-        """Analyze all vectors in a group and persist their results together."""
-        vector_ids = sorted(int(row["idx_vector"]) for row in member_metadata)
-        analysis_columns = [self.vectorized_key, self.prediction_key]
-        if self.target_key is not None:
-            analysis_columns.append(self.target_key)
-        members = (
-            analysis_table.where(analysis_table.idx_vector.isin(vector_ids))
-            .select(
-                analysis_table.idx_vector,
-                *[
-                    get_expr_from_column_name(analysis_table, col)
-                    for col in analysis_columns
+        """Analyze pending vectors for group.
+
+        The vectors in the group depend on the label and cluster. The analysis tool is called once per chunk of vectors.
+
+        Even when a group already have element completed, the analysis is run again
+        to complete the missing vectors.
+        """
+
+        pending_filter = None
+
+        label_scope = ""
+        if label is not None:
+            assert self.label_key is not None
+            label_col = get_expr_from_column_name(analysis_table, self.label_key)
+            label_filter = label_col == label
+            pending_filter = label_filter
+            label_scope = f" for label '{label}'"
+
+        cluster_scope = ""
+        if cluster is not None:
+            assert self.cluster_key is not None
+            cluster_col = get_expr_from_column_name(analysis_table, self.cluster_key)
+            cluster_filter = cluster_col == cluster
+            pending_filter = (
+                cluster_filter
+                if pending_filter is None
+                else pending_filter & cluster_filter
+            )
+            cluster_scope = f" for cluster {cluster}"
+
+        analysis_pool = (
+            analyze_from.where(pending_filter)
+            if pending_filter is not None
+            else analyze_from
+        )
+
+        # run the analysis per chunk for all clusters of this label
+        sample_per_vector_idx = {
+            int(row["idx_vector"]): int(row["idx"])
+            for row in analysis_pool.select(
+                analyze_from.idx_vector, analyze_from.idx
+            ).collect()
+        }
+        chunk_assignment = get_random_chunk_assignment(
+            to_chunk=sorted(sample_per_vector_idx.keys()),
+            max_chunk_size=self.chunk,
+            random_state=self.random_state if self.random_state is not None else 0,
+        )
+
+        prediction_analyses = []
+
+        vectorized_col = get_expr_from_column_name(analyze_from, self.vectorized_key)
+        prediction_col = get_expr_from_column_name(analyze_from, self.prediction_key)
+        target_col = (
+            get_expr_from_column_name(analyze_from, self.target_key)
+            if self.target_key is not None
+            else None
+        )
+        for chunk_id, chunk_vector_indices in enumerate(chunk_assignment):
+            logger.info(
+                f"Analyzing {len(chunk_vector_indices)} vectors{label_scope}{cluster_scope} "
+                f"from chunk {chunk_id}"
+            )
+            col_to_select = [analyze_from.idx_vector, vectorized_col, prediction_col]
+            if self.target_key is not None:
+                assert target_col is not None
+                col_to_select.append(target_col)
+
+            to_analyse_from = analyze_from.where(
+                analyze_from.idx_vector.isin(chunk_vector_indices)
+            ).select(*col_to_select)
+            to_analyze_for_chunk = to_analyse_from.order_by(
+                analyze_from.idx_vector
+            ).collect()
+
+            vectors = torch.stack(
+                [
+                    torch.as_tensor(row[self.vectorized_key])
+                    for row in to_analyze_for_chunk
                 ],
+                dim=0,
             )
-            .order_by(analysis_table.idx_vector)
-            .collect()
-        )
-        if [int(row["idx_vector"]) for row in members] != vector_ids:
-            raise ValueError(
-                "Stored analysis group membership changed during processing."
+            preds = torch.stack(
+                [
+                    torch.as_tensor(row[self.prediction_key])
+                    for row in to_analyze_for_chunk
+                ],
+                dim=0,
             )
-
-        vectors = torch.as_tensor(
-            np.stack([row[self.vectorized_key] for row in members])
-        )
-        preds = torch.as_tensor(np.stack([row[self.prediction_key] for row in members]))
-        if (
-            isinstance(self.analysis_tool, GoldHardPredictionAnalysisTool)
-            and self.analysis_tool.mode == "loss"
-        ):
-            preds = preds.reshape(len(members), -1)
-            if preds.shape[1] != 1:
-                raise ValueError("loss predictions must contain one scalar per vector.")
-            preds = preds[:, 0]
-        target = None
-        if self.target_key is not None:
-            target = torch.as_tensor(
-                np.stack([row[self.target_key] for row in members])
-            )
-            if (
-                target.ndim == 2
-                and target.shape[1] == 1
-                and not (
-                    isinstance(self.analysis_tool, GoldHardPredictionAnalysisTool)
-                    and self.analysis_tool.mode == "probability"
-                    and target.shape == preds.shape
+            targets = None
+            if self.target_key is not None:
+                targets = torch.stack(
+                    [
+                        torch.as_tensor(row[self.target_key])
+                        for row in to_analyze_for_chunk
+                    ],
+                    dim=0,
                 )
-            ):
-                target = target.squeeze(1)
 
-        result = self.analysis_tool.analyse(vectors, preds, target)
-        details = self._result_details(result, len(members))
-        group_details = {
-            "scope_id": key[0],
-            "label": key[1],
-            "cluster_idx": key[2],
-            "analysis_tool": self._analysis_tool_id(),
-        }
-        summary = {
-            **group_details,
-            "cluster_score": details["cluster_score"],
-            "n_vectors": result.n_vectors,
-            "n_samples": len({int(row["idx"]) for row in member_metadata}),
-            "details": {**details, **group_details},
-        }
+            prediction_analyses.append(
+                self.analyzer.analyse(
+                    vectors,
+                    preds,
+                    targets,
+                )
+            )
+            logger.info(
+                f"Analyzed {len(chunk_vector_indices)} vectors after the current chunk{label_scope}"
+            )
+
+        # combine the analyses for all chunks of this label and store the results in the analysis table
+        combined_analysis = PredictionAnalysis.from_analyses(prediction_analyses)
+        vector_indices, sample_indices = zip(
+            *[
+                (vector_idx, sample_per_vector_idx[vector_idx])
+                for chunk in chunk_assignment
+                for vector_idx in chunk
+            ]
+        )
         analysis_table.batch_update(
             [
                 {
-                    "idx_vector": idx,
-                    self.analysis_key: {**summary, "vector_score": float(score)},
+                    self.analysis_key: {
+                        **combined_analysis.to_dict(),
+                        "vector_score": float(score),
+                    },
+                    "vector_indices": vector_indices,
+                    "sample_indices": sample_indices,
                 }
                 for idx, score in zip(
-                    vector_ids, result.vector_scores.tolist(), strict=True
+                    vector_indices,
+                    combined_analysis.vector_scores.tolist(),
+                    strict=True,
                 )
             ]
         )
 
-    def _analysis_tool_id(self) -> dict[str, str | None]:
-        """Identify the tool class and mode stored alongside completed results."""
-        tool_type = type(self.analysis_tool)
-        return {
-            "class": f"{tool_type.__module__}.{tool_type.__qualname__}",
-            "mode": getattr(self.analysis_tool, "mode", None),
-        }
-
-    def _label(self, row: dict[str, Any]) -> str | None:
-        if self.label_key is None:
-            return None
-        value = row.get(self.label_key)
-        derived = None
-        if self.target_to_label is not None and self.target_key is not None:
-            target = tuple(
-                np.asarray(row[self.target_key]).reshape(-1).astype(int).tolist()
-            )
-            derived = self.target_to_label.get(target)
-        if value is not None and derived is not None and value != derived:
-            raise ValueError("explicit label conflicts with target_to_label mapping.")
-        if value is None:
-            value = derived
-        if value is not None and not isinstance(value, str):
-            raise ValueError("label values must be strings.")
-        return value
-
-    def _group_key(
-        self, row: dict[str, Any]
-    ) -> tuple[int | None, str | None, int | None]:
-        scope = (
-            None
-            if self.scope_key is None
-            else self._index_value(row[self.scope_key], "scope")
-        )
-        label = None if self.label_key is None else row.get(self.label_key)
-        if label is not None and not isinstance(label, str):
-            raise ValueError("label values must be strings.")
-        if self.cluster_key is None:
-            cluster = None
-        else:
-            if row.get(self.cluster_key) is None:
-                raise ValueError("Configured cluster values cannot be null.")
-            cluster = self._index_value(row[self.cluster_key], "cluster")
-        return scope, label, cluster
-
     @staticmethod
-    def _result_details(
-        result: PredictionAnalysis, expected: int
-    ) -> dict[str, float | int | str | None]:
-        """Validate a tool result and convert its scalar statistics for storage."""
-        if not isinstance(result, PredictionAnalysis):
-            raise ValueError("analysis tool must return a PredictionAnalysis.")
-        validate_batched_tensor(
-            result.vector_scores,
-            dim=1,
-            batch_size=expected,
-            name="analysis tool vector scores",
-            kind="floating",
-        )
-        if result.mode is not None and not isinstance(result.mode, str):
-            raise ValueError("analysis tool result mode must be a string or None.")
-        details: dict[str, float | int | str | None] = {
-            "n_vectors": result.n_vectors,
-            "mode": result.mode,
-        }
-        for name, stat in (
-            ("cluster_score", result.cluster_score),
-            ("variance", result.variance),
-            ("min", result.min_score),
-            ("max", result.max_score),
-        ):
-            if (
-                not isinstance(stat, torch.Tensor)
-                or stat.ndim != 0
-                or not stat.is_floating_point()
-            ):
-                raise ValueError(
-                    f"analysis tool {name} must be a floating scalar tensor."
-                )
-            value = float(stat.item())
-            if not math.isfinite(value):
-                raise ValueError(f"analysis tool {name} must be finite.")
-            details[name] = value
-        return details
-
-    @staticmethod
-    def get_cluster_analysis(
+    def get_prediction_analyses(
         analysed: Table,
-        cluster_idx: int | None = None,
-        idx_key: Literal["idx", "idx_vector"] = "idx_vector",
         analysis_key: str = "analysis",
-        scope_id: int | None = None,
+        label_key: str | None = None,
         label: str | None = None,
-        aggregation: Literal["mean", "max"] = "max",
+        cluster_key: str | None = None,
+        cluster_idx: int | None = None,
         sort_by: Literal["score", "variance"] = "score",
-    ) -> dict[tuple[int | None, str | None, int | None], ClusterAnalysis]:
-        """Retrieve completed group analyses and member scores by vector or sample ID.
+        threshold: float | None = None,
+        k: int | None = None,
+        best: bool = True,
+    ) -> list[dict[str, torch.Tensor | PredictionAnalysis]]:
+        """Get prediction analyses with sample and vectors information from a PixelTable table.
 
         Args:
-            analysed: The PixelTable containing prediction analysis results.
-            cluster_idx: Optional cluster index to retrieve across matching scopes and labels.
-            idx_key: Index column used to identify members. Defaults to `"idx_vector"`.
-                Use `"idx"` to aggregate multiple vectors per sample within each group.
-            analysis_key: Column name for JSON analysis results. Defaults to `"analysis"`.
-            scope_id: Optional clustering fit ID to retrieve.
-            label: Optional label to retrieve.
-            aggregation: Sample score reduction within a group, either `"mean"` or
-                `"max"`. Defaults to `"max"`. Applies when `idx_key` is `"idx"`.
-            sort_by: Sort groups by descending `"score"` or `"variance"`. Defaults to
-                `"score"`. Groups without a variance value use zero for sorting.
-
-        Returns:
-            A dictionary keyed by `(scope_id, label, cluster_idx)`. Each value
-            contains a group summary and member scores ordered from highest to
-            lowest, with ties ordered by member ID. Returns an empty dictionary
-            when no completed groups match.
-
-        Raises:
-            ValueError: If the index key, aggregation, or sort order is unsupported,
-                or a stored analysis group is only partially complete.
+            analysed: The PixelTable table containing the prediction analyses.
+            analysis_key: The column name in the table where the prediction analyses are stored.
+            label_key: The column name in the table where the labels are stored.
+            label: The label to filter the analyses by. If None, analyses for all labels are returned.
+            cluster_key: The column name in the table where the cluster indices are stored.
+            cluster_idx: The cluster index to filter the analyses by. If None, analyses for all clusters are returned.
+            sort_by: The metric to sort the analyses by. Must be either "score" or "variance".
+            threshold: The threshold value to filter the analyses by. If None, no filtering is applied.
+            k: The number of top analyses to return. If None, all analyses are returned.
+            best: If True, return the top k analyses with the highest values of the specified metric.
+                If False, return the top k analyses with the lowest values of the specified
+                metric. Ignored if k is None.
         """
-        if idx_key not in ("idx", "idx_vector"):
-            raise ValueError("idx_key must be 'idx' or 'idx_vector'.")
-        if aggregation not in ("mean", "max") or sort_by not in ("score", "variance"):
-            raise ValueError("Invalid aggregation or sort_by value.")
-        groups: dict[
-            tuple[int | None, str | None, int | None],
-            list[tuple[int, int, dict[str, Any]]],
-        ] = defaultdict(list)
+
         analysis_col = get_expr_from_column_name(analysed, analysis_key)
-        rows = (
-            analysed.where(analysis_col != None)  # noqa: E711
-            .select(analysed.idx, analysed.idx_vector, analysis_col)
-            .collect()
-        )
-        for row in rows:
-            raw = row[analysis_key]
-            payload = json.loads(raw) if isinstance(raw, str) else raw
-            key = (
-                payload.get("scope_id"),
-                payload.get("label"),
-                payload.get("cluster_idx"),
-            )
-            if (
-                cluster_idx is not None
-                and key[2] != cluster_idx
-                or scope_id is not None
-                and key[0] != scope_id
-                or label is not None
-                and key[1] != label
-            ):
-                continue
-            groups[key].append((int(row["idx"]), int(row["idx_vector"]), payload))
-        result = {}
-        for key, items in groups.items():
-            payload = items[0][2]
-            sample_count = len({idx for idx, _, _ in items})
-            if len(items) != payload.get(
-                "n_vectors", len(items)
-            ) or sample_count != payload.get("n_samples", sample_count):
-                raise ValueError("An analysis group is only partially complete.")
-            if idx_key == "idx_vector":
-                ranked = {vec: float(data["vector_score"]) for _, vec, data in items}
-            else:
-                by_sample: dict[int, list[float]] = defaultdict(list)
-                for idx, _, data in items:
-                    by_sample[idx].append(float(data["vector_score"]))
-                reducer = np.mean if aggregation == "mean" else np.max
-                ranked = {
-                    idx: float(reducer(scores)) for idx, scores in by_sample.items()
-                }
-            ranked = dict(sorted(ranked.items(), key=lambda pair: (-pair[1], pair[0])))
-            result[key] = ClusterAnalysis(
-                key[0],
-                key[1],
-                key[2],
-                len(items),
-                sample_count,
-                float(payload["cluster_score"]),
-                payload["details"],
-                ranked,
-            )
-        if sort_by == "variance":
-            return dict(
-                sorted(
-                    result.items(),
-                    key=lambda pair: (
-                        -float(pair[1].details.get("variance", 0)),
-                        str(pair[0]),
-                    ),
+        filter = analysis_col != None  # noqa: E711
+
+        if label is not None:
+            if label_key is None:
+                raise ValueError("label_key must be provided when filtering by label.")
+            label_col = get_expr_from_column_name(analysed, label_key)
+            filter = filter & (label_col == label)
+
+        if cluster_idx is not None:
+            if cluster_key is None:
+                raise ValueError(
+                    "cluster_key must be provided when filtering by cluster."
                 )
-            )
-        return dict(
-            sorted(
-                result.items(), key=lambda pair: (-pair[1].cluster_score, str(pair[0]))
-            )
-        )
+            cluster_col = get_expr_from_column_name(analysed, cluster_key)
+            filter = filter & (cluster_col == cluster_idx)
+
+        prediction_analyses: list[dict[str, torch.Tensor | PredictionAnalysis]] = [
+            {
+                "vector_indices": torch.as_tensor(row["vector_indices"]),
+                "sample_indices": torch.as_tensor(row["sample_indices"]),
+                analysis_key: PredictionAnalysis.from_dict(row[analysis_key]),
+            }
+            for row in analysed.select(analysis_col).where(filter).distinct().collect()
+            if row[analysis_key] is not None
+        ]
+
+        def get_decision_value(
+            analysis: dict[str, torch.Tensor | PredictionAnalysis],
+        ) -> float:
+            """closure to get the value to sort or threshold by from the analysis dictionary"""
+            prediction_analysis = analysis[analysis_key]
+            assert isinstance(prediction_analysis, PredictionAnalysis)
+            if sort_by == "score":
+                return prediction_analysis.score
+            elif sort_by == "variance":
+                return prediction_analysis.variance
+            else:
+                raise ValueError(
+                    f"Invalid sort_by value: {sort_by}. Must be 'score' or 'variance'."
+                )
+
+        if threshold is not None:
+            prediction_analyses = [
+                analysis
+                for analysis in prediction_analyses
+                if (
+                    get_decision_value(analysis) >= threshold
+                    if best
+                    else get_decision_value(analysis) <= threshold
+                )
+            ]
+
+        prediction_analyses.sort(key=get_decision_value, reverse=best)
+
+        if k is not None:
+            prediction_analyses = prediction_analyses[:k]
+
+        return prediction_analyses
