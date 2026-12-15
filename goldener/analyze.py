@@ -911,10 +911,17 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 to_add_as_col.add(self.target_key)
 
             for col in to_add_as_col:
+                if col in analysis_table_cols:
+                    continue
                 tensors = sample[col]
+                expected_dim = (
+                    1
+                    if col == self.prediction_key and self.analyzer.mode == "loss"
+                    else 2
+                )
                 validate_batched_tensor(
                     tensors,
-                    2,
+                    expected_dim,
                     None,
                     self.__class__.__name__,
                     kind="floating",
@@ -922,7 +929,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 tensor_value = tensors[0]
                 analysis_table.add_column(
                     **{
-                        self.vectorized_key: pxt.Array[  # type: ignore[misc]
+                        col: pxt.Array[  # type: ignore[misc]
                             tuple(tensor_value.shape), pxt.Float
                         ]
                     }

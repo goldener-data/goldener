@@ -4,8 +4,8 @@ import pixeltable as pxt
 import pytest
 import torch
 
+from goldener.analyze import GoldHardPredictionAnalysisTool, GoldPredictionAnalyzer
 from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
-from goldener.analyze import GoldPredictionAnalyzer
 from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
 from goldener.embed import GoldTorchEmbeddingTool, GoldTorchEmbeddingToolConfig
@@ -56,7 +56,7 @@ def _table_doer(cls):
     elif cls is GoldLabelPredictor:
         kwargs["predictor"] = GoldKnnLabelPredictionTool()
     elif cls is GoldPredictionAnalyzer:
-        kwargs["cluster_key"] = None
+        kwargs["analyzer"] = GoldHardPredictionAnalysisTool()
     return partial(cls, **kwargs)
 
 
@@ -68,7 +68,14 @@ def test_defaults(make_doer):
     assert doer.drop_table is False
     assert doer.max_batches is None
     if isinstance(
-        doer, (GoldSelector, GoldDensityWeigher, GoldNoveltyScorer, GoldLabelPredictor)
+        doer,
+        (
+            GoldSelector,
+            GoldDensityWeigher,
+            GoldNoveltyScorer,
+            GoldLabelPredictor,
+            GoldPredictionAnalyzer,
+        ),
     ):
         assert doer.include_vectorized_in_table is False
     if isinstance(doer, GoldDoerWithTable):
