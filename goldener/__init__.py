@@ -100,7 +100,6 @@ __all__ = (
     "GoldHardPredictionAnalysisTool",
     "GoldPredictionAnalyzer",
     "PredictionAnalysis",
-    "ClusterAnalysis",
     "EmbeddingFusionStrategy",
     "GoldEmbeddingFusionTool",
     "GoldEmbeddingTool",
