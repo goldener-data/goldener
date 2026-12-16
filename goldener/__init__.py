@@ -17,7 +17,6 @@ already done:
 - `goldener.organize`: balance training batches across clusters or introduce samples through a curriculum.
 - `goldener.labelize`: predict class confidences from annotated reference vectors.
 - `goldener.weigh`: compute per-sample weights from embedding-space density.
-- `goldener.match`: compare vector distributions and track drift reports.
 - `goldener.analyze`: analyze the predictions (loss or probability) of a model on a dataset.
 - `goldener.match`: compare vector distributions and track drift reports.
 
