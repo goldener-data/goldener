@@ -489,7 +489,6 @@ class TestGoldTorchModuleDensityWeighingTool:
         assert seen == [False]
         assert not scores.requires_grad
 
-
     @pytest.mark.parametrize(
         "batch,match",
         [
