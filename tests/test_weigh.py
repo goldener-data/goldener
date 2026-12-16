@@ -489,29 +489,35 @@ class TestGoldTorchModuleDensityWeighingTool:
         assert seen == [False]
         assert not scores.requires_grad
 
+    @pytest.mark.parametrize("reference", [torch.ones(3), torch.ones(3, 2)])
+    def test_ignores_reference_shape(self, reference):
+        tool = GoldTorchModuleDensityWeighingTool(SquaredNormScorer())
+        torch.testing.assert_close(
+            tool.weigh_batch(reference, torch.ones(1, 3)), torch.tensor([4.0])
+        )
+
+    def test_module_can_reject_wrong_query_width(self):
+        class FixedWidth(torch.nn.Module):
+            def forward(self, x):
+                if x.shape[1] != 2:
+                    raise ValueError("expected two features")
+                return x.sum(dim=1)
+
+        tool = GoldTorchModuleDensityWeighingTool(FixedWidth())
+        with pytest.raises(ValueError, match="expected two features"):
+            tool.weigh_batch(torch.ones(3, 2), torch.ones(1, 3))
+
     @pytest.mark.parametrize(
-        "x,batch,kwargs,match",
+        "batch,match",
         [
-            (torch.ones(3), torch.ones(1, 3), {}, "must be a 2D floating tensor"),
-            (torch.ones(3, 2), torch.ones(1, 3), {}, "same feature width"),
-            (
-                torch.ones(3, 2),
-                torch.ones(2, 2, dtype=torch.long),
-                {},
-                "must be a 2D floating tensor",
-            ),
-            (
-                torch.ones(3, 2),
-                torch.full((1, 2), float("nan")),
-                {},
-                "only finite values",
-            ),
+            (torch.ones(2, 2, dtype=torch.long), "must be a 2D floating tensor"),
+            (torch.full((1, 2), float("nan")), "only finite values"),
         ],
     )
-    def test_rejects_invalid_input(self, x, batch, kwargs, match):
+    def test_rejects_invalid_query(self, batch, match):
         tool = GoldTorchModuleDensityWeighingTool(SquaredNormScorer())
         with pytest.raises(ValueError, match=match):
-            tool.weigh_batch(x, batch, **kwargs)
+            tool.weigh_batch(torch.ones(3, 2), batch)
 
 
 class TestGoldDensityWeigherConfiguration:
