@@ -228,6 +228,7 @@ _IDENTITY_IDX_VECTOR = (
         pytest.param(GoldVectorizer, id="GoldVectorizer"),
         pytest.param(GoldNoveltyScorer, id="GoldNoveltyScorer"),
         pytest.param(GoldDensityWeigher, id="GoldDensityWeigher"),
+        pytest.param(GoldPredictionAnalyzer, id="GoldPredictionAnalyzer"),
     ],
 )
 def test_rejects_idx_vector_label_on_each_table_doer(cls):
