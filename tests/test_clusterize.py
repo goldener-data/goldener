@@ -202,28 +202,15 @@ class TestGoldRandomClusteringTool:
 
 
 class TestGetRandomChunkAssignment:
-    def test_returns_single_chunk_when_max_chunk_size_is_none(self):
-        to_chunk = list(range(10))
-
+    @pytest.mark.parametrize(
+        "max_chunk_size", [None, 3, 5], ids=["unlimited", "exact", "larger"]
+    )
+    def test_returns_single_sorted_chunk(self, max_chunk_size):
         chunks = get_random_chunk_assignment(
-            to_chunk, max_chunk_size=None, random_state=0
+            [8, 2, 5], max_chunk_size=max_chunk_size, random_state=0
         )
 
-        assert isinstance(chunks, list)
-        assert len(chunks) == 1
-        assert chunks[0] is to_chunk
-        assert chunks[0] == to_chunk
-
-    def test_returns_single_chunk_when_max_chunk_size_ge_length(self):
-        to_chunk = list(range(7))
-
-        chunks = get_random_chunk_assignment(
-            to_chunk, max_chunk_size=10, random_state=0
-        )
-
-        assert len(chunks) == 1
-        assert chunks[0] is to_chunk
-        assert chunks[0] == to_chunk
+        assert chunks == [[2, 5, 8]]
 
     def test_chunks_cover_all_indices_without_duplicates(self):
         to_chunk = list(range(20))
