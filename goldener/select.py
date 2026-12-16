@@ -5,16 +5,18 @@ used to choose the data to annotate and, by the `goldener.split.GoldSplitter`, t
 
 - `GoldSelectionTool` is the abstract interface of the coresubset selection algorithms.
 - `GoldGreedyKernelPointsSelectionTool`, `GoldGreedyKCenterSelectionTool`, `GoldGreedyClosestPointSelectionTool`,
-  `GoldGreedyFarthestPointSelectionTool` and `GoldZCoreSelectionTool` implement different selection algorithms.
+  `GoldGreedyFarthestPointSelectionTool`, `GoldZCoreSelectionTool`, and `GoldClusterComplexitySelectionTool`
+  implement different selection algorithms.
 - `GoldSelector` runs the selection on a whole dataset of vectors, possibly in chunks, after a dimensionality
   reduction (`goldener.reduce`) or stratified by label, and stores the selected samples locally.
 """
 
+import copy
 import math
 import sys
 from abc import ABC, abstractmethod
 from logging import getLogger
-from typing import TYPE_CHECKING, Callable, Any, Mapping
+from typing import TYPE_CHECKING, Callable, Any, Literal, Mapping
 
 import numpy as np
 import pixeltable as pxt
@@ -25,7 +27,10 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
-from goldener.clusterize import get_random_chunk_assignment
+from goldener.clusterize import (
+    GoldClusteringTool,
+    get_random_chunk_assignment,
+)
 from goldener.do import GoldDoerWithTable
 from goldener.distance import DistanceType
 from goldener.pxt_utils import (
@@ -701,6 +706,472 @@ class GoldZCoreSelectionTool(GoldSelectionTool):
             scores[closest_to_farthest_indices] -= redundancy_penalty
 
         return scores.argsort(descending=True)[:k].cpu().tolist()
+
+
+class GoldClusterComplexitySelectionTool(GoldSelectionTool):
+    """Select a coresubset with per-cluster budgets weighted by cluster complexity.
+
+    Vectors are first partitioned into clusters with `clustering_tool`. Each non-empty
+    cluster receives a complexity score based on its intra-cluster dispersion (`d_intra`)
+    and optionally its inter-cluster separation (`d_inter`, the distance to the nearest
+    other cluster centroid). Softmax-weighted budgets are then capped at each cluster's
+    size, redistributed proportionally across uncapped clusters, and converted to integer
+    counts via `split_sampling_among_chunks`. When `anchors` are provided, each anchor is
+    assigned to its nearest cluster and its count is subtracted from that cluster's
+    budget (raising `ValueError` if any cluster budget becomes negative). Within each
+    cluster, samples are chosen according to `within_cluster`.
+
+    Randomness in the internal NumPy generator (used when `within_cluster="random"`)
+    and in a composed clustering tool exposing `random_state`/`update_random_state` can
+    be snapshotted with `random_state` and restored with `update_random_state`.
+
+    Attributes:
+        clustering_tool: The `GoldClusteringTool` used to cluster input vectors.
+        n_clusters: Requested number of clusters, or `None` to default to
+            `max(1, round(sqrt(len(x))))` clamped to `len(x)`.
+        complexity: Complexity formulation, either `"intra_distance"` or
+            `"inter_and_intra"`.
+        within_cluster: Within-cluster selection strategy: `"drop_prototypical"`,
+            `"random"`, or `"kcenter"`.
+        temperature: Positive softmax temperature controlling how sharply budgets
+            concentrate on high-complexity clusters.
+        distance: The `DistanceType` used for intra/inter distances and within-cluster
+            selection.
+        distance_func: Pairwise distance callable derived from `distance`.
+        device: The torch device used for tensor computations.
+        np_generator: Internal `numpy.random.Generator` used for random within-cluster
+            sampling.
+    """
+
+    def __init__(
+        self,
+        clustering_tool: GoldClusteringTool,
+        n_clusters: int | None = None,
+        complexity: Literal["intra_distance", "inter_and_intra"] = "inter_and_intra",
+        within_cluster: Literal[
+            "drop_prototypical", "random", "kcenter"
+        ] = "drop_prototypical",
+        temperature: float = 0.1,
+        distance: DistanceType = DistanceType.COSINE,
+        device: torch.device | str = "cpu",
+        random_state: int | None = None,
+    ) -> None:
+        """Initialize the GoldClusterComplexitySelectionTool.
+
+        Args:
+            clustering_tool: The `GoldClusteringTool` instance used to cluster input
+                vectors.
+            n_clusters: Positive number of clusters to form, or `None` to compute
+                `max(1, round(sqrt(len(x))))` per call. Clamped to `len(x)` during
+                `select`.
+            complexity: Cluster complexity metric: `"intra_distance"` uses only
+                intra-cluster dispersion; `"inter_and_intra"` multiplies intra-cluster
+                dispersion by inter-cluster separation. Defaults to `"inter_and_intra"`.
+            within_cluster: Strategy to choose samples within each cluster:
+                `"drop_prototypical"` keeps samples farthest from the cluster centroid,
+                `"random"` samples uniformly without replacement, and `"kcenter"`
+                delegates to `GoldGreedyKCenterSelectionTool`. Defaults to
+                `"drop_prototypical"`.
+            temperature: Positive finite float temperature for softmax budget
+                weighting. Defaults to `0.1`.
+            distance: Distance metric used for cluster distances and within-cluster
+                selection. Defaults to `DistanceType.COSINE`.
+            device: Torch device used for tensor computations. Defaults to `"cpu"`.
+            random_state: Optional nonnegative integer seed for reproducibility of
+                random within-cluster sampling.
+
+        Raises:
+            ValueError: If `clustering_tool`, `n_clusters`, `complexity`,
+                `within_cluster`, `temperature`, or `random_state` is invalid.
+        """
+        if not isinstance(clustering_tool, GoldClusteringTool):
+            raise ValueError(
+                "clustering_tool must be an instance of GoldClusteringTool, "
+                f"got {type(clustering_tool).__name__}."
+            )
+        validate_scalar(
+            n_clusters,
+            "n_clusters",
+            kind="integer",
+            allow_none=True,
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        if complexity not in ("intra_distance", "inter_and_intra"):
+            raise ValueError(
+                "complexity must be 'intra_distance' or 'inter_and_intra', "
+                f"got {complexity!r}."
+            )
+        if within_cluster not in ("drop_prototypical", "random", "kcenter"):
+            raise ValueError(
+                "within_cluster must be 'drop_prototypical', 'random', or 'kcenter', "
+                f"got {within_cluster!r}."
+            )
+        validate_scalar(
+            temperature,
+            "temperature",
+            kind="real",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            random_state,
+            "random_state",
+            kind="integer",
+            allow_none=True,
+            require_nonnegative=True,
+            allow_zero=True,
+        )
+
+        super().__init__(distance=distance)
+
+        self.clustering_tool = clustering_tool
+        self.n_clusters = n_clusters
+        self.complexity = complexity
+        self.within_cluster = within_cluster
+        self.temperature = float(temperature)
+        self.distance = distance
+        self.device = device
+        self.np_generator = np.random.default_rng(seed=random_state)
+
+    @property
+    def random_state(self) -> dict[str, Any]:
+        """Return an independent snapshot of this tool's random state.
+
+        Reading this property does not advance randomness. The snapshot includes
+        the internal NumPy generator state and, when supported, the composed
+        `clustering_tool` random state. It is not the seed passed to `__init__`.
+
+        Returns:
+            A dictionary snapshot of the current random state.
+        """
+        state: dict[str, Any] = {
+            "generator": copy.deepcopy(self.np_generator.bit_generator.state),
+        }
+        clustering_state = getattr(self.clustering_tool, "random_state", None)
+        if clustering_state is not None and hasattr(
+            self.clustering_tool, "update_random_state"
+        ):
+            state["clustering_tool"] = copy.deepcopy(clustering_state)
+        return state
+
+    def update_random_state(self, state: Mapping[str, Any]) -> None:
+        """Restore this tool's random state from a previous snapshot.
+
+        Args:
+            state: Snapshot previously returned by `random_state`.
+
+        Raises:
+            ValueError: If `state` is missing `'generator'` or includes a
+                `'clustering_tool'` state when `clustering_tool` does not support
+                restoring random state.
+        """
+        if "generator" not in state:
+            raise ValueError("state must contain a 'generator' entry.")
+        self.np_generator.bit_generator.state = copy.deepcopy(state["generator"])
+        if "clustering_tool" in state:
+            if not hasattr(self.clustering_tool, "update_random_state"):
+                raise ValueError(
+                    "The configured clustering_tool does not support updating its random state."
+                )
+            self.clustering_tool.update_random_state(
+                copy.deepcopy(state["clustering_tool"])
+            )
+
+    def _compute_d_inter(self, centroids: torch.Tensor) -> torch.Tensor:
+        """Compute inter-cluster separation as distance to the nearest other centroid."""
+        num_centroids = len(centroids)
+        if num_centroids <= 1:
+            return torch.ones(
+                num_centroids, device=centroids.device, dtype=centroids.dtype
+            )
+
+        pairwise_distances = self.distance_func(centroids, centroids)
+        pairwise_distances.fill_diagonal_(float("inf"))
+        return pairwise_distances.min(dim=1).values
+
+    def _allocate_budgets(
+        self,
+        scores: torch.Tensor,
+        capacities: list[int],
+        total_budget: int,
+    ) -> list[int]:
+        """Allocate integer per-cluster budgets from complexity scores with capacity capping."""
+        num_clusters = len(capacities)
+        if total_budget <= 0:
+            return [0] * num_clusters
+        if total_budget >= sum(capacities):
+            return list(capacities)
+
+        budgets = [0] * num_clusters
+        is_capped = [cap == 0 for cap in capacities]
+        remaining_budget = total_budget
+
+        while remaining_budget > 0:
+            active = [i for i in range(num_clusters) if not is_capped[i]]
+            if not active:
+                break
+
+            active_scores = scores[active].to(dtype=torch.float64)
+            probs = torch.softmax(active_scores / self.temperature, dim=0)
+            proposed = probs * remaining_budget
+
+            newly_capped = [
+                idx
+                for pos, idx in enumerate(active)
+                if float(proposed[pos].item()) >= capacities[idx]
+            ]
+            if newly_capped:
+                for idx in newly_capped:
+                    budgets[idx] = capacities[idx]
+                    is_capped[idx] = True
+                    remaining_budget -= capacities[idx]
+                continue
+
+            if len(active) == 1:
+                budgets[active[0]] = remaining_budget
+                break
+
+            scale = max(1_000_000, remaining_budget * 1000)
+            weights_int = [round(float(p.item()) * scale) for p in probs]
+            if sum(weights_int) == 0:
+                weights_int = [1] * len(active)
+
+            allocated = split_sampling_among_chunks(
+                to_split=remaining_budget,
+                chunk_sizes=weights_int,
+            )
+
+            overflowed = [
+                idx
+                for pos, idx in enumerate(active)
+                if allocated[pos] > capacities[idx]
+            ]
+            if overflowed:
+                for idx in overflowed:
+                    budgets[idx] = capacities[idx]
+                    is_capped[idx] = True
+                    remaining_budget -= capacities[idx]
+                continue
+
+            for pos, idx in enumerate(active):
+                budgets[idx] = allocated[pos]
+            break
+
+        return budgets
+
+    def _assign_anchors_to_clusters(
+        self,
+        anchors: torch.Tensor,
+        centroids: torch.Tensor,
+    ) -> list[torch.Tensor | None]:
+        """Assign each anchor vector to its nearest cluster centroid."""
+        anchors_device = anchors.to(device=centroids.device, dtype=centroids.dtype)
+        assigned_positions = (
+            self.distance_func(anchors_device, centroids).argmin(dim=1).tolist()
+        )
+
+        grouped: list[list[int]] = [[] for _ in range(len(centroids))]
+        for anchor_idx, cluster_pos in enumerate(assigned_positions):
+            grouped[cluster_pos].append(anchor_idx)
+
+        return [anchors_device[indices] if indices else None for indices in grouped]
+
+    def _adjust_budgets_for_anchors(
+        self,
+        budgets: list[int],
+        anchor_counts: list[int],
+    ) -> list[int]:
+        """Subtract per-cluster anchor counts from allocated budgets, rejecting over-budget clusters."""
+        adjusted: list[int] = []
+        for cluster_pos, (budget, anchor_count) in enumerate(
+            zip(budgets, anchor_counts)
+        ):
+            remaining = budget - anchor_count
+            if remaining < 0:
+                raise ValueError(
+                    f"Cluster {cluster_pos} has {anchor_count} assigned anchor(s), "
+                    f"which exceeds its allocated budget of {budget}."
+                )
+            adjusted.append(remaining)
+        return adjusted
+
+    def select(
+        self,
+        x: torch.Tensor,
+        k: int,
+        anchors: torch.Tensor | None = None,
+    ) -> list[int]:
+        """Select a subset of vectors with per-cluster budgets set by cluster complexity.
+
+        Args:
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
+            k: Total budget of data points to select. When `anchors` is `None`,
+                returns `[]` if `k <= 0` and `list(range(len(x)))` if `k >= len(x)`.
+                When `anchors` is provided, each cluster's assigned anchor count is
+                subtracted from its share of `k`, so up to `k - len(anchors)` row
+                positions are selected from `x`.
+            anchors: Optional nonempty finite floating 2D tensor shaped
+                `(num_anchors, feature_dim)` of already-selected anchor points.
+
+        Returns:
+            A list of distinct row positions in `x`, not original dataset IDs.
+
+        Raises:
+            ValueError: If `x` or `anchors` is not a valid 2D finite floating tensor,
+                if `anchors` has a different feature width than `x`, if `k` is not an
+                integer, or if any cluster receives more assigned anchors than its
+                allocated budget.
+        """
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
+        validate_scalar(k, "k", kind="integer")
+        validate_batched_tensor(
+            anchors,
+            2,
+            None,
+            "anchors",
+            kind="floating",
+            allow_none=True,
+        )
+        if anchors is not None and anchors.shape[1] != x.shape[1]:
+            raise ValueError(
+                f"anchors must have the same feature dimension as x ({x.shape[1]}), "
+                f"got {anchors.shape[1]}."
+            )
+
+        x_len = len(x)
+        if k <= 0:
+            if anchors is not None:
+                raise ValueError(
+                    f"Number of anchors ({len(anchors)}) cannot exceed budget k ({k})."
+                )
+            return []
+        if k >= x_len and anchors is None:
+            return list(range(x_len))
+
+        n_clusters = (
+            max(1, round(math.sqrt(x_len)))
+            if self.n_clusters is None
+            else self.n_clusters
+        )
+        n_clusters = min(n_clusters, x_len)
+
+        labels = self.clustering_tool.fit(x, n_clusters)
+        x_device = x.to(self.device)
+        labels = labels.to(device=x_device.device, dtype=torch.long)
+
+        unique_labels = torch.unique(labels, sorted=True)
+        member_indices_list: list[torch.Tensor] = []
+        centroids_list: list[torch.Tensor] = []
+        dists_to_centroid_list: list[torch.Tensor] = []
+        d_intra_values: list[float] = []
+
+        for cluster_id in unique_labels.tolist():
+            member_indices = torch.nonzero(
+                labels == cluster_id, as_tuple=False
+            ).squeeze(1)
+            cluster_x = x_device[member_indices]
+            centroid = cluster_x.mean(dim=0)
+
+            member_indices_list.append(member_indices)
+            centroids_list.append(centroid)
+
+            if len(member_indices) == 1:
+                dists_to_centroid = torch.zeros(
+                    1, device=x_device.device, dtype=x_device.dtype
+                )
+                d_intra_values.append(0.0)
+            else:
+                dists_to_centroid = self.distance_func(
+                    cluster_x, centroid.unsqueeze(0)
+                ).squeeze(1)
+                d_intra_values.append(float(dists_to_centroid.mean().item()))
+            dists_to_centroid_list.append(dists_to_centroid)
+
+        centroids = torch.stack(centroids_list, dim=0)
+        d_intra = torch.tensor(
+            d_intra_values, device=x_device.device, dtype=x_device.dtype
+        )
+
+        if self.complexity == "inter_and_intra":
+            d_inter = self._compute_d_inter(centroids)
+            scores = d_intra * d_inter
+        else:
+            scores = d_intra
+
+        capacities = [len(indices) for indices in member_indices_list]
+        budgets = self._allocate_budgets(
+            scores=scores,
+            capacities=capacities,
+            total_budget=k,
+        )
+        cluster_anchors: list[torch.Tensor | None] = [None] * len(member_indices_list)
+
+        if anchors is not None:
+            cluster_anchors = self._assign_anchors_to_clusters(
+                anchors=anchors,
+                centroids=centroids,
+            )
+            anchor_counts = [len(a) if a is not None else 0 for a in cluster_anchors]
+            budgets = self._adjust_budgets_for_anchors(
+                budgets=budgets,
+                anchor_counts=anchor_counts,
+            )
+
+        selected_indices: list[int] = []
+        kcenter_tool = (
+            GoldGreedyKCenterSelectionTool(
+                device=self.device,
+                distance=self.distance,
+            )
+            if self.within_cluster == "kcenter"
+            else None
+        )
+
+        for cluster_pos, (member_indices, budget) in enumerate(
+            zip(member_indices_list, budgets)
+        ):
+            if budget <= 0:
+                continue
+            cluster_size = len(member_indices)
+            if budget >= cluster_size:
+                selected_indices.extend(member_indices.tolist())
+                continue
+
+            if self.within_cluster == "drop_prototypical":
+                local_indices = torch.topk(
+                    dists_to_centroid_list[cluster_pos],
+                    k=budget,
+                    largest=True,
+                ).indices
+                selected_indices.extend(member_indices[local_indices].tolist())
+            elif self.within_cluster == "random":
+                local_positions = self.np_generator.choice(
+                    cluster_size, size=budget, replace=False
+                ).tolist()
+                selected_indices.extend(
+                    int(member_indices[pos].item()) for pos in local_positions
+                )
+            else:
+                assert kcenter_tool is not None
+                cluster_x = x_device[member_indices]
+                local_positions = kcenter_tool.select(
+                    cluster_x,
+                    k=budget,
+                    anchors=cluster_anchors[cluster_pos],
+                )
+                selected_indices.extend(
+                    int(member_indices[pos].item()) for pos in local_positions
+                )
+
+        return selected_indices
 
 
 class GoldSelector(GoldDoerWithTable):
