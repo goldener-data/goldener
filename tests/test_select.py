@@ -1,6 +1,6 @@
 import sys
 from time import sleep
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import Mock
 
 import numpy as np
@@ -8,15 +8,18 @@ import pytest
 
 import torch
 from pixeltable import Error
+from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 
 import pixeltable as pxt
 from torch.utils.data import Dataset
 
+from goldener.clusterize import GoldClusteringTool, GoldSKLearnClusteringTool
 from goldener.distance import DistanceType
 from goldener.pxt_utils import GoldPxtTorchDataset
 from goldener.reduce import GoldSKLearnReductionTool
 from goldener.select import (
+    GoldClusterComplexitySelectionTool,
     GoldSelector,
     GoldGreedyFarthestPointSelectionTool,
     GoldGreedyKCenterSelectionTool,
@@ -1602,3 +1605,469 @@ class TestGoldZCoreSelectionTool:
                 random_state=0,
                 eps=0,
             )
+
+
+class FixedClusteringTool(GoldClusteringTool):
+    def __init__(self, labels: list[int]) -> None:
+        self._labels = labels
+        self.last_n_clusters: int | None = None
+
+    def fit(self, x: torch.Tensor, n_clusters: int) -> torch.Tensor:
+        self.last_n_clusters = n_clusters
+        return torch.tensor(self._labels, dtype=torch.long)
+
+    def predict(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("predict not configured")
+
+
+def _make_kmeans_clustering(random_state: int = 0) -> GoldSKLearnClusteringTool:
+    return GoldSKLearnClusteringTool(KMeans(n_clusters=1), random_state=random_state)
+
+
+class TestGoldClusterComplexitySelectionTool:
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param(
+                {"clustering_tool": None},
+                "clustering_tool must be an instance of GoldClusteringTool",
+                id="none_clustering_tool",
+            ),
+            pytest.param(
+                {"clustering_tool": "invalid"},
+                "clustering_tool must be an instance of GoldClusteringTool",
+                id="invalid_clustering_tool",
+            ),
+            pytest.param(
+                {"clustering_tool": _make_kmeans_clustering(), "n_clusters": 0},
+                "n_clusters must be a positive integer",
+                id="n_clusters_zero",
+            ),
+            pytest.param(
+                {"clustering_tool": _make_kmeans_clustering(), "complexity": "unknown"},
+                "complexity must be 'intra_distance' or 'inter_and_intra'",
+                id="invalid_complexity",
+            ),
+            pytest.param(
+                {
+                    "clustering_tool": _make_kmeans_clustering(),
+                    "within_cluster": "unknown",
+                },
+                "within_cluster must be 'drop_prototypical', 'random', or 'kcenter'",
+                id="invalid_within_cluster",
+            ),
+            pytest.param(
+                {"clustering_tool": _make_kmeans_clustering(), "temperature": 0.0},
+                "temperature must be finite and positive",
+                id="temperature_zero",
+            ),
+            pytest.param(
+                {"clustering_tool": _make_kmeans_clustering(), "random_state": -1},
+                "random_state must be a nonnegative integer",
+                id="negative_random_state",
+            ),
+        ],
+    )
+    def test_invalid_init_raises(self, kwargs, match) -> None:
+        with pytest.raises(ValueError, match=match):
+            GoldClusterComplexitySelectionTool(**kwargs)
+
+    @pytest.mark.parametrize(
+        ("x", "k", "anchors", "match"),
+        [
+            pytest.param(
+                torch.randn(5),
+                2,
+                None,
+                "GoldClusterComplexitySelectionTool must be a 2D floating tensor",
+                id="1d_x",
+            ),
+            pytest.param(
+                torch.randn(4, 3),
+                True,
+                None,
+                "k must be an integer",
+                id="bool_k",
+            ),
+            pytest.param(
+                torch.randn(4, 3),
+                2,
+                torch.randn(2, 5),
+                "anchors must have the same feature dimension as x",
+                id="anchor_dim_mismatch",
+            ),
+            pytest.param(
+                torch.randn(4, 3),
+                0,
+                torch.randn(1, 3),
+                "Number of anchors .* cannot exceed budget k",
+                id="anchors_with_nonpositive_k",
+            ),
+        ],
+    )
+    def test_invalid_select_inputs_raise(self, x, k, anchors, match) -> None:
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=_make_kmeans_clustering(),
+            random_state=0,
+        )
+        with pytest.raises(ValueError, match=match):
+            tool.select(x, k=k, anchors=anchors)
+
+    @pytest.mark.parametrize(
+        ("k", "expected"),
+        [
+            pytest.param(0, [], id="k_zero"),
+            pytest.param(-3, [], id="k_negative"),
+            pytest.param(6, [0, 1, 2, 3, 4, 5], id="k_equals_len"),
+            pytest.param(10, [0, 1, 2, 3, 4, 5], id="k_greater_than_len"),
+        ],
+    )
+    def test_edge_k_bounds(self, k: int, expected: list[int]) -> None:
+        x = torch.randn(6, 4)
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=_make_kmeans_clustering(),
+            random_state=0,
+        )
+        assert tool.select(x, k=k) == expected
+
+    def test_default_n_clusters_and_clamping(self) -> None:
+        x = torch.randn(9, 3)
+        clustering = FixedClusteringTool(labels=[0, 0, 0, 1, 1, 1, 2, 2, 2])
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=clustering,
+            n_clusters=None,
+            random_state=0,
+        )
+        selected = tool.select(x, k=4)
+        assert clustering.last_n_clusters == 3
+        assert len(selected) == 4
+        assert len(set(selected)) == 4
+
+        clustering_clamped = FixedClusteringTool(labels=[0, 1, 2, 3])
+        tool_clamped = GoldClusterComplexitySelectionTool(
+            clustering_tool=clustering_clamped,
+            n_clusters=20,
+            random_state=0,
+        )
+        selected_clamped = tool_clamped.select(x[:4], k=2)
+        assert clustering_clamped.last_n_clusters == 4
+        assert len(selected_clamped) == 2
+
+    def test_single_cluster_empty_and_singleton_clusters(self) -> None:
+        x_single = torch.tensor(
+            [[0.0, 0.0], [0.5, 0.0], [2.0, 0.0], [4.0, 0.0]],
+            dtype=torch.float32,
+        )
+        tool_single = GoldClusterComplexitySelectionTool(
+            clustering_tool=_make_kmeans_clustering(),
+            n_clusters=1,
+            distance=DistanceType.EUCLIDEAN,
+            within_cluster="drop_prototypical",
+            random_state=0,
+        )
+        selected_single = tool_single.select(x_single, k=2)
+        assert len(selected_single) == 2
+        assert len(set(selected_single)) == 2
+
+        # Labels skip cluster 1 (empty) and cluster 0 is a singleton (d_intra = 0.0).
+        x_sparse = torch.tensor(
+            [
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [12.0, 0.0],
+                [14.0, 0.0],
+                [16.0, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+        clustering = FixedClusteringTool(labels=[0, 2, 2, 2, 2])
+        tool_sparse = GoldClusterComplexitySelectionTool(
+            clustering_tool=clustering,
+            n_clusters=3,
+            distance=DistanceType.EUCLIDEAN,
+            temperature=0.1,
+            random_state=0,
+        )
+        selected_sparse = tool_sparse.select(x_sparse, k=2)
+        assert len(selected_sparse) == 2
+        assert all(idx in {1, 2, 3, 4} for idx in selected_sparse)
+
+    @pytest.mark.parametrize(
+        "complexity",
+        ["intra_distance", "inter_and_intra"],
+        ids=["intra_distance", "inter_and_intra"],
+    )
+    def test_complexity_proportional_budgeting(
+        self,
+        complexity: Literal["intra_distance", "inter_and_intra"],
+    ) -> None:
+        tight_cluster = torch.tensor(
+            [[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [-0.01, 0.0], [0.0, -0.01]],
+            dtype=torch.float32,
+        )
+        spread_cluster = torch.tensor(
+            [[10.0, 0.0], [15.0, 0.0], [5.0, 0.0], [10.0, 5.0], [10.0, -5.0]],
+            dtype=torch.float32,
+        )
+        x = torch.cat([tight_cluster, spread_cluster], dim=0)
+        clustering = FixedClusteringTool(labels=[0] * 5 + [1] * 5)
+
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=clustering,
+            n_clusters=2,
+            complexity=complexity,
+            distance=DistanceType.EUCLIDEAN,
+            temperature=0.5,
+            random_state=0,
+        )
+        selected = tool.select(x, k=5)
+
+        tight_selected = [idx for idx in selected if idx < 5]
+        spread_selected = [idx for idx in selected if idx >= 5]
+        assert len(selected) == 5
+        assert len(set(selected)) == 5
+        assert len(spread_selected) > len(tight_selected)
+
+    def test_inter_and_intra_favors_isolated_cluster(self) -> None:
+        offsets = torch.tensor(
+            [[0.0, 0.0], [1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]],
+            dtype=torch.float32,
+        )
+        near_a = offsets + torch.tensor([0.0, 0.0])
+        near_b = offsets + torch.tensor([2.0, 0.0])
+        isolated = offsets + torch.tensor([30.0, 0.0])
+        x = torch.cat([near_a, near_b, isolated], dim=0)
+        labels = [0] * 5 + [1] * 5 + [2] * 5
+
+        tool_inter = GoldClusterComplexitySelectionTool(
+            clustering_tool=FixedClusteringTool(labels=labels),
+            n_clusters=3,
+            complexity="inter_and_intra",
+            distance=DistanceType.EUCLIDEAN,
+            temperature=1.0,
+            random_state=0,
+        )
+        selected_inter = tool_inter.select(x, k=6)
+        isolated_inter = [idx for idx in selected_inter if idx >= 10]
+        assert len(isolated_inter) > 2
+
+        tool_intra = GoldClusterComplexitySelectionTool(
+            clustering_tool=FixedClusteringTool(labels=labels),
+            n_clusters=3,
+            complexity="intra_distance",
+            distance=DistanceType.EUCLIDEAN,
+            temperature=1.0,
+            random_state=0,
+        )
+        selected_intra = tool_intra.select(x, k=6)
+        assert sum(idx < 5 for idx in selected_intra) == 2
+        assert sum(5 <= idx < 10 for idx in selected_intra) == 2
+        assert sum(idx >= 10 for idx in selected_intra) == 2
+
+    def test_capping_and_surplus_redistribution(self) -> None:
+        small_spread_cluster = torch.tensor(
+            [[0.0, 0.0], [20.0, 0.0]], dtype=torch.float32
+        )
+        medium_cluster = torch.tensor(
+            [[50.0, 0.0], [53.0, 0.0], [47.0, 0.0], [50.0, 3.0], [50.0, -3.0]],
+            dtype=torch.float32,
+        )
+        tight_cluster = torch.tensor(
+            [[100.0, 0.0], [100.01, 0.0], [99.99, 0.0], [100.0, 0.01], [100.0, -0.01]],
+            dtype=torch.float32,
+        )
+        x = torch.cat([small_spread_cluster, medium_cluster, tight_cluster], dim=0)
+        clustering = FixedClusteringTool(labels=[0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2])
+
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=clustering,
+            n_clusters=3,
+            complexity="intra_distance",
+            distance=DistanceType.EUCLIDEAN,
+            temperature=0.5,
+            random_state=0,
+        )
+        selected = tool.select(x, k=6)
+
+        c0_sel = [idx for idx in selected if idx < 2]
+        c1_sel = [idx for idx in selected if 2 <= idx < 7]
+        c2_sel = [idx for idx in selected if idx >= 7]
+
+        assert len(selected) == 6
+        assert len(set(selected)) == 6
+        assert len(c0_sel) == 2
+        assert len(c1_sel) > len(c2_sel)
+
+    def test_within_cluster_drop_prototypical(self) -> None:
+        x = torch.tensor(
+            [[0.0, 0.0], [0.1, 0.0], [-0.1, 0.0], [5.0, 0.0], [-4.0, 0.0]],
+            dtype=torch.float32,
+        )
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=_make_kmeans_clustering(),
+            n_clusters=1,
+            within_cluster="drop_prototypical",
+            distance=DistanceType.EUCLIDEAN,
+            random_state=0,
+        )
+        selected = tool.select(x, k=2)
+        assert set(selected) == {3, 4}
+
+    def test_within_cluster_random_reproducibility_and_state_replay(self) -> None:
+        torch.manual_seed(7)
+        x = torch.randn(24, 4)
+
+        tool1 = GoldClusterComplexitySelectionTool(
+            clustering_tool=_make_kmeans_clustering(random_state=42),
+            n_clusters=3,
+            within_cluster="random",
+            random_state=42,
+        )
+        tool2 = GoldClusterComplexitySelectionTool(
+            clustering_tool=_make_kmeans_clustering(random_state=42),
+            n_clusters=3,
+            within_cluster="random",
+            random_state=42,
+        )
+        snapshot = tool1.random_state
+        first = tool1.select(x, k=8)
+        second_tool = tool2.select(x, k=8)
+
+        assert len(first) == 8
+        assert len(set(first)) == 8
+        assert first == second_tool
+
+        tool1.update_random_state(snapshot)
+        replayed = tool1.select(x, k=8)
+        assert replayed == first
+
+    def test_within_cluster_kcenter(self) -> None:
+        x = torch.tensor(
+            [
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 0.0],
+                [3.0, 0.0],
+                [100.0, 0.0],
+                [101.0, 0.0],
+                [101.0, 0.0],
+                [103.0, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+        clustering = FixedClusteringTool(labels=[0, 0, 0, 0, 1, 1, 1, 1])
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=clustering,
+            n_clusters=2,
+            within_cluster="kcenter",
+            distance=DistanceType.EUCLIDEAN,
+            temperature=1.0,
+            random_state=0,
+        )
+        selected = tool.select(x, k=4)
+        assert len(selected) == 4
+        assert set(selected) == {0, 3, 4, 7}
+
+    @pytest.mark.parametrize(
+        ("anchors", "expected_c0_count", "expected_c1_count"),
+        [
+            pytest.param(
+                torch.tensor([[0.5, 0.0]], dtype=torch.float32),
+                2,
+                3,
+                id="positive_remaining_budget",
+            ),
+            pytest.param(
+                torch.tensor([[0.5, 0.0], [1.5, 0.0], [2.5, 0.0]], dtype=torch.float32),
+                0,
+                3,
+                id="zero_remaining_budget",
+            ),
+        ],
+    )
+    def test_selection_with_anchors_subtracts_cluster_budget(
+        self,
+        anchors: torch.Tensor,
+        expected_c0_count: int,
+        expected_c1_count: int,
+    ) -> None:
+        c0 = torch.tensor(
+            [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [4.0, 0.0]],
+            dtype=torch.float32,
+        )
+        c1 = torch.tensor(
+            [[20.0, 0.0], [21.0, 0.0], [22.0, 0.0], [23.0, 0.0], [24.0, 0.0]],
+            dtype=torch.float32,
+        )
+        x = torch.cat([c0, c1], dim=0)
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=FixedClusteringTool(labels=[0] * 5 + [1] * 5),
+            n_clusters=2,
+            within_cluster="kcenter",
+            distance=DistanceType.EUCLIDEAN,
+            temperature=1.0,
+            random_state=0,
+        )
+
+        selected = tool.select(x, k=6, anchors=anchors)
+
+        c0_sel = [idx for idx in selected if idx < 5]
+        c1_sel = [idx for idx in selected if idx >= 5]
+        assert len(c0_sel) == expected_c0_count
+        assert len(c1_sel) == expected_c1_count
+        assert len(set(selected)) == expected_c0_count + expected_c1_count
+
+    def test_selection_with_anchors_exceeding_cluster_budget_raises(self) -> None:
+        c0 = torch.tensor(
+            [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [4.0, 0.0]],
+            dtype=torch.float32,
+        )
+        c1 = torch.tensor(
+            [[20.0, 0.0], [21.0, 0.0], [22.0, 0.0], [23.0, 0.0], [24.0, 0.0]],
+            dtype=torch.float32,
+        )
+        x = torch.cat([c0, c1], dim=0)
+        anchors = torch.tensor(
+            [[0.5, 0.0], [1.5, 0.0], [2.5, 0.0], [3.5, 0.0]],
+            dtype=torch.float32,
+        )
+        tool = GoldClusterComplexitySelectionTool(
+            clustering_tool=FixedClusteringTool(labels=[0] * 5 + [1] * 5),
+            n_clusters=2,
+            within_cluster="kcenter",
+            distance=DistanceType.EUCLIDEAN,
+            temperature=1.0,
+            random_state=0,
+        )
+
+        with pytest.raises(ValueError, match="exceeds its allocated budget"):
+            tool.select(x, k=6, anchors=anchors)
+
+    def test_integration_with_gold_selector(self) -> None:
+        from goldener import GoldClusterComplexitySelectionTool as RootExportedTool
+
+        assert RootExportedTool is GoldClusterComplexitySelectionTool
+
+        pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+        try:
+            torch.manual_seed(0)
+            dataset = DummyDataset(
+                [{"vectorized": torch.randn(6), "idx": idx} for idx in range(25)]
+            )
+            tool = GoldClusterComplexitySelectionTool(
+                clustering_tool=_make_kmeans_clustering(random_state=0),
+                n_clusters=4,
+                random_state=0,
+            )
+            selector = GoldSelector(
+                table_path="unit_test.test_cluster_complexity_select",
+                selection_tool=tool,
+                batch_size=5,
+            )
+            table = selector.select_in_table(dataset, select_size=8, value="train")
+            selected = GoldSelector.get_selection_indices(table, value="train")
+            assert len(selected) == 8
+            assert selected <= set(range(25))
+        finally:
+            pxt.drop_dir("unit_test", force=True)
