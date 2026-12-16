@@ -4,6 +4,7 @@ import pixeltable as pxt
 import pytest
 import torch
 
+from goldener.analyze import GoldHardPredictionAnalysisTool, GoldPredictionAnalyzer
 from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
 from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
@@ -29,6 +30,7 @@ from goldener.weigh import GoldDensityWeigher
         GoldNoveltyScorer,
         GoldDensityWeigher,
         GoldLabelPredictor,
+        GoldPredictionAnalyzer,
     ],
     ids=lambda cls: cls.__name__,
 )
@@ -55,6 +57,8 @@ def _table_doer(cls):
         kwargs["selection_tool"] = GoldGreedyKCenterSelectionTool(device="cpu")
     elif cls is GoldLabelPredictor:
         kwargs["predictor"] = GoldKnnLabelPredictionTool()
+    elif cls is GoldPredictionAnalyzer:
+        kwargs["analyzer"] = GoldHardPredictionAnalysisTool()
     return partial(cls, **kwargs)
 
 
@@ -66,7 +70,14 @@ def test_defaults(make_doer):
     assert doer.drop_table is False
     assert doer.max_batches is None
     if isinstance(
-        doer, (GoldSelector, GoldDensityWeigher, GoldNoveltyScorer, GoldLabelPredictor)
+        doer,
+        (
+            GoldSelector,
+            GoldDensityWeigher,
+            GoldNoveltyScorer,
+            GoldLabelPredictor,
+            GoldPredictionAnalyzer,
+        ),
     ):
         assert doer.include_vectorized_in_table is False
     if isinstance(doer, GoldDoerWithTable):
@@ -223,6 +234,7 @@ _IDENTITY_IDX_VECTOR = (
         pytest.param(GoldVectorizer, id="GoldVectorizer"),
         pytest.param(GoldNoveltyScorer, id="GoldNoveltyScorer"),
         pytest.param(GoldDensityWeigher, id="GoldDensityWeigher"),
+        pytest.param(GoldPredictionAnalyzer, id="GoldPredictionAnalyzer"),
     ],
 )
 def test_rejects_idx_vector_label_on_each_table_doer(cls):
