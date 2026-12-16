@@ -41,7 +41,6 @@ from goldener.pxt_utils import (
     get_valid_table,
     make_batch_ready_for_table,
     validate_vector_column,
-    get_sample_row_from_idx,
 )
 from goldener.utils import validate_batched_tensor, validate_scalar
 
@@ -111,11 +110,20 @@ class PredictionAnalysis:
         cls,
         analyses: list[PredictionAnalysis],
     ) -> PredictionAnalysis:
-        """Create a PredictionAnalysis from a list of PredictionAnalysis.
+        """Combine prediction analyses in the same PredictionAnalysis.
 
         Args:
-            analyses: List of analysis of the vectors to group together.
+            analyses: Nonempty list of PredictionAnalysis with the same scoring mode.
+
+        Returns:
+            Analysis with statistics recomputed across all vectors.
+
+        Raises:
+            ValueError: If the list is empty, modes differ, or a probability
+                summary is present in only some chunks.
         """
+        if not analyses:
+            raise ValueError("analyses must not be empty.")
         mode = analyses[0].mode
         if any(chunk.mode != mode for chunk in analyses):
             raise ValueError("All analyses must have the same mode.")
@@ -131,6 +139,14 @@ class PredictionAnalysis:
             for chunk in analyses
             if chunk.max_non_target_probability is not None
         ]
+        if 0 < len(min_target_probabilities) < len(analyses):
+            raise ValueError(
+                "All analyses must consistently provide min_target_probability."
+            )
+        if 0 < len(max_non_target_probabilities) < len(analyses):
+            raise ValueError(
+                "All analyses must consistently provide max_non_target_probability."
+            )
         return cls.from_scores(
             vector_scores,
             mode=mode,
@@ -749,6 +765,8 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         minimal_schema: dict[str, Any] = self._MINIMAL_SCHEMA.copy()
         if self.label_key is not None:
             minimal_schema[self.label_key] = pxt.String
+        if self.cluster_key is not None:
+            minimal_schema[self.cluster_key] = pxt.Int
         if self.to_keep_schema is not None:
             minimal_schema |= self.to_keep_schema
 
@@ -772,37 +790,12 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 if_exists="error", **{self.analysis_key: pxt.Json}
             )
 
-        if (
-            self.include_vectorized_in_table
-            and self.vectorized_key not in analysis_table_cols
-        ):
-            idx_vectors = [
-                row["idx_vector"] for row in analyze_from.sample(1).collect()
-            ]
-            if not idx_vectors:
-                raise ValueError(
-                    f"Source table at {self.table_path} is empty, cannot sample vectorized data for schema inference."
-                )
-            sample = get_sample_row_from_idx(
-                analyze_from,
-                idx_key="idx_vector",
-                # make sure to take an existing vector
-                idx=idx_vectors[0],
-                collate_fn=self.collate_fn,
-                expected_keys=[self.vectorized_key],
-            )
-
-            vectorized_value = sample[self.vectorized_key].squeeze(0)
-            analysis_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        vectorized_value.shape, pxt.Float
-                    ]
-                }
-            )
-
         if self.include_vectorized_in_table:
-            validate_vector_column(analysis_table, self.vectorized_key)
+            validate_vector_column(analyze_from, self.vectorized_key)
+            source_schema = analyze_from.select().schema
+            for key in (self.vectorized_key, self.prediction_key, self.target_key):
+                if key is not None and key not in analysis_table_cols:
+                    analysis_table.add_column(**{key: source_schema[key]})  # type: ignore[arg-type]
 
         if analysis_table.count() > 0:
             to_analyze_indices = set(
@@ -914,26 +907,21 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 if col in analysis_table_cols:
                     continue
                 tensors = sample[col]
-                expected_dim = (
-                    1
-                    if col == self.prediction_key and self.analyzer.mode == "loss"
-                    else 2
-                )
+                is_target = col == self.target_key
+                is_loss = col == self.prediction_key and self.analyzer.mode == "loss"
+                scalar = is_loss or (col != self.vectorized_key and tensors.ndim == 1)
                 validate_batched_tensor(
                     tensors,
-                    expected_dim,
+                    1 if scalar else 2,
                     None,
-                    self.__class__.__name__,
-                    kind="floating",
+                    col,
+                    kind="integer" if is_target else "floating",
                 )
-                tensor_value = tensors[0]
-                analysis_table.add_column(
-                    **{
-                        col: pxt.Array[  # type: ignore[misc]
-                            tuple(tensor_value.shape), pxt.Float
-                        ]
-                    }
+                dtype = pxt.Int if is_target else pxt.Float
+                column_type = (
+                    dtype if scalar else pxt.Array[tuple(tensors.shape[1:]), dtype]  # type: ignore[misc]
                 )
+                analysis_table.add_columns({col: column_type})
 
         if self.analysis_key not in analysis_table_cols:
             analysis_table.add_column(
@@ -941,9 +929,10 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             )
 
         validate_vector_column(analysis_table, self.vectorized_key)
-        validate_vector_column(analysis_table, self.prediction_key)
-        if self.target_key is not None:
-            validate_vector_column(analysis_table, self.target_key)
+        schema = analysis_table.select().schema
+        for key in (self.prediction_key, self.target_key):
+            if key is not None and isinstance(schema[key], ArrayType):
+                validate_vector_column(analysis_table, key)
 
         self._add_rows_to_analysis_table_from_dataset(
             analyze_from=analyze_from,
@@ -997,26 +986,25 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         ):
             if self.max_batches is not None and batch_idx >= self.max_batches:
                 break
+            vectors = batch[self.vectorized_key]
+            predictions = batch[self.prediction_key]
             validate_batched_tensor(
-                batch[self.vectorized_key],
-                2 if self.analyzer.mode == "probability" else 1,
-                None,
-                self.__class__.__name__,
-                kind="floating",
+                vectors, 2, None, self.vectorized_key, kind="floating"
             )
             validate_batched_tensor(
-                batch[self.prediction_key],
-                2,
-                None,
-                self.__class__.__name__,
+                predictions,
+                1 if self.analyzer.mode == "loss" or predictions.ndim == 1 else 2,
+                len(vectors),
+                self.prediction_key,
                 kind="floating",
             )
             if self.target_key is not None and self.target_key in batch:
+                targets = batch[self.target_key]
                 validate_batched_tensor(
-                    batch[self.target_key],
-                    2,
-                    None,
-                    self.__class__.__name__,
+                    targets,
+                    1 if targets.ndim == 1 else 2,
+                    len(vectors),
+                    self.target_key,
                     kind="integer",
                 )
 
@@ -1183,7 +1171,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
 
             pending_ids = {
                 int(row["idx_vector"])
-                for row in label_pool.select(analysis_table.idx_vector)
+                for row in analysis_table.select(analysis_table.idx_vector)
                 .where(pending_filter)
                 .collect()
             }
@@ -1220,7 +1208,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         label_scope = ""
         if label is not None:
             assert self.label_key is not None
-            label_col = get_expr_from_column_name(analyze_from, self.label_key)
+            label_col = get_expr_from_column_name(analysis_table, self.label_key)
             label_filter = label_col == label
             pending_filter = label_filter
             label_scope = f" for label '{label}'"
@@ -1228,7 +1216,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         cluster_scope = ""
         if cluster is not None:
             assert self.cluster_key is not None
-            cluster_col = get_expr_from_column_name(analyze_from, self.cluster_key)
+            cluster_col = get_expr_from_column_name(analysis_table, self.cluster_key)
             cluster_filter = cluster_col == cluster
             pending_filter = (
                 cluster_filter
@@ -1238,16 +1226,16 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             cluster_scope = f" for cluster {cluster}"
 
         analysis_pool = (
-            analyze_from.where(pending_filter)
+            analysis_table.where(pending_filter)
             if pending_filter is not None
-            else analyze_from
+            else analysis_table
         )
 
         # run the analysis per chunk for all clusters of this label
         sample_per_vector_idx = {
             int(row["idx_vector"]): int(row["idx"])
             for row in analysis_pool.select(
-                analyze_from.idx_vector, analyze_from.idx
+                analysis_table.idx_vector, analysis_table.idx
             ).collect()
         }
         chunk_assignment = get_random_chunk_assignment(
@@ -1401,7 +1389,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             analysis: dict[str, torch.Tensor | PredictionAnalysis],
         ) -> float:
             """closure to get the value to sort or threshold by from the analysis dictionary"""
-            prediction_analysis = analysis[analysis_key]
+            prediction_analysis = analysis["analysis"]
             assert isinstance(prediction_analysis, PredictionAnalysis)
             if sort_by == "score":
                 return prediction_analysis.score
