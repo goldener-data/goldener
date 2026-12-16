@@ -505,8 +505,7 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
         """Return the module score for every query row.
 
         Args:
-            x: Finite floating reference tensor `(num_vectors, feature_dim)`.
-                Only validated.
+            x: Reference tensor. Not used.
             batch: Finite floating query tensor `(batch_size, feature_dim)`.
             sample_idx: Optional sample id per reference row. Not used.
             batch_sample_idx: Optional sample id per query row. Not used.
@@ -519,10 +518,7 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
                 nonnegative finite floating score per row.
         """
         name = self.__class__.__name__
-        validate_batched_tensor(x, 2, None, name, kind="floating")
         validate_batched_tensor(batch, 2, None, f"{name} batch", kind="floating")
-        if batch.shape[1] != x.shape[1]:
-            raise ValueError("batch must have the same feature width as x.")
 
         with torch.no_grad():
             scores = self.module(batch.to(self.device))
