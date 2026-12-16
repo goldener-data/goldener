@@ -61,6 +61,7 @@ from goldener.reduce import (
     GoldTorchModuleReductionTool,
 )
 from goldener.select import (
+    GoldClusterComplexitySelectionTool,
     GoldSelectionTool,
     GoldSelector,
     GoldGreedyClosestPointSelectionTool,
@@ -108,6 +109,7 @@ __all__ = (
     "GoldReductionToolWithFit",
     "GoldSKLearnReductionTool",
     "GoldTorchModuleReductionTool",
+    "GoldClusterComplexitySelectionTool",
     "GoldSelectionTool",
     "GoldSelector",
     "GoldGreedyClosestPointSelectionTool",
