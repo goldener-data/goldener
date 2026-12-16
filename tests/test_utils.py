@@ -813,6 +813,13 @@ class TestGetSamplingCountFromRatios:
 
         assert counts == {"a": 6, "b": 5, "c": 0}
 
+    def test_tie_breaking_prioritizes_highest_ratio(self) -> None:
+        ratios = {"low": 0.2, "high": 0.5, "mid": 0.3}
+
+        counts = get_sampling_count_from_ratios(ratios, sampling_size=1)
+
+        assert counts == {"low": 0, "mid": 0, "high": 1}
+
     def test_with_force_non_zero(self) -> None:
         ratios = {"a": 0.5, "b": 0.4, "c": 0.1}
         sampling_size = 5

@@ -1,7 +1,12 @@
 import torch
 import pytest
 
-from goldener.distance import DistanceType, cosine_distance
+from goldener.distance import (
+    DistanceType,
+    compute_cluster_centroids_and_intra_distances,
+    compute_nearest_neighbor_distances,
+    cosine_distance,
+)
 
 
 class TestCosineDistance:
@@ -75,3 +80,39 @@ class TestDistanceType:
 
         assert distances.shape == (4, 6)
         torch.testing.assert_close(distances, reference(queries, references))
+
+
+class TestClusterDistanceHelpers:
+    def test_compute_nearest_neighbor_distances(self) -> None:
+        single = torch.tensor([[1.0, 2.0]])
+        torch.testing.assert_close(
+            compute_nearest_neighbor_distances(
+                single, DistanceType.EUCLIDEAN.distance_function
+            ),
+            torch.tensor([0.0]),
+        )
+
+        points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [10.0, 0.0]])
+        nearest = compute_nearest_neighbor_distances(
+            points, DistanceType.EUCLIDEAN.distance_function
+        )
+        torch.testing.assert_close(nearest, torch.tensor([1.0, 1.0, 9.0]))
+
+    def test_compute_cluster_centroids_and_intra_distances(self) -> None:
+        x = torch.tensor(
+            [[0.0, 0.0], [10.0, 0.0], [14.0, 0.0]],
+            dtype=torch.float32,
+        )
+        clusters = torch.tensor([0, 2, 2], dtype=torch.long)
+
+        indices_list, centroids, dists_list, d_intra = (
+            compute_cluster_centroids_and_intra_distances(
+                x, clusters, DistanceType.EUCLIDEAN.distance_function
+            )
+        )
+
+        assert [idx.tolist() for idx in indices_list] == [[0], [1, 2]]
+        torch.testing.assert_close(centroids, torch.tensor([[0.0, 0.0], [12.0, 0.0]]))
+        torch.testing.assert_close(dists_list[0], torch.tensor([0.0]))
+        torch.testing.assert_close(dists_list[1], torch.tensor([2.0, 2.0]))
+        torch.testing.assert_close(d_intra, torch.tensor([0.0, 2.0]))
