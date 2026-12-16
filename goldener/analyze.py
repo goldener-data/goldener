@@ -1105,10 +1105,10 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         labels: list[str | None]
         if self.label_key is not None:
             label_col = get_expr_from_column_name(analysis_table, self.label_key)
-            labels = sorted(
+            labels = [
                 row[self.label_key]
                 for row in analysis_table.select(label_col).distinct().collect()
-            )
+            ]
         else:
             labels = [None]
 
@@ -1357,6 +1357,10 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 If False, return the top k analyses with the lowest values of the specified
                 metric. Ignored if k is None.
         """
+        validate_scalar(
+            k, "k", kind="integer", require_nonnegative=True, allow_none=True
+        )
+        validate_scalar(threshold, "threshold", kind="real", allow_none=True)
 
         analysis_col = get_expr_from_column_name(analysed, analysis_key)
         filter = analysis_col != None  # noqa: E711
