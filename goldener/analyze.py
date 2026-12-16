@@ -58,11 +58,11 @@ class PredictionAnalysis:
         variance: The population variance of vector severity.
         min_score: The lowest vector severity.
         max_score: The highest vector severity.
-        mode: Optional name of the scoring mode used by the tool.
-        min_target_probability: Optional per-vector minimum target probability
-            (legacy field name). Missing target classes are represented by NaN.
-        max_non_target_probability: Optional per-vector maximum non-target probability
-            (legacy field name). Missing non-target classes are represented by NaN.
+        mode: Name of the scoring mode used by the tool.
+        min_target_probability: Optional per-vector minimum target probability.
+            Missing target classes are represented by NaN.
+        max_non_target_probability: Optional per-vector maximum non-target probability.
+        Missing non-target classes are represented by NaN.
     """
 
     score: float
@@ -71,7 +71,7 @@ class PredictionAnalysis:
     variance: float
     min_score: float
     max_score: float
-    mode: str | None = None
+    mode: str
     min_target_probability: torch.Tensor | None = None
     max_non_target_probability: torch.Tensor | None = None
 
@@ -79,7 +79,7 @@ class PredictionAnalysis:
     def from_scores(
         cls,
         scores: torch.Tensor,
-        mode: str | None = None,
+        mode: str,
         min_target_probability: torch.Tensor | None = None,
         max_non_target_probability: torch.Tensor | None = None,
     ) -> PredictionAnalysis:
@@ -87,7 +87,7 @@ class PredictionAnalysis:
 
         Args:
             scores: One severity score per vector.
-            mode: Optional name of the scoring mode used by the tool.
+            mode: Name of the scoring mode used by the tool.
             min_target_probability: Optional per-vector minimum target probability.
                 Missing target classes are represented by NaN.
             max_non_target_probability: Optional per-vector maximum non-target probability.
@@ -124,6 +124,7 @@ class PredictionAnalysis:
         """
         if not analyses:
             raise ValueError("analyses must not be empty.")
+
         mode = analyses[0].mode
         if any(chunk.mode != mode for chunk in analyses):
             raise ValueError("All analyses must have the same mode.")
@@ -134,19 +135,21 @@ class PredictionAnalysis:
             for chunk in analyses
             if chunk.min_target_probability is not None
         ]
+        if 0 < len(min_target_probabilities) < len(analyses):
+            raise ValueError(
+                "All analyses must consistently provide min_target_probability."
+            )
+
         max_non_target_probabilities = [
             chunk.max_non_target_probability
             for chunk in analyses
             if chunk.max_non_target_probability is not None
         ]
-        if 0 < len(min_target_probabilities) < len(analyses):
-            raise ValueError(
-                "All analyses must consistently provide min_target_probability."
-            )
         if 0 < len(max_non_target_probabilities) < len(analyses):
             raise ValueError(
                 "All analyses must consistently provide max_non_target_probability."
             )
+
         return cls.from_scores(
             vector_scores,
             mode=mode,
@@ -159,7 +162,7 @@ class PredictionAnalysis:
         )
 
     def to_dict(self) -> dict:
-        """Serialize the analysis to a dictionary."""
+        """Serialize the analysis as a dictionary."""
         return {
             "score": self.score,
             "n_vectors": self.n_vectors,
@@ -190,7 +193,7 @@ class PredictionAnalysis:
             variance=data["variance"],
             min_score=data["min_score"],
             max_score=data["max_score"],
-            mode=data.get("mode"),
+            mode=data["mode"],
             min_target_probability=torch.tensor(data["min_target_probability"])
             if data.get("min_target_probability") is not None
             else None,
@@ -249,8 +252,7 @@ class GoldPredictionAnalysisTool(ABC):
             preds: Predictions with one row per input vector.
             target: Optional targets with one row per input vector.
 
-        Returns:
-            A group score, one score per vector in input order, and summary tensors.
+        Returns: A Prediction analysis of the group.
         """
 
 
@@ -261,10 +263,10 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
 
     Probability mode uses one minus the minimum target probability plus the
     maximum non-target probability, divided by two. Set `include_non_target` to
-    False to score only missing target confidence, using one minus the minimum
+    False to score only target confidence, using one minus the minimum
     target probability.
 
-    With no non-target classes it uses one minus the minimum target probability.
+    With no target provided, it uses one minus the minimum target probability.
 
     All-zero target rows use `max(p)` when non-targets are included, otherwise
     zero. When targets are omitted entirely, severity instead measures uncertainty
@@ -296,7 +298,7 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
                 of `include_non_target`. Ignored in loss mode.
 
         Returns:
-            A Prediction analysis of the inputs
+            A Prediction analysis of the group.
 
         Raises:
             ValueError: If tensor shapes, values, probabilities, or targets are invalid.
@@ -310,11 +312,10 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
             kind="floating",
         )
 
-        min_target = max_non_target = None
         if self.mode == "loss":
             if preds.ndim != 1:
                 raise ValueError("preds must be a 1D tensor of scalar losses.")
-            scores = preds
+            scores, min_target, max_non_target = preds, None, None
         else:
             scores, min_target, max_non_target = self._severity_from_probability(
                 preds, target
@@ -332,7 +333,7 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
         equal to one identify target classes; zeros identify non-target classes.
         Let ``p_target`` be the minimum probability among target classes and
         ``p_non_target`` the maximum among non-target classes. Scores are computed
-        independently for each row when ``include_non_target=True``:
+        independently for each row. When ``include_non_target=True``:
 
         - With both kinds of class: ``(1 - p_target + p_non_target) / 2``.
         - With only target classes: ``1 - p_target``.
@@ -344,9 +345,6 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
         still uses ``1 - max(preds)`` regardless of this option. Class extrema
         are returned even when non-target probabilities are excluded from scores.
 
-        With non-targets included, all-zero targets penalize confident predictions,
-        whereas omitted targets measure uncertainty. The mixed-target formula
-        uses class extrema, rather than averaging errors over classes.
         Probabilities need not sum to one. Scores lie in ``[0, 1]`` for valid inputs.
 
         Args:
@@ -426,33 +424,30 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
 
 
 class GoldPredictionAnalyzer(GoldDoerWithTable):
-    """Persist prediction analysis for groups of vectorized samples.
+    """Make prediction analysis for groups of vectorized samples.
 
     The GoldPredictionAnalyzer processes a dataset or PixelTable table using a
-    shared prediction analysis tool or one tool per label. Results are stored in
-    a local PixelTable table specified by `table_path`. Repeated calls reuse
-    completed groups. Each label is analyzed independently, with one tool call
-    per chunk and cluster within that label.
+    shared prediction analysis tool. Results are stored in a local PixelTable table specified
+    by `table_path`. Repeated calls reuse completed groups. Each label is analyzed independently,
+    with one tool call per chunk and cluster within that label.
 
-    Analysis runs sequentially in a single process. Distributed processing is
+    The analysis runs sequentially in a single process. Distributed processing is
     not implemented. The table is created or validated automatically and links
     each result to its sample (`idx`) and vector (`idx_vector`). Dataset tensors
-    are stored as NumPy arrays, converting bfloat16 to float32.
+    are stored as NumPy arrays.
 
     Attributes:
         table_path: Path to the PixelTable table where analysis results will be stored locally.
         analyzer: Tool to analyze prediction.
-        label_key: Optional column used to group vectors by label. Defaults to None.
+        analysis_key: Column name for analysis results. Defaults to "analysis".
         vectorized_key: Key containing vectorized data for analysis. Defaults to "vectorized".
         prediction_key: Key containing losses or class probabilities. Defaults to "performance".
         target_key: Optional column containing class targets. Defaults to None.
-        cluster_key: Column containing integer cluster IDs. Defaults to "cluster".
-            None pools rows within each chunk and label.
-        analysis_key: Column name for analysis results. Defaults to "analysis".
+        cluster_key: Optional column containing integer cluster IDs. Defaults to "cluster".
+        label_key: Optional column used to group vectors by label. Defaults to None.
         include_vectorized_in_table: Whether to copy vectors, predictions, and targets from Table inputs.
             Defaults to False. Dataset inputs always retain vectors.
-        chunk: Positive integer maximum number of source Table rows read together
-            during staging. Defaults to None, which uses `batch_size`.
+        chunk: Positive integer maximum number of source Table rows compute together. Defaults to None, which uses `batch_size`.
         distribute: Whether to use distributed processing. Only False is supported. Defaults to False.
         collate_fn: Optional collate function for the DataLoader. If None,
             `collate_keeping_sequences_as_sequences` is used.
@@ -479,11 +474,12 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         self,
         table_path: str,
         analyzer: GoldPredictionAnalysisTool,
-        cluster_key: str | None = "cluster",
+        analysis_key: str = "analysis",
         vectorized_key: str = "vectorized",
         prediction_key: str = "performance",
-        analysis_key: str = "analysis",
+        target_key: str | None = None,
         label_key: str | None = None,
+        cluster_key: str | None = "cluster",
         to_keep_schema: dict[str, type] | None = None,
         min_pxt_insert_size: int = 100,
         chunk: int | None = None,
@@ -493,7 +489,6 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         allow_existing: bool = True,
         distribute: bool = False,
         max_batches: int | None = None,
-        target_key: str | None = None,
         drop_table: bool = False,
         include_vectorized_in_table: bool = False,
         random_state: int | None = None,
@@ -501,34 +496,31 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         """Initialize the GoldPredictionAnalyzer.
 
         Args:
-            table_path: Path to store the PixelTable table.
-            analyzer:  tool to analyze prediction.
-            cluster_key: Integer cluster column, or None to pool by label and chunk.
-            vectorized_key: Input vector column/key. Table input also requires `idx`
-                and `idx_vector`. Dataset input preserves them when present, otherwise
-                row positions supply `idx_vector` and then `idx`.
-            prediction_key: Input column containing a scalar loss or class probabilities.
-            analysis_key: Output column for analysis results.
-            label_key: Optional label column for grouping vectors.
-            to_keep_schema: Optional schema for additional columns to preserve.
-            min_pxt_insert_size: Positive integer minimum number of source rows to
-                accumulate before inserting into PixelTable. Defaults to 100.
-            chunk: Positive integer maximum number of source Table rows read together
-                during computation. Defaults to None.
-            collate_fn: Optional collate function for the DataLoader.
-                If None, `collate_keeping_sequences_as_sequences` is used.
-            batch_size: Positive integer batch size used for dataset ingestion. Defaults to 1.
-            num_workers: Nonnegative integer number of workers for the PyTorch DataLoader.
-                Defaults to 0.
+            table_path: Path to the PixelTable table where analysis results will be stored locally.
+            analyzer: Tool to analyze prediction.
+            analysis_key: Column name for analysis results. Defaults to "analysis".
+            vectorized_key: Key containing vectorized data for analysis. Defaults to "vectorized".
+            prediction_key: Key containing losses or class probabilities. Defaults to "performance".
+            target_key: Optional column containing class targets. Defaults to None.
+            cluster_key: Optional column containing integer cluster IDs. Defaults to "cluster".
+            label_key: Optional column used to group vectors by label. Defaults to None.
+            include_vectorized_in_table: Whether to copy vectors, predictions, and targets from Table inputs.
+                Defaults to False. Dataset inputs always retain vectors.
+            chunk: Positive integer maximum number of source Table rows compute together. Defaults to None, which uses `batch_size`.
+            distribute: Whether to use distributed processing. Only False is supported. Defaults to False.
+            collate_fn: Optional collate function for the DataLoader. If None,
+                `collate_keeping_sequences_as_sequences` is used.
+            to_keep_schema: Optional dictionary defining additional columns to keep from
+                the source dataset/table. Values are PixelTable types.
+            min_pxt_insert_size: Minimum number of source rows to accumulate before inserting into PixelTable.
+                Defaults to 100.
+            batch_size: Batch size used for dataset ingestion. Defaults to 1.
+            num_workers: Number of workers for the PyTorch DataLoader. Defaults to 0.
             allow_existing: Whether to allow using an existing table. Defaults to True.
-            distribute: Whether to use distributed analysis. Only False is supported. Defaults to False.
-            max_batches: Positive limit on input batches examined while staging.
-                Defaults to None for the complete input.
-            include_vectorized_in_table: Copy Table vectors, predictions and targets into the analysis table.
-                Defaults to False. Dataset vectors, predictions and targets are always stored.
-            target_key: Optional numeric class target column.
-            drop_table: Whether to drop the table after dataset creation when using
-                `analyze_in_dataset`. Defaults to False.
+            drop_table: Whether to drop the analysis table after creating the dataset when
+                using `analyze_in_dataset`. Defaults to False.
+            max_batches: Positive limit on input batches examined during staging.
+                Defaults to None for all batches. All staged groups are analyzed.
             random_state: Optional integer seed for reproducible chunk assignment. Defaults to None.
 
         Raises:
@@ -626,10 +618,10 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         self._distribute = False
 
     def analyze_in_table(self, to_analyse: Dataset | Table) -> Table:
-        """Analyze predictions and store results in a PixelTable table.
+        """Analyze predictions and store results in a Pixeltable table.
 
         The analysis tool processes each group of already vectorized representations
-        and stores results in the table specified by `table_path`. For table inputs, `chunk` sets the staging batch size.
+        and stores results in the table specified by `table_path`.
 
         This method is idempotent: Repeated calls reuse completed groups. Inputs,
         tool state, and analysis settings must remain unchanged when resuming.
@@ -643,12 +635,11 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
                 `prediction_key`. Collation must produce vectors shaped
                 `(batch_size, feature_dim)` and predictions with one row per vector.
                 Missing `idx_vector` values default to row positions, and missing
-                `idx` values default to vector IDs. Table inputs require both ID
-                columns. Vector IDs must be unique. Both inputs require configured
-                cluster, label, scope, target, and retained columns.
+                `idx` values default to vector IDs. Both inputs require configured
+                cluster, label, scope, target, and retained columns when specified.
 
         Returns:
-            A PixelTable Table containing results in `analysis_key`, sample
+            A Pixeltable Table containing results in `analysis_key`, sample
             indices in `idx`, vector indices in `idx_vector`, and staged columns.
             Table vectors are omitted unless `include_vectorized_in_table` is True.
             Unprocessed vectors have null analysis values.
@@ -674,7 +665,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
     def analyze_in_dataset(self, to_analyse: Dataset | Table) -> GoldPxtTorchDataset:
         """Analyze predictions and return a GoldPxtTorchDataset.
 
-        The analysis tool processes each cluster group of already vectorized representations
+        The analysis tool processes each group of already vectorized representations
         and stores results in the table specified by `table_path`.
 
         This method calls `analyze_in_table` to populate or resume the analysis
@@ -1081,7 +1072,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             analysis_table.insert(ready_to_insert)
 
     def _distributed_analyze(self, analysis_table: Table, to_analyse: Table) -> None:
-        """Reject distributed analysis.
+        """Run distributed analysis.
 
         Args:
             analysis_table: The table in which to store prediction analysis.
@@ -1355,7 +1346,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
             k: The number of top analyses to return. If None, all analyses are returned.
             best: If True, return the top k analyses with the highest values of the specified metric.
                 If False, return the top k analyses with the lowest values of the specified
-                metric. Ignored if k is None.
+                metric. This is also used to define the order of elements.
         """
         validate_scalar(
             k, "k", kind="integer", require_nonnegative=True, allow_none=True
