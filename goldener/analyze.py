@@ -62,7 +62,7 @@ class PredictionAnalysis:
         min_target_probability: Optional per-vector minimum target probability.
             Missing target classes are represented by NaN.
         max_non_target_probability: Optional per-vector maximum non-target probability.
-        Missing non-target classes are represented by NaN.
+            Missing non-target classes are represented by NaN.
     """
 
     score: float
@@ -266,7 +266,7 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
     False to score only target confidence, using one minus the minimum
     target probability.
 
-    With no target provided, it uses one minus the minimum target probability.
+    With no target provided, it uses one minus the maximum probability.
 
     All-zero target rows use `max(p)` when non-targets are included, otherwise
     zero. When targets are omitted entirely, severity instead measures uncertainty
@@ -447,7 +447,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
         label_key: Optional column used to group vectors by label. Defaults to None.
         include_vectorized_in_table: Whether to copy vectors, predictions, and targets from Table inputs.
             Defaults to False. Dataset inputs always retain vectors.
-        chunk: Positive integer maximum number of source Table rows compute together. Defaults to None, which uses `batch_size`.
+        chunk: Positive integer maximum number of source Table rows analyzed together. Defaults to None, which uses `batch_size`.
         distribute: Whether to use distributed processing. Only False is supported. Defaults to False.
         collate_fn: Optional collate function for the DataLoader. If None,
             `collate_keeping_sequences_as_sequences` is used.
