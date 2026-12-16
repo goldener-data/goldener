@@ -61,6 +61,7 @@ from goldener.reduce import (
     GoldTorchModuleReductionTool,
 )
 from goldener.select import (
+    ClusterComplexityType,
     GoldClusterComplexitySelectionTool,
     GoldSelectionTool,
     GoldSelector,
@@ -68,6 +69,7 @@ from goldener.select import (
     GoldGreedyFarthestPointSelectionTool,
     GoldGreedyKCenterSelectionTool,
     GoldGreedyKernelPointsSelectionTool,
+    WithinClusterSelectionStrategy,
 )
 from goldener.split import GoldSet, GoldSplitter
 from goldener.torch_utils import ResetableTorchIterableDataset
@@ -109,7 +111,9 @@ __all__ = (
     "GoldReductionToolWithFit",
     "GoldSKLearnReductionTool",
     "GoldTorchModuleReductionTool",
+    "ClusterComplexityType",
     "GoldClusterComplexitySelectionTool",
+    "WithinClusterSelectionStrategy",
     "GoldSelectionTool",
     "GoldSelector",
     "GoldGreedyClosestPointSelectionTool",
