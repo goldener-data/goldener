@@ -745,7 +745,7 @@ class GoldSelector(GoldDoerWithTable):
         distribute: Whether to use distributed processing for selection and table population. Not implemented yet. Default is False.
         drop_table: Whether to drop the selection table after creating the dataset with selection results. It is only applied
             when using `select_in_dataset`. Default is False.
-        max_batches: Positive integer maximum number of batches to process. Useful for testing on a small subset of the dataset.
+        max_batches: Positive integer or None. Maximum number of batches to process. Useful for testing on a small subset of the dataset.
         random_state: Optional random state for reproducibility during chunk assignment. Default is None.
     """
 
@@ -800,7 +800,7 @@ class GoldSelector(GoldDoerWithTable):
             allow_existing: Whether to allow using an existing table. Defaults to True.
             distribute: Whether to use distributed selection. Not implemented yet. Defaults to False.
             drop_table: Whether to drop the table after dataset creation. Defaults to False.
-            max_batches: Positive integer maximum number of batches to process.
+            max_batches: Positive integer or None. Maximum number of batches to process.
             random_state: Optional random state for reproducibility during chunk assignment. Default is None.
 
         Raises:

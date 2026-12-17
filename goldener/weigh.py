@@ -595,7 +595,7 @@ class GoldDensityWeigher(GoldDoerWithTable):
         distribute: Whether to use distributed processing for weighing and table population. Not implemented yet. Default is False.
         drop_table: Whether to drop the weighing table after creating the dataset with weighing results. It is only applied
             when using `weigh_in_dataset`. Default is False.
-        max_batches: Positive integer maximum number of batches to process. Useful for testing on a small subset of the dataset.
+        max_batches: Positive integer or None. Maximum number of batches to process. Useful for testing on a small subset of the dataset.
         random_state: Seed for chunk assignment. None uses seed 0 for reproducible restarts.
     """
 
@@ -654,7 +654,7 @@ class GoldDensityWeigher(GoldDoerWithTable):
             distribute: Whether to use distributed weighing. Not implemented yet. Defaults to False.
             drop_table: Whether to drop the table after dataset creation when using
                 `weigh_in_dataset`. Defaults to False.
-            max_batches: Positive integer maximum number of batches to process. If None, all batches are ingested.
+            max_batches: Positive integer or None. Maximum number of batches to process. If None, all batches are ingested.
             random_state: Seed for chunk assignment. None uses seed 0 for reproducible restarts.
                 The seed is reused for each new chunk assignment.
             exclude_same_sample: Whether to pass each vector's sample `idx` into

@@ -37,17 +37,31 @@ class GoldDoer:
         Raises:
             ValueError: If `max_batches` is not a positive integer or None.
         """
+        self.allow_existing = allow_existing
+        self.drop_table = drop_table
+        self.max_batches = max_batches
+
+    @property
+    def max_batches(self) -> int | None:
+        """Get the maximum number of batches to process."""
+        return self._max_batches
+
+    @max_batches.setter
+    def max_batches(self, value: int | None) -> None:
+        """Set the maximum number of batches to process.
+
+        Raises:
+            ValueError: If `value` is not a positive integer or None.
+        """
         validate_scalar(
-            max_batches,
+            value,
             "max_batches",
             kind="integer",
             require_nonnegative=True,
             allow_zero=False,
             allow_none=True,
         )
-        self.allow_existing = allow_existing
-        self.drop_table = drop_table
-        self.max_batches = max_batches
+        self._max_batches = value
 
 
 class GoldDoerWithTable(GoldDoer):
@@ -71,17 +85,21 @@ class GoldDoerWithTable(GoldDoer):
         collate_fn: Function to collate dataset samples into batches. If None,
             `collate_keeping_sequences_as_sequences` is used.
         to_keep_schema: Optional schema for additional columns to preserve.
-        min_pxt_insert_size: Minimum number of rows to accumulate before inserting
-            into PixelTable. Defaults to 100.
-        batch_size: Batch size used when iterating over the data. Defaults to 1.
-        num_workers: Number of workers for the PyTorch DataLoader. Defaults to 0.
+        min_pxt_insert_size: Positive integer minimum number of rows to accumulate
+            before inserting into PixelTable. Defaults to 100.
+        batch_size: Positive integer batch size used when iterating over the data.
+            Defaults to 1.
+        num_workers: Nonnegative integer number of workers for the PyTorch
+            DataLoader. Defaults to 0.
         label_key: Optional key for label stratification.
 
     Raises:
-        ValueError: If a customizable key uses a name in `_RESERVED_KEYS`
-            merged with the keys of `_MINIMAL_SCHEMA`, if customizable keys
-            share the same value, or if `to_keep_schema` defines one of those
-            names.
+        ValueError: If `max_batches` is not a positive integer or None, if
+            `min_pxt_insert_size` or `batch_size` is not a positive integer,
+            if `num_workers` is not a nonnegative integer, if a customizable
+            key uses a name in `_RESERVED_KEYS` merged with the keys of
+            `_MINIMAL_SCHEMA`, if customizable keys share the same value, or
+            if `to_keep_schema` defines one of those names.
 
     Note:
         This is the base class for features instantiating data orchestration that

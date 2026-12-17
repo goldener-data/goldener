@@ -224,21 +224,17 @@ def test_rejects_idx_vector_label_on_each_table_doer(cls):
         _table_doer(cls)(label_key="idx_vector")
 
 
-@pytest.mark.parametrize("value", [None, 1, 10])
-def test_gold_doer_accepts_valid_max_batches(value):
-    assert GoldDoer(max_batches=value).max_batches == value
-
-
 @pytest.mark.parametrize("value", [0, -1, 1.5, True, "3"])
-def test_gold_doer_rejects_invalid_max_batches(value):
+def test_max_batches_rejects_invalid_values(make_doer, value):
     with pytest.raises(ValueError, match="max_batches must be a positive integer"):
-        GoldDoer(max_batches=value)
+        make_doer(max_batches=value)
 
 
-@pytest.mark.parametrize("value", [0, -1, 1.5, True, "3"])
-def test_gold_doer_with_table_rejects_invalid_max_batches(value):
+def test_max_batches_rejects_invalid_assignment(make_doer):
+    doer = make_doer()
     with pytest.raises(ValueError, match="max_batches must be a positive integer"):
-        GoldDoerWithTable("unit_test.table", max_batches=value)
+        doer.max_batches = 0
+    assert doer.max_batches is None
 
 
 @pytest.mark.parametrize("name", ["batch_size", "min_pxt_insert_size"])

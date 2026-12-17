@@ -526,7 +526,7 @@ class GoldClusterizer(GoldDoerWithTable):
         distribute: Whether to use distributed processing for clustering and table population. Not implemented yet. Default is False.
         drop_table: Whether to drop the cluster table after creating the dataset with clustering results. It is only applied
             when using `cluster_in_dataset`. Default is False.
-        max_batches: Positive integer maximum number of batches to process. Useful for testing on a small subset of the dataset.
+        max_batches: Positive integer or None. Maximum number of batches to process. Useful for testing on a small subset of the dataset.
         random_state: Optional random state for reproducibility during chunk assignment.
         force_same_cluster: If True, all vectors from the same sample (same `idx`) are assigned
             to the same cluster. The assignment to a cluster depends on the last clusterized vector
@@ -586,7 +586,7 @@ class GoldClusterizer(GoldDoerWithTable):
             distribute: Whether to use distributed processing for clustering and table population. Not implemented yet. Default is False.
             drop_table: Whether to drop the cluster table after creating the dataset with clustering results. It is only applied
                 when using `cluster_in_dataset`. Default is False.
-            max_batches: Positive integer maximum number of batches to process. Useful for testing on a small subset of the dataset.
+            max_batches: Positive integer or None. Maximum number of batches to process. Useful for testing on a small subset of the dataset.
             random_state: Optional random state for reproducibility during chunk assignment.
             force_same_cluster: If True, all vectors from the same sample (same `idx`) are assigned
                 to the same cluster. The assignment to a cluster depends on the last clusterized vector
