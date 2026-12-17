@@ -717,25 +717,6 @@ class GoldZCoreSelectionTool(GoldSelectionTool):
         return scores.argsort(descending=True)[:k].cpu().tolist()
 
 
-def _intra_complexity(
-    d_intra: torch.Tensor,
-    centroids: torch.Tensor,
-) -> torch.Tensor:
-    """Return intra-cluster dispersion as the cluster complexity score."""
-    return d_intra
-
-
-def _inter_and_intra_complexity(
-    d_intra: torch.Tensor,
-    centroids: torch.Tensor,
-    distance_func: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-) -> torch.Tensor:
-    """Multiply intra-cluster dispersion by nearest-neighbor centroid distance."""
-    if len(centroids) <= 1:
-        return d_intra
-    return d_intra * compute_nearest_neighbor_distances(centroids, distance_func)
-
-
 class ClusterComplexityType(Enum):
     """Cluster complexity metrics for weighting per-cluster selection budgets.
 
@@ -748,49 +729,39 @@ class ClusterComplexityType(Enum):
     INTRA_DISTANCE = "intra_distance"
     INTER_AND_INTRA = "inter_and_intra"
 
+    @staticmethod
+    def _intra_complexity(
+        d_intra: torch.Tensor,
+        centroids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return intra-cluster dispersion as the cluster complexity score."""
+        return d_intra
+
+    @staticmethod
+    def _inter_and_intra_complexity(
+        d_intra: torch.Tensor,
+        centroids: torch.Tensor,
+        distance_func: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Multiply intra-cluster dispersion by nearest-neighbor centroid distance."""
+        if len(centroids) <= 1:
+            return d_intra
+        return d_intra * compute_nearest_neighbor_distances(centroids, distance_func)
+
     def build_complexity_function(
         self,
         distance_func: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Build the complexity scoring callable bound to `distance_func`."""
         if self is ClusterComplexityType.INTRA_DISTANCE:
-            return _intra_complexity
+            return self._intra_complexity
         elif self is ClusterComplexityType.INTER_AND_INTRA:
-            return partial(_inter_and_intra_complexity, distance_func=distance_func)
+            return partial(
+                self._inter_and_intra_complexity,
+                distance_func=distance_func,
+            )
         else:
             assert_never(self)
-
-
-def _select_drop_prototypical(
-    cluster_x: torch.Tensor,
-    dists_to_centroid: torch.Tensor,
-    budget: int,
-    cluster_anchors: torch.Tensor | None,
-) -> list[int]:
-    """Keep the `budget` cluster members farthest from the cluster centroid."""
-    return torch.topk(dists_to_centroid, k=budget, largest=True).indices.tolist()
-
-
-def _select_random(
-    cluster_x: torch.Tensor,
-    dists_to_centroid: torch.Tensor,
-    budget: int,
-    cluster_anchors: torch.Tensor | None,
-    np_generator: np.random.Generator,
-) -> list[int]:
-    """Sample `budget` cluster members uniformly without replacement."""
-    return np_generator.choice(len(cluster_x), size=budget, replace=False).tolist()
-
-
-def _select_kcenter(
-    cluster_x: torch.Tensor,
-    dists_to_centroid: torch.Tensor,
-    budget: int,
-    cluster_anchors: torch.Tensor | None,
-    kcenter_tool: GoldGreedyKCenterSelectionTool,
-) -> list[int]:
-    """Select `budget` cluster members via greedy k-center, accounting for cluster anchors."""
-    return kcenter_tool.select(cluster_x, k=budget, anchors=cluster_anchors)
 
 
 class WithinClusterSelectionStrategy(Enum):
@@ -807,6 +778,38 @@ class WithinClusterSelectionStrategy(Enum):
     RANDOM = "random"
     KCENTER = "kcenter"
 
+    @staticmethod
+    def _select_drop_prototypical(
+        cluster_x: torch.Tensor,
+        dists_to_centroid: torch.Tensor,
+        budget: int,
+        cluster_anchors: torch.Tensor | None,
+    ) -> list[int]:
+        """Keep the `budget` cluster members farthest from the cluster centroid."""
+        return torch.topk(dists_to_centroid, k=budget, largest=True).indices.tolist()
+
+    @staticmethod
+    def _select_random(
+        cluster_x: torch.Tensor,
+        dists_to_centroid: torch.Tensor,
+        budget: int,
+        cluster_anchors: torch.Tensor | None,
+        np_generator: np.random.Generator,
+    ) -> list[int]:
+        """Sample `budget` cluster members uniformly without replacement."""
+        return np_generator.choice(len(cluster_x), size=budget, replace=False).tolist()
+
+    @staticmethod
+    def _select_kcenter(
+        cluster_x: torch.Tensor,
+        dists_to_centroid: torch.Tensor,
+        budget: int,
+        cluster_anchors: torch.Tensor | None,
+        kcenter_tool: GoldGreedyKCenterSelectionTool,
+    ) -> list[int]:
+        """Select `budget` cluster members via greedy k-center, accounting for cluster anchors."""
+        return kcenter_tool.select(cluster_x, k=budget, anchors=cluster_anchors)
+
     def build_selection_function(
         self,
         device: torch.device | str,
@@ -815,12 +818,12 @@ class WithinClusterSelectionStrategy(Enum):
     ) -> Callable[[torch.Tensor, torch.Tensor, int, torch.Tensor | None], list[int]]:
         """Build the within-cluster selection callable bound to the tool's configuration."""
         if self is WithinClusterSelectionStrategy.DROP_PROTOTYPICAL:
-            return _select_drop_prototypical
+            return self._select_drop_prototypical
         elif self is WithinClusterSelectionStrategy.RANDOM:
-            return partial(_select_random, np_generator=np_generator)
+            return partial(self._select_random, np_generator=np_generator)
         elif self is WithinClusterSelectionStrategy.KCENTER:
             return partial(
-                _select_kcenter,
+                self._select_kcenter,
                 kcenter_tool=GoldGreedyKCenterSelectionTool(
                     device=device,
                     distance=distance,
@@ -941,12 +944,12 @@ class GoldClusterComplexitySelectionTool(GoldSelectionTool):
 
         self.clustering_tool = clustering_tool
         self.n_clusters = n_clusters
-        self.complexity = complexity
-        self.complexity_func = complexity.build_complexity_function(self.distance_func)
-        self.within_cluster = within_cluster
         self.temperature = float(temperature)
         self.device = device
         self.np_generator = np.random.default_rng(seed=random_state)
+        self.complexity = complexity
+        self.complexity_func = complexity.build_complexity_function(self.distance_func)
+        self.within_cluster = within_cluster
         self.within_cluster_func = within_cluster.build_selection_function(
             device=self.device,
             distance=distance,
