@@ -97,7 +97,7 @@ class GoldDescriptor(GoldDoerWithTable):
         drop_table: Whether to drop the description table after creating the dataset with descriptions. It is only applied
             when using `describe_in_dataset`. Default is False.
         device: Torch device to use for embedding computation. If None, it will use 'cuda' if available, otherwise 'cpu'.
-        max_batches: Optional maximum number of batches to process. Useful for testing on a small subset of the dataset.
+        max_batches: Positive integer maximum number of batches to process. Useful for testing on a small subset of the dataset.
         estimation_time_batch_count: Number of initial batches used to estimate the total
             computation time. Default is 2.
     """
@@ -157,7 +157,7 @@ class GoldDescriptor(GoldDoerWithTable):
             distribute: Whether to use distributed processing. Defaults to False.
             drop_table: Whether to drop the table after dataset creation. Defaults to False.
             device: Torch device for embedding computation. Auto-detected if None.
-            max_batches: Optional maximum number of batches to process.
+            max_batches: Positive integer maximum number of batches to process.
             estimation_time_batch_count: Number of initial batches used to estimate the total
                 computation time. Defaults to 2.
 

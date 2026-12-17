@@ -122,7 +122,7 @@ class GoldSplitter(GoldDoer):
         in_described_table: Whether to return the splitting in the described table or the selected table.
         allow_existing: Whether to allow existing tables in all components.
         drop_table: Whether to drop intermediate tables. Defaults to False.
-        max_batches: Optional maximum number of batches to process in both descriptor and selector. Useful for testing on a small subset of the dataset.
+        max_batches: Positive integer maximum number of batches to process in both descriptor and selector. Useful for testing on a small subset of the dataset.
     """
 
     def __init__(
@@ -151,7 +151,7 @@ class GoldSplitter(GoldDoer):
             in_described_table: Whether to return the splitting in the described table or the selected table.
             allow_existing: Whether to allow existing tables in all components.
             drop_table: Whether to drop intermediate tables. Defaults to False.
-            max_batches: Optional maximum number of batches to process for the selection.
+            max_batches: Positive integer maximum number of batches to process for the selection.
             Useful for testing on a small subset of the dataset.
 
         Raises:

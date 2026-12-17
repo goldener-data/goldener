@@ -4,6 +4,7 @@ from typing import Callable
 import pixeltable as pxt
 
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.utils import validate_scalar
 
 
 class GoldDoer:
@@ -15,7 +16,8 @@ class GoldDoer:
     Attributes:
         allow_existing: Whether to allow using existing tables. Defaults to True.
         drop_table: Whether to drop intermediate tables. Defaults to False.
-        max_batches: Optional maximum number of batches to process.
+        max_batches: Positive integer limit on the number of batches to
+            process. Defaults to None to process all batches.
     """
 
     def __init__(
@@ -29,8 +31,20 @@ class GoldDoer:
         Args:
             allow_existing: Whether to allow using existing tables. Defaults to True.
             drop_table: Whether to drop intermediate tables. Defaults to False.
-            max_batches: Optional maximum number of batches to process.
+            max_batches: Positive integer limit on the number of batches to
+                process. Defaults to None to process all batches.
+
+        Raises:
+            ValueError: If `max_batches` is not a positive integer or None.
         """
+        validate_scalar(
+            max_batches,
+            "max_batches",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
         self.allow_existing = allow_existing
         self.drop_table = drop_table
         self.max_batches = max_batches
@@ -52,7 +66,8 @@ class GoldDoerWithTable(GoldDoer):
         table_path: Path to the PixelTable table where results are stored.
         allow_existing: Whether to allow using existing tables. Defaults to True.
         drop_table: Whether to drop intermediate tables. Defaults to False.
-        max_batches: Optional maximum number of batches to process.
+        max_batches: Positive integer limit on the number of batches to
+            process. Defaults to None to process all batches.
         collate_fn: Function to collate dataset samples into batches. If None,
             `collate_keeping_sequences_as_sequences` is used.
         to_keep_schema: Optional schema for additional columns to preserve.
@@ -100,21 +115,46 @@ class GoldDoerWithTable(GoldDoer):
             table_path: Path to the PixelTable table where results are stored.
             allow_existing: Whether to allow using existing tables. Defaults to True.
             drop_table: Whether to drop intermediate tables. Defaults to False.
-            max_batches: Optional maximum number of batches to process.
+            max_batches: Positive integer limit on the number of batches to
+                process. Defaults to None to process all batches.
             collate_fn: Function to collate dataset samples into batches. If None,
                 `collate_keeping_sequences_as_sequences` is used.
             to_keep_schema: Optional schema for additional columns to preserve.
-            min_pxt_insert_size: Minimum number of rows to accumulate before inserting
-                into PixelTable. Defaults to 100.
-            batch_size: Batch size used when iterating over the data. Defaults to 1.
-            num_workers: Number of workers for the PyTorch DataLoader. Defaults to 0.
+            min_pxt_insert_size: Positive integer minimum number of rows to
+                accumulate before inserting into PixelTable. Defaults to 100.
+            batch_size: Positive integer batch size used when iterating over the
+                data. Defaults to 1.
+            num_workers: Nonnegative integer number of workers for the PyTorch
+                DataLoader. Defaults to 0.
             label_key: Optional key for label stratification.
 
         Raises:
-            ValueError: If a key attribute is named after an identity column, if key
-                attributes share the same value, or if `to_keep_schema` defines an
-                identity column.
+            ValueError: If `max_batches` is not a positive integer or None, if
+                `min_pxt_insert_size` or `batch_size` is not a positive integer,
+                if `num_workers` is not a nonnegative integer, if a key attribute
+                is named after an identity column, if key attributes share the
+                same value, or if `to_keep_schema` defines an identity column.
         """
+        validate_scalar(
+            min_pxt_insert_size,
+            "min_pxt_insert_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            batch_size,
+            "batch_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            num_workers,
+            "num_workers",
+            kind="integer",
+            require_nonnegative=True,
+        )
         super().__init__(
             allow_existing=allow_existing,
             drop_table=drop_table,

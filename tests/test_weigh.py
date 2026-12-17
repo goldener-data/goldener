@@ -727,14 +727,6 @@ class TestGoldDensityWeigher:
         with pytest.raises(RuntimeError, match="No scores found"):
             weigher.get_weights_per_idx(result)
 
-    def test_zero_max_batches_returns_an_empty_prefix_dataset(self):
-        dataset = VectorDataset([{"idx": 0, "vectorized": torch.tensor([0.0])}])
-        weigher = GoldDensityWeigher("unit_test.empty_prefix", max_batches=0)
-
-        result = weigher.weigh_in_dataset(dataset)
-
-        assert len(result) == 0
-
     @pytest.mark.parametrize("normalize", [False, True], ids=["raw", "normalized"])
     def test_sample_getter_averages_extreme_finite_scores(self, normalize):
         dataset = VectorDataset(
