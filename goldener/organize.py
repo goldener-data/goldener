@@ -233,12 +233,10 @@ class GoldClusterizedBatchSampler(Sampler):
         }
 
     def __iter__(self) -> Iterator[list[int]]:
-        if self.generator is None:
+        generator = self.generator if self.shuffle else None
+        if self.shuffle and generator is None:
             seed = int(torch.empty((), dtype=torch.int64).random_().item())
-            generator = torch.Generator()
-            generator.manual_seed(seed)
-        else:
-            generator = self.generator
+            generator = torch.Generator().manual_seed(seed)
 
         # order the indices of each cluster and initialize the tracking for the next index to sample for each cluster
         cluster_pools: dict[int, list[int]] = {}  # to set the ordering for each cluster
@@ -254,7 +252,7 @@ class GoldClusterizedBatchSampler(Sampler):
             pool = sorted(
                 cluster_indices
             )  # without shuffle the samples are ordered by index
-            if self.shuffle:
+            if generator is not None:
                 pool = shuffle_list(pool, generator)
             cluster_pools[cluster_idx] = pool
             cluster_pointers[cluster_idx] = 0
@@ -283,7 +281,7 @@ class GoldClusterizedBatchSampler(Sampler):
 
                 if len(prioritized_to_sample_from) > to_sample_size:
                     # remove clusters if still too many samples
-                    if self.shuffle:
+                    if generator is not None:
                         prioritized_to_sample_from = shuffle_list(
                             items=prioritized_to_sample_from, generator=generator
                         )
@@ -301,7 +299,7 @@ class GoldClusterizedBatchSampler(Sampler):
                         if cluster_idx in sampled_clusters
                     ]
                     if still_to_sample_size < len(already_sampled_to_sample_from):
-                        if self.shuffle:
+                        if generator is not None:
                             already_sampled_to_sample_from = shuffle_list(
                                 items=already_sampled_to_sample_from,
                                 generator=generator,
@@ -335,7 +333,7 @@ class GoldClusterizedBatchSampler(Sampler):
                     # if the pointer is exhausted, randomize again the corresponding pool
                     if new_pointer == 0:
                         exhausted_once.add(cluster_idx)
-                        if self.shuffle:
+                        if generator is not None:
                             cluster_pools[cluster_idx] = shuffle_list(
                                 cluster_pool, generator
                             )
