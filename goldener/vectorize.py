@@ -554,7 +554,7 @@ class GoldVectorizer(GoldDoerWithTable):
         distribute: Whether to use distributed processing for vectorization and table population. Not implemented yet. Default is False.
         drop_table: Whether to drop the vectorized table after creating the dataset with vectorized outputs. It is only applied
             when using `vectorize_in_dataset`. Default is False.
-        max_batches: Positive integer or None. Maximum number of batches to process. Useful for testing on a small subset of the dataset.
+        max_batches: Optional maximum number of batches to process. Useful for testing on a small subset of the dataset.
     """
 
     _MINIMAL_SCHEMA: dict[str, type] = {
@@ -608,7 +608,7 @@ class GoldVectorizer(GoldDoerWithTable):
             allow_existing: Whether to allow using an existing table. Defaults to True.
             distribute: Whether to use distributed processing. Defaults to False.
             drop_table: Whether to drop the table after dataset creation. Defaults to False.
-            max_batches: Positive integer or None. Maximum number of batches to process.
+            max_batches: Optional maximum number of batches to process.
             estimation_time_batch_count: Number of initial batches used to estimate the total
                 computation time. Defaults to 2.
 

@@ -21,7 +21,6 @@ from torch.utils.data import Dataset, DataLoader
 from goldener.clusterize import GoldClusterizer
 from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer
-from goldener.utils import validate_scalar
 from goldener.pxt_utils import (
     get_expr_from_column_name,
     set_value_to_idx_rows,
@@ -123,7 +122,7 @@ class GoldSplitter(GoldDoer):
         in_described_table: Whether to return the splitting in the described table or the selected table.
         allow_existing: Whether to allow existing tables in all components.
         drop_table: Whether to drop intermediate tables. Defaults to False.
-        max_batches: Positive integer or None. Maximum number of batches to process in both descriptor and selector. Useful for testing on a small subset of the dataset.
+        max_batches: Optional maximum number of batches to process in both descriptor and selector. Useful for testing on a small subset of the dataset.
     """
 
     def __init__(
@@ -152,7 +151,7 @@ class GoldSplitter(GoldDoer):
             in_described_table: Whether to return the splitting in the described table or the selected table.
             allow_existing: Whether to allow existing tables in all components.
             drop_table: Whether to drop intermediate tables. Defaults to False.
-            max_batches: Positive integer or None. Maximum number of batches to process for the selection.
+            max_batches: Optional maximum number of batches to process for the selection.
             Useful for testing on a small subset of the dataset.
 
         Raises:
@@ -236,14 +235,6 @@ class GoldSplitter(GoldDoer):
     @max_batches.setter
     def max_batches(self, value: int | None) -> None:
         """Set the maximum number of batches to process during splitting."""
-        validate_scalar(
-            value,
-            "max_batches",
-            kind="integer",
-            require_nonnegative=True,
-            allow_zero=False,
-            allow_none=True,
-        )
         self._max_batches = value
         if self.descriptor is not None:
             self.descriptor.max_batches = value

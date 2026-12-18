@@ -339,14 +339,6 @@ class GoldNoveltyScorer(GoldDoerWithTable):
                 is not a positive integer or None.
             NotImplementedError: If `distribute` is True.
         """
-        validate_scalar(
-            max_batches,
-            "max_batches",
-            kind="integer",
-            require_nonnegative=True,
-            allow_zero=False,
-            allow_none=True,
-        )
         if isinstance(scorer, dict) and label_key is None:
             raise ValueError(
                 "A label_key must be provided when using a scorer per label."

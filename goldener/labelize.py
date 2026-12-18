@@ -286,7 +286,7 @@ class GoldLabelPredictor(GoldDoerWithTable):
         allow_existing: Whether to reuse an existing table. Defaults to True.
         drop_table: Whether to drop the table after creating the dataset in
             `predict_in_dataset`. Defaults to False.
-        max_batches: Positive integer limit on input batches examined while staging rows
+        max_batches: Optional limit on input batches examined while staging rows
             per call. Defaults to None for the complete input. Prediction processes
             all staged rows with null predictions.
     """
@@ -335,7 +335,7 @@ class GoldLabelPredictor(GoldDoerWithTable):
             distribute: Whether to use distributed prediction. Must be False.
             drop_table: Whether to drop the table after dataset creation when
                 using `predict_in_dataset`. Defaults to False.
-            max_batches: Positive integer input batch limit while staging rows per call.
+            max_batches: Optional input batch limit while staging rows per call.
                 Defaults to None for the complete input.
 
         Raises:

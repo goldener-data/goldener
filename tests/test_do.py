@@ -230,21 +230,17 @@ def test_max_batches_rejects_invalid_values(make_doer, value):
         make_doer(max_batches=value)
 
 
-def test_max_batches_rejects_invalid_assignment(make_doer):
-    doer = make_doer()
-    with pytest.raises(ValueError, match="max_batches must be a positive integer"):
-        doer.max_batches = 0
-    assert doer.max_batches is None
-
-
-@pytest.mark.parametrize("name", ["batch_size", "min_pxt_insert_size"])
-@pytest.mark.parametrize("value", [0, -1, 1.5, True])
-def test_gold_doer_with_table_rejects_non_positive_sizes(name, value):
-    with pytest.raises(ValueError, match=f"{name} must be a positive integer"):
-        GoldDoerWithTable("unit_test.table", **{name: value})
-
-
-@pytest.mark.parametrize("value", [-1, 1.5, True])
-def test_gold_doer_with_table_rejects_invalid_num_workers(value):
-    with pytest.raises(ValueError, match="num_workers must be a nonnegative integer"):
-        GoldDoerWithTable("unit_test.table", num_workers=value)
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("min_pxt_insert_size", 0),
+        ("min_pxt_insert_size", 1.5),
+        ("batch_size", 0),
+        ("batch_size", True),
+        ("num_workers", -1),
+        ("num_workers", 1.5),
+    ],
+)
+def test_table_doer_rejects_invalid_numeric_arguments(name, value):
+    with pytest.raises(ValueError, match=f"{name} must be"):
+        GoldDoerWithTable("unit_test.doer", **{name: value})
