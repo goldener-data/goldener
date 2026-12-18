@@ -727,7 +727,7 @@ def get_sampling_count_from_ratios(
 
     count_total = sum(counts.values())
     if count_total < sampling_size:
-        counts = dict(sorted(counts.items(), key=lambda x: x[1], reverse=True))
+        counts = dict(sorted(counts.items(), key=lambda x: ratios[x[0]], reverse=True))
         to_distribute = sampling_size - count_total
         loop_count = math.ceil(to_distribute / len(counts))
         for _ in range(loop_count):
