@@ -184,7 +184,9 @@ class TestGoldClusterizedBatchSampler:
             shuffle=False,
             generator=None,
         )
+        rng_state = torch.random.get_rng_state()
         not_shuffled_batches = [batch for batch in batch_sampler]
+        assert torch.equal(torch.random.get_rng_state(), rng_state)
         assert len(not_shuffled_batches) == 4
         for batch in not_shuffled_batches:
             assert len(batch) == 5
