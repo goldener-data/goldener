@@ -166,24 +166,26 @@ See [Find wrong labels with a reference you trust](docs/posts/GOLD_NOVELTY_SCORI
 ## Check for distribution shift
 
 A production batch can look different from the training population even when individual samples look familiar.
-Use `GoldDatasetMatcher` to compare whole populations, or to check how closely a split resembles a reference.
-Prepare both tables with the same embedding model and vectorization settings, with one vector per row.
+Use a `GoldDatasetMatchingTool` to compare whole populations, for example to detect drift between the training set and
+new data, or to check how closely a split or a selection resembles a reference.
+Produce both populations with the same embedding model and vectorization settings, as 2D tensors with one vector
+per row.
 
 ```python
-from goldener import GoldDatasetMatcher
+import torch
 
-monitor = GoldDatasetMatcher("drift_reports", chunk=500, random_state=42)
-monitor.fit_detector(training_vectors)
-history = monitor.match_in_table(production_vectors, name="week_01")
-print(monitor.get_match("week_01"))
+from goldener import GoldMMDMatchingTool
+
+tool = GoldMMDMatchingTool(generator=torch.Generator().manual_seed(42))
+tool.fit(training_vectors)
+result = tool.match(production_vectors)
+print(result)  # {"mmd2": ..., "p_value": ...}
 ```
 
-Each unique name adds one report to the history with the full checked vector count and a JSON result.
-The default test returns squared maximum mean discrepancy (`mmd2`) and a permutation `p_value`.
-Larger discrepancies and small p-values warrant investigation. They cannot establish that accuracy fell.
-The kernel needs quadratic memory, so `chunk` limits each population to one uniform sample without replacement.
-See [interpreting distribution comparisons](docs/posts/GOLD_SELECTION.md#compare-a-selection-with-its-reference)
-for assumptions and limitations.
+With GoldMMDMatchingTool, the test returns the squared maximum mean discrepancy (`mmd2`) between the two populations and a permutation
+`p_value`. Larger discrepancies and small p-values warrant investigation. They cannot establish that accuracy fell,
+and a large p-value cannot prove that the populations are equivalent. The default 99 permutations give a minimum
+p-value of 0.01. The kernel needs quadratic memory in the total number of vectors, so subsample large populations before matching.
 
 ## Splitting annotated data in train and validation sets
 

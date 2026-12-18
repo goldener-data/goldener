@@ -53,7 +53,6 @@ from goldener.labelize import (
     GoldLabelPredictor,
 )
 from goldener.match import (
-    GoldDatasetMatcher,
     GoldDatasetMatchingTool,
     GoldMMDMatchingTool,
 )
@@ -103,7 +102,6 @@ from goldener.weigh import (
 
 
 __all__ = (
-    "GoldDatasetMatcher",
     "GoldDatasetMatchingTool",
     "GoldMMDMatchingTool",
     "GoldClusteringTool",
