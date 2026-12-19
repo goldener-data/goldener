@@ -425,6 +425,8 @@ analyses = analyzer.get_prediction_analyses(analysis_table)
 The input table must keep one vector, prediction, cluster assignment, sample `idx`, and unique `idx_vector` per row.
 Inspect the highest-severity clusters first (order followed by default), then review their highest-severity examples.
 
+Use ten synthetic point clouds to tell an isolated mistake from a recurring one. [Which 3D scans does your model keep getting wrong?](docs/posts/GOLD_PREDICTION_ANALYSIS.md)
+
 # Installation
 
 Installing Goldener is as simple as running the following command:
