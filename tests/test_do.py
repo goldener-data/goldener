@@ -93,15 +93,17 @@ def test_custom_settings(make_doer):
     def collate_fn(batch):
         return batch
 
+    schema = {"label": pxt.String}
     kwargs = {"allow_existing": False, "drop_table": True, "max_batches": 3}
     if make_doer is not GoldDoer:
         kwargs.update(
             collate_fn=collate_fn,
+            to_keep_schema=schema,
             min_pxt_insert_size=10,
             batch_size=4,
             num_workers=2,
         )
-        if make_doer.func not in (GoldLabelPredictor,):
+        if make_doer.func is not GoldLabelPredictor:
             kwargs["label_key"] = "labels"
 
     doer = make_doer(**kwargs)
@@ -111,7 +113,7 @@ def test_custom_settings(make_doer):
     assert doer.max_batches == 3
     if make_doer is not GoldDoer:
         assert doer.collate_fn is collate_fn
-        assert doer.to_keep_schema is kwargs.get("to_keep_schema")
+        assert doer.to_keep_schema is schema
         assert doer.min_pxt_insert_size == 10
         assert doer.batch_size == 4
         assert doer.num_workers == 2
