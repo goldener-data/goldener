@@ -10,7 +10,6 @@ from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
 from goldener.embed import GoldTorchEmbeddingTool, GoldTorchEmbeddingToolConfig
 from goldener.labelize import GoldKnnLabelPredictionTool, GoldLabelPredictor
-from goldener.match import GoldDatasetMatcher
 from goldener.novelty import GoldNearestNeighborNoveltyScoringTool, GoldNoveltyScorer
 from goldener.select import GoldGreedyKCenterSelectionTool, GoldSelector
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
@@ -23,7 +22,6 @@ from goldener.weigh import GoldDensityWeigher
         GoldDoer,
         GoldDoerWithTable,
         GoldDescriptor,
-        GoldDatasetMatcher,
         GoldSelector,
         GoldClusterizer,
         GoldVectorizer,
@@ -88,17 +86,13 @@ def test_defaults(make_doer):
         assert doer.num_workers == 0
         assert doer.table_path == "unit_test.doer"
         assert doer.label_key is None
-        if isinstance(doer, GoldDatasetMatcher):
-            assert doer._MINIMAL_SCHEMA["name"] == pxt.Required[pxt.String]
-        else:
-            assert doer._MINIMAL_SCHEMA["idx"] == pxt.Required[pxt.Int]
+        assert doer._MINIMAL_SCHEMA["idx"] == pxt.Required[pxt.Int]
 
 
 def test_custom_settings(make_doer):
     def collate_fn(batch):
         return batch
 
-    schema = {"label": pxt.String}
     kwargs = {"allow_existing": False, "drop_table": True, "max_batches": 3}
     if make_doer is not GoldDoer:
         kwargs.update(
@@ -107,9 +101,7 @@ def test_custom_settings(make_doer):
             batch_size=4,
             num_workers=2,
         )
-        if make_doer.func is not GoldDatasetMatcher:
-            kwargs["to_keep_schema"] = schema
-        if make_doer.func not in (GoldLabelPredictor, GoldDatasetMatcher):
+        if make_doer.func not in (GoldLabelPredictor,):
             kwargs["label_key"] = "labels"
 
     doer = make_doer(**kwargs)
