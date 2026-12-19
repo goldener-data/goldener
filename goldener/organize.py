@@ -172,7 +172,7 @@ class GoldClusterizedBatchSampler(Sampler):
         number of epochs or steps. This state is restored afterwards, so the next
         iterations are not affected. The details describe the next epochs of the sampler
         as long as nothing else draws from or reseeds the `generator`. A `generator` is
-        required, as every iteration draws a new random seed without one.
+        required, as a shuffled sampler draws a new random seed without one.
 
         Args:
             n_epochs: Number of epochs to sample. Cannot be specified with `n_steps`.
