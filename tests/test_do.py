@@ -234,3 +234,25 @@ _IDENTITY_IDX_VECTOR = (
 def test_rejects_idx_vector_label_on_each_table_doer(cls):
     with pytest.raises(ValueError, match=_IDENTITY_IDX_VECTOR):
         _table_doer(cls)(label_key="idx_vector")
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "3"])
+def test_max_batches_rejects_invalid_values(make_doer, value):
+    with pytest.raises(ValueError, match="max_batches must be a positive integer"):
+        make_doer(max_batches=value)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("min_pxt_insert_size", 0),
+        ("min_pxt_insert_size", 1.5),
+        ("batch_size", 0),
+        ("batch_size", True),
+        ("num_workers", -1),
+        ("num_workers", 1.5),
+    ],
+)
+def test_table_doer_rejects_invalid_numeric_arguments(name, value):
+    with pytest.raises(ValueError, match=f"{name} must be"):
+        GoldDoerWithTable("unit_test.doer", **{name: value})
