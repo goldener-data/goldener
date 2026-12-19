@@ -585,6 +585,7 @@ class TestGoldDensityWeigher:
         weigher = GoldDensityWeigher(
             "unit_test.resumable_weights",
             weigher=tool,
+            collate_fn=Mock(wraps=custom_collate),
             chunk=2,
             batch_size=2,
             max_batches=1,
@@ -593,6 +594,7 @@ class TestGoldDensityWeigher:
         )
 
         staged = weigher.setup_weighing_table(source)
+        weigher.collate_fn.assert_called_once()
         assert staged.count() == 2
         assert ("vectorized" in staged.columns()) == (
             source_type == "dataset" or include_vectorized_in_table
@@ -1163,12 +1165,11 @@ class TestGoldDensityWeigher:
     @pytest.mark.parametrize("source_type", ["dataset", "table", "non-dict"])
     def test_rejects_invalid_source(self, source_type):
         source = VectorDataset([{"other": torch.tensor([0.0])}])
-        match = "Sample is missing expected keys.*vectorized"
+        match = "does not contain the required column vectorized"
         if source_type == "table":
             source = pxt.create_table(
                 "unit_test.missing_vectors", source=[{"idx": 0, "idx_vector": 0}]
             )
-            match = "Source table does not contain vector column 'vectorized'"
         elif source_type == "non-dict":
             source = VectorDataset([torch.tensor([0.0])])
             match = "Sample must be a dictionary"
