@@ -187,6 +187,9 @@ With GoldMMDMatchingTool, the test returns the squared maximum mean discrepancy 
 and a large p-value cannot prove that the populations are equivalent. The default 99 permutations give a minimum
 p-value of 0.01. The kernel needs quadratic memory in the total number of vectors, so subsample large populations before matching.
 
+Try [Spot a change in what customers buy together](docs/posts/GOLD_DATASET_MATCHING.md) to see how two batches of café orders
+can have identical item totals and very different drink and pastry pairings.
+
 ## Splitting annotated data in train and validation sets
 
 Goldener can split data between the train and validation sets ensuring that the training set is containing
