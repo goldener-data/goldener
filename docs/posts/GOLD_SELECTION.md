@@ -56,28 +56,3 @@ Use an integer `select_size` for a fixed budget or a float for a fraction of dis
 Greedy K-center emphasizes coverage. `GoldGreedyKernelPointsSelectionTool` aims to approximate a distribution in its chosen kernel space. For a large pool, chunking limits the per-chunk computation and makes coverage decisions within smaller pools. Reducing vector width also saves work, with the risk of erasing distinctions you need. [Coreset selection survey](https://arxiv.org/abs/2505.17799) · [Reducing the dimensionality of embeddings](GOLD_REDUCTION.md)
 
 For monitoring, review the selected IDs to discover failure modes and collect examples for follow-up. Coverage selection changes the mixture you inspect, so draw a separate random audit sample from the deployment population when estimating deployment error rates. If the samples are already labeled and you need disjoint training and evaluation sets, use the same selection stage inside `GoldSplitter`. [Splitting labeled data with Goldener](GOLD_SPLIT.md)
-
-## Compare a selection with its reference
-
-Use `GoldDatasetMatcher` to check whether a selection preserves the overall distribution.
-Provide just the selected vectors as the checked population. A selector table can contain
-unselected rows too, so filter by assignment first and retain the vector column or retrieve
-the corresponding vectors from the original table. Each vector has equal weight. A recording
-with many windows contributes more than a recording with one.
-
-Fit the matcher on the reference once with `fit_detector`, then pass each comparison to
-`match_in_table` with a distinct name. Datasets require names. Tables default to a hash
-of their current state. Supplying `reference` replaces the current fit. Use the same inputs
-and name to resume after a staging limit. A new process must fit the reference again.
-
-The default tool compares mean kernel embeddings using cosine distance. It ignores changes
-in the magnitude of nonzero vectors. For magnitude-sensitive comparisons choose Euclidean
-distance and scale features for the unit-bandwidth Gaussian kernel. The complete kernel
-takes quadratic space in the pooled vector count. Set `chunk` to sample each population
-once before computing the test. Sampling reduces memory and can miss rare changes.
-
-The default 99 permutations give a minimum p-value of 0.01. A small value indicates an
-unusual discrepancy under exchangeable group assignments. A large value cannot prove
-equivalence. When the selection overlaps its reference, when windows share a recording,
-or when a reducer learns from the reference alone, exchangeability can fail. In those
-cases use `mmd2` descriptively and compare against random selections of the same size.
