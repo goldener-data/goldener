@@ -18,6 +18,7 @@ already done:
 - `goldener.labelize`: predict class confidences from annotated reference vectors.
 - `goldener.weigh`: compute per-sample weights from embedding-space density.
 - `goldener.analyze`: analyze the predictions (loss or probability) of a model on a dataset.
+- `goldener.match`: compare vector distributions with specialized tools.
 
 Most of the main classes are re-exported at the root of the package, e.g. `from goldener import GoldSplitter`.
 """
@@ -49,6 +50,10 @@ from goldener.labelize import (
     GoldLabelPredictionTool,
     GoldKnnLabelPredictionTool,
     GoldLabelPredictor,
+)
+from goldener.match import (
+    GoldDatasetMatchingTool,
+    GoldMMDMatchingTool,
 )
 from goldener.organize import (
     GoldClusterizedBatchSampler,
@@ -96,6 +101,8 @@ from goldener.weigh import (
 
 
 __all__ = (
+    "GoldDatasetMatchingTool",
+    "GoldMMDMatchingTool",
     "GoldClusteringTool",
     "GoldSKLearnClusteringTool",
     "GoldRandomClusteringTool",
