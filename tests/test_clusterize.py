@@ -1488,17 +1488,48 @@ class TestMemoryScalingModel:
         assert solve_budget_fn(400.0) == 0
 
     @pytest.mark.parametrize(
-        ("sizes", "usages", "match"),
+        ("model", "sizes", "usages", "match"),
         [
-            pytest.param((100, 200), (100,), "same length", id="mismatched_lengths"),
-            pytest.param((100,), (100,), "At least two distinct", id="single_point"),
-            pytest.param((100, 100), (100, 200), "At least two distinct", id="dup"),
-            pytest.param((0, 100), (100, 200), "positive integers", id="non_positive"),
+            pytest.param(
+                MemoryScalingModel.LINEAR,
+                (100, 200),
+                (100,),
+                "same length",
+                id="mismatched_lengths",
+            ),
+            pytest.param(
+                MemoryScalingModel.LINEAR,
+                (100,),
+                (100,),
+                "At least 2 distinct",
+                id="linear_single_point",
+            ),
+            pytest.param(
+                MemoryScalingModel.LINEAR,
+                (100, 100),
+                (100, 200),
+                "At least 2 distinct",
+                id="linear_dup",
+            ),
+            pytest.param(
+                MemoryScalingModel.QUADRATIC,
+                (100, 200),
+                (100, 400),
+                "At least 3 distinct",
+                id="quadratic_two_points",
+            ),
+            pytest.param(
+                MemoryScalingModel.LINEAR,
+                (0, 100),
+                (100, 200),
+                "positive integers",
+                id="non_positive",
+            ),
         ],
     )
-    def test_invalid_inputs_raise_value_error(self, sizes, usages, match):
+    def test_invalid_inputs_raise_value_error(self, model, sizes, usages, match):
         with pytest.raises(ValueError, match=match):
-            MemoryScalingModel.LINEAR.fit(sizes, usages)
+            model.fit(sizes, usages)
 
 
 class TestGoldClusteringMemoryEstimator:
@@ -1506,6 +1537,11 @@ class TestGoldClusteringMemoryEstimator:
         assert goldener.MemoryScalingModel is MemoryScalingModel
         assert goldener.MemoryEstimationResult is MemoryEstimationResult
         assert goldener.GoldClusteringMemoryEstimator is GoldClusteringMemoryEstimator
+        assert {
+            "MemoryScalingModel",
+            "MemoryEstimationResult",
+            "GoldClusteringMemoryEstimator",
+        } <= set(goldener.__all__)
 
     @pytest.mark.parametrize(
         ("make_tool", "expected_model", "expected_probes"),
@@ -1662,26 +1698,45 @@ class TestGoldClusteringMemoryEstimator:
             assert expected_n_chunks == math.ceil(input_shape[0] / expected_chunk)
 
     @pytest.mark.parametrize(
-        ("noisy_ram_fn", "oom_above"),
+        ("noisy_ram_fn", "oom_above", "oom_exc"),
         [
             pytest.param(
                 lambda n: {100: 10_000, 200: 90_000, 400: 20_000}.get(n, 100 * n),
+                None,
                 None,
                 id="noisy_r2_triggers_budget_bracket",
             ),
             pytest.param(
                 lambda n: {100: 10_000, 200: 90_000, 400: 20_000}.get(n, 100 * n),
                 1_500,
-                id="noisy_r2_handles_oom_during_fallback",
+                MemoryError,
+                id="noisy_r2_handles_ram_oom_during_fallback",
+            ),
+            pytest.param(
+                lambda n: {100: 10_000, 200: 90_000, 400: 20_000}.get(n, 100 * n),
+                1_500,
+                torch.cuda.OutOfMemoryError,
+                id="noisy_r2_handles_cuda_oom_during_fallback",
             ),
         ],
     )
     def test_low_r2_triggers_conservative_fallback(
-        self, monkeypatch, noisy_ram_fn, oom_above
+        self, monkeypatch, noisy_ram_fn, oom_above, oom_exc
     ):
+        empty_cache_calls = {"count": 0}
+        if oom_exc is torch.cuda.OutOfMemoryError:
+            monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+            monkeypatch.setattr(
+                torch.cuda,
+                "empty_cache",
+                lambda: empty_cache_calls.__setitem__(
+                    "count", empty_cache_calls["count"] + 1
+                ),
+            )
+
         def fake_probe(clustering_tool, n, feature_dim, n_clusters, measure_vram):
-            if oom_above is not None and n > oom_above:
-                raise MemoryError("simulated OOM")
+            if oom_above is not None and oom_exc is not None and n > oom_above:
+                raise oom_exc("simulated OOM")
             return noisy_ram_fn(n), None
 
         monkeypatch.setattr(
@@ -1712,6 +1767,86 @@ class TestGoldClusteringMemoryEstimator:
         assert noisy_ram_fn(result.recommended_chunk_size) <= budget
         if oom_above is not None:
             assert result.recommended_chunk_size <= oom_above
+        if oom_exc is torch.cuda.OutOfMemoryError:
+            assert empty_cache_calls["count"] >= 1
+
+    @pytest.mark.parametrize(
+        ("input_shape", "probe_sizes", "ram_fn", "budget"),
+        [
+            pytest.param(
+                (1_000, 8),
+                (20, 40, 80),
+                lambda n: 100 * n,
+                500,
+                id="confident_fit_below_n_clusters",
+            ),
+            pytest.param(
+                (10, 8),
+                None,
+                lambda n: 50_000,
+                10_000,
+                id="single_probe_n_clusters_exceeds_budget",
+            ),
+            pytest.param(
+                (1_000, 8),
+                (100, 200, 400),
+                lambda n: 50_000 + 10 * n,
+                10_000,
+                id="fallback_even_n_clusters_exceeds_budget",
+            ),
+        ],
+    )
+    def test_infeasible_budget_raises_runtime_error(
+        self, monkeypatch, input_shape, probe_sizes, ram_fn, budget
+    ):
+        monkeypatch.setattr(
+            GoldClusteringMemoryEstimator,
+            "_measure_single_probe",
+            staticmethod(
+                lambda clustering_tool, n, feature_dim, n_clusters, measure_vram: (
+                    ram_fn(n),
+                    None,
+                )
+            ),
+        )
+        estimator = GoldClusteringMemoryEstimator(
+            clustering_tool=GoldRandomClusteringTool(0),
+            n_clusters=10,
+            input_shape=input_shape,
+            available_ram_bytes=budget,
+            probe_sizes=probe_sizes,
+            isolate_probes=False,
+        )
+        with pytest.raises(
+            RuntimeError,
+            match="No chunk size at least n_clusters fits the provided memory budget.",
+        ):
+            estimator.estimate()
+
+    def test_quadratic_small_range_falls_back_without_crashing(self, monkeypatch):
+        monkeypatch.setattr(
+            GoldClusteringMemoryEstimator,
+            "_measure_single_probe",
+            staticmethod(
+                lambda clustering_tool, n, feature_dim, n_clusters, measure_vram: (
+                    1_000 + 10 * n * n,
+                    None,
+                )
+            ),
+        )
+        estimator = GoldClusteringMemoryEstimator(
+            clustering_tool=_StubQuadraticTool(),
+            n_clusters=10,
+            input_shape=(11, 8),
+            available_ram_bytes=10_000,
+            isolate_probes=False,
+        )
+        result = estimator.estimate()
+
+        assert result.is_confident is False
+        assert result.probe_sizes == (10, 11)
+        assert result.recommended_chunk_size is None
+        assert result.recommended_n_chunks == 1
 
     @pytest.mark.parametrize(
         "isolate_probes",
