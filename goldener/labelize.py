@@ -12,30 +12,20 @@ chosen with `goldener.select.GoldSelector`.
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from logging import getLogger
-from typing import Any, Callable, Literal
+from typing import Callable, Literal
 
 import pixeltable as pxt
 import torch
-from pixeltable import Error
 from pixeltable.catalog import Table
-from pixeltable.type_system import ArrayType
-from torch.utils.data import DataLoader, Dataset
-from tqdm import tqdm
+from torch.utils.data import Dataset
 
-from goldener.do import GoldDoerWithTable
+from goldener._vector_staging import _VectorTableDoer
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
-    check_pxt_table_has_primary_key,
     get_expr_from_column_name,
-    get_valid_table,
-    make_batch_ready_for_table,
-    get_sample_row_from_idx,
-    validate_vector_column,
 )
 from goldener.select import DistanceType
-from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
-    filter_batch_from_indices,
     validate_scalar,
     validate_batched_tensor,
 )
@@ -252,7 +242,7 @@ class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
         return (result / k).to(device=x.device, dtype=x.dtype)
 
 
-class GoldLabelPredictor(GoldDoerWithTable):
+class GoldLabelPredictor(_VectorTableDoer):
     """Persist label predictions for vectorized samples.
 
     The GoldLabelPredictor processes a dataset or PixelTable table to predict
@@ -290,11 +280,6 @@ class GoldLabelPredictor(GoldDoerWithTable):
             per call. Defaults to None for the complete input. Prediction processes
             all staged rows with null predictions.
     """
-
-    _MINIMAL_SCHEMA: dict[str, type] = {
-        "idx": pxt.Required[pxt.Int],
-        "idx_vector": pxt.Required[pxt.Int],
-    }
 
     def __init__(
         self,
@@ -476,332 +461,7 @@ class GoldLabelPredictor(GoldDoerWithTable):
             ValueError: If `allow_existing` is False and the table already exists,
                 or required columns, vectors, indices, or stored schema are invalid.
         """
-        logger.info(f"Loading the existing prediction table from {self.table_path}")
-        try:
-            old_prediction_table = pxt.get_table(
-                self.table_path, if_not_exists="ignore"
-            )
-        except Error:
-            logger.info(f"No existing prediction table from {self.table_path}")
-            old_prediction_table = None
-
-        if old_prediction_table is not None:
-            if not self.allow_existing:
-                raise ValueError(
-                    f"Table at path {self.table_path} already exists and allow_existing is set to False."
-                )
-            check_pxt_table_has_primary_key(old_prediction_table, {"idx_vector"})
-
-        if isinstance(to_label, Table):
-            prediction_table = self._prediction_table_from_table(
-                to_label, old_prediction_table
-            )
-        else:
-            prediction_table = self._prediction_table_from_dataset(
-                to_label, old_prediction_table
-            )
-        return prediction_table
-
-    def _prediction_table_from_table(
-        self, predict_from: Table, old_prediction_table: Table | None
-    ) -> Table:
-        """Create or validate the prediction table schema from a PixelTable table.
-
-        Args:
-            predict_from: The source PixelTable table with query vectors.
-            old_prediction_table: Existing result table when resuming, or None.
-
-        Returns:
-            The prediction table populated with source rows and predictions.
-
-        Raises:
-            ValueError: If a required column is missing, a retained vector column has an
-                incompatible shape, or source rows fail validation.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        prediction_table = get_valid_table(
-            table=old_prediction_table
-            if old_prediction_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-
-        if self.vectorized_key not in predict_from.columns():
-            raise ValueError(
-                f"Source table does not contain "
-                f"the required column {self.vectorized_key}."
-            )
-
-        prediction_table_cols = prediction_table.columns()
-        if self.prediction_key not in prediction_table_cols:
-            prediction_table.add_column(
-                if_exists="error", **{self.prediction_key: pxt.Array}
-            )
-
-        if (
-            self.include_vectorized_in_table
-            and self.vectorized_key not in prediction_table_cols
-        ):
-            idx_vectors = [
-                row["idx_vector"] for row in predict_from.sample(1).collect()
-            ]
-            if not idx_vectors:
-                raise ValueError(
-                    f"Source table at {self.table_path} is empty, cannot sample vectorized data for schema inference."
-                )
-            sample = get_sample_row_from_idx(
-                predict_from,
-                idx_key="idx_vector",
-                # make sure to take an existing vector
-                idx=idx_vectors[0],
-                collate_fn=self.collate_fn,
-                expected_keys=[self.vectorized_key],
-            )
-
-            vectorized_value = sample[self.vectorized_key].squeeze(0)
-            prediction_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        vectorized_value.shape, pxt.Float
-                    ]
-                }
-            )
-
-        if self.include_vectorized_in_table:
-            validate_vector_column(prediction_table, self.vectorized_key)
-
-        if prediction_table.count() > 0:
-            to_predict_indices = set(
-                [
-                    row["idx_vector"]
-                    for row in predict_from.select(predict_from.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            already_in_scoring = set(
-                [
-                    row["idx_vector"]
-                    for row in prediction_table.select(prediction_table.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            still_to_add = to_predict_indices.difference(already_in_scoring)
-            if not still_to_add:
-                logger.info(
-                    f"The scoring table is already initialized in {self.table_path}"
-                )
-                return prediction_table
-
-        col_list = ["idx", self.vectorized_key]
-        predict_from_cols = predict_from.columns()
-        if self.to_keep_schema is not None:
-            col_list.extend(list(self.to_keep_schema.keys()))
-        if self.prediction_key in predict_from_cols:
-            col_list.append(self.prediction_key)
-
-        self._add_rows_to_prediction_table_from_dataset(
-            predict_from=GoldPxtTorchDataset(
-                predict_from.select(
-                    *[
-                        get_expr_from_column_name(predict_from, col)
-                        for col in dict.fromkeys(col_list + ["idx_vector"])
-                    ]
-                ),
-                keep_cache=False,
-            ),
-            prediction_table=prediction_table,
-            include_vectorized=self.include_vectorized_in_table,
-        )
-        return prediction_table
-
-    def _prediction_table_from_dataset(
-        self, predict_from: Dataset, old_prediction_table: Table | None
-    ) -> Table:
-        """Create or validate the prediction table schema from a PyTorch Dataset.
-
-        Args:
-            predict_from: The source dataset with query vectors.
-            old_prediction_table: Existing result table when resuming, or None.
-
-        Returns:
-            The prediction table populated with source rows and predictions.
-            Dataset inputs always retain their vectors in the result table.
-
-        Raises:
-            ValueError: If the result table has an incompatible schema or the input
-                vectors fail validation.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        prediction_table = get_valid_table(
-            table=old_prediction_table
-            if old_prediction_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-
-        prediction_table_cols = prediction_table.columns()
-        if self.vectorized_key not in prediction_table_cols:
-            sample = get_dataset_sample_dict(
-                predict_from,
-                collate_fn=self.collate_fn,
-                expected=[self.vectorized_key],
-            )
-
-            vectors = sample[self.vectorized_key]
-            validate_batched_tensor(
-                vectors,
-                2,
-                None,
-                self.__class__.__name__,
-                kind="floating",
-            )
-            vectorized_value = vectors[0]
-            prediction_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        tuple(vectorized_value.shape), pxt.Float
-                    ]
-                }
-            )
-        validate_vector_column(prediction_table, self.vectorized_key)
-
-        if self.prediction_key not in prediction_table.columns():
-            prediction_table.add_column(
-                if_exists="error", **{self.prediction_key: pxt.Array}
-            )
-
-        self._add_rows_to_prediction_table_from_dataset(
-            predict_from, prediction_table, include_vectorized=True
-        )
-        return prediction_table
-
-    def _add_rows_to_prediction_table_from_dataset(
-        self,
-        predict_from: Dataset,
-        prediction_table: Table,
-        include_vectorized: bool = False,
-    ) -> None:
-        """Populate the prediction table in batches, preserving existing rows.
-
-        Missing vector IDs default to row positions and missing sample IDs default
-        to vector IDs. `max_batches` limits input batches examined before prediction.
-
-        Args:
-            predict_from: The source dataset with query vectors.
-            prediction_table: The result table to populate.
-            include_vectorized: Whether to copy the vectors into the result table.
-
-        Raises:
-            ValueError: If input vectors or indices fail validation.
-        """
-        dataloader = DataLoader(
-            predict_from,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            collate_fn=self.collate_fn,
-        )
-
-        # the vectors already present in the prediction table will be excluded
-        # from the batches to process to avoid duplicates and speed up processing
-        to_exclude_from_batch = {
-            int(row["idx_vector"])
-            for row in prediction_table.select(prediction_table.idx_vector).collect()
-        }
-
-        ready_to_insert: list[dict[str, Any]] = []
-
-        for batch_idx, batch in tqdm(
-            enumerate(dataloader),
-            desc="Initializing rows for the prediction table",
-            total=len(dataloader) if hasattr(predict_from, "__len__") else None,
-        ):
-            if self.max_batches is not None and batch_idx >= self.max_batches:
-                break
-
-            validate_batched_tensor(
-                batch[self.vectorized_key],
-                dim=2,
-                batch_size=None,
-                name="vectorized input",
-                kind="floating",
-            )
-
-            if "idx_vector" not in batch:
-                starts = batch_idx * self.batch_size
-                batch["idx_vector"] = [
-                    starts + idx for idx in range(len(batch[self.vectorized_key]))
-                ]
-
-            if "idx" not in batch:
-                batch["idx"] = batch["idx_vector"]
-
-            for key in ("idx", "idx_vector"):
-                indices = torch.as_tensor(batch[key])
-                validate_batched_tensor(
-                    indices, 1, len(batch[self.vectorized_key]), key, kind="integer"
-                )
-
-            # Remove the vectors already present in the scoring table to avoid duplicates and speed up processing
-            if to_exclude_from_batch:
-                batch = filter_batch_from_indices(
-                    batch,
-                    to_exclude_from_batch,
-                    index_key="idx_vector",
-                )
-
-                if len(batch) == 0:
-                    continue  # all samples already described
-
-            if self.prediction_key not in batch:
-                batch[self.prediction_key] = [
-                    None for _ in range(len(batch[self.vectorized_key]))
-                ]
-
-            # add newly added vectors to the exclusion set to avoid duplicates in the next batches
-            to_exclude_from_batch.update(
-                [
-                    int(idx.item() if isinstance(idx, torch.Tensor) else idx)
-                    for idx in batch["idx_vector"]
-                ]
-            )
-
-            to_insert_keys = ["idx", self.prediction_key]
-            if self.to_keep_schema is not None:
-                to_insert_keys.extend(list(self.to_keep_schema.keys()))
-            if include_vectorized:
-                to_insert_keys.append(self.vectorized_key)
-            for key in to_insert_keys:
-                value = batch[key]
-                if isinstance(value, torch.Tensor) and isinstance(
-                    prediction_table.select().schema[key], ArrayType
-                ):
-                    if value.dtype == torch.bfloat16:
-                        value = value.float()
-                    batch[key] = value.detach().cpu().numpy()
-
-            batch_as_list = make_batch_ready_for_table(
-                batch,
-                to_insert_keys,
-                "idx_vector",
-            )
-
-            ready_to_insert.extend(batch_as_list)
-            if len(ready_to_insert) >= self.min_pxt_insert_size:
-                prediction_table.insert(ready_to_insert)
-                ready_to_insert = []
-
-        if ready_to_insert:
-            prediction_table.insert(ready_to_insert)
+        return self._setup_vector_table(to_label, self.prediction_key, pxt.Array)
 
     def _distributed_predict(self, prediction_table: Table, to_label: Table) -> None:
         """Reject distributed label prediction.

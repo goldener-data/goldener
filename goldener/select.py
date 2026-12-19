@@ -24,19 +24,18 @@ from typing import TYPE_CHECKING, Callable, Any, Mapping
 
 import numpy as np
 import pixeltable as pxt
-from pixeltable import Error, Query
+from pixeltable import Query
 from pixeltable.catalog import Table
 from typing_extensions import assert_never
 
 import torch
-from torch.utils.data import Dataset, DataLoader
-from tqdm import tqdm
+from torch.utils.data import Dataset
 
 from goldener.clusterize import (
     GoldClusteringTool,
     get_random_chunk_assignment,
 )
-from goldener.do import GoldDoerWithTable
+from goldener._vector_staging import _VectorTableDoer
 from goldener.distance import (
     DistanceType,
     compute_cluster_centroids_and_intra_distances,
@@ -46,18 +45,11 @@ from goldener.pxt_utils import (
     set_value_to_idx_rows,
     GoldPxtTorchDataset,
     get_expr_from_column_name,
-    get_valid_table,
-    make_batch_ready_for_table,
-    check_pxt_table_has_primary_key,
-    get_sample_row_from_idx,
 )
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
-from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
     validate_scalar,
     validate_batched_tensor,
-    filter_batch_from_indices,
-    get_indices_with_labels,
     split_sampling_among_chunks,
     get_sampling_count_from_ratios,
     get_ratios_for_counts,
@@ -1238,7 +1230,7 @@ class GoldClusterComplexitySelectionTool(GoldSelectionTool):
         )
 
 
-class GoldSelector(GoldDoerWithTable):
+class GoldSelector(_VectorTableDoer):
     """Select a subset of data points from vectorized samples.
 
     The GoldSelector processes a dataset or PixelTable table to perform coresubset selection using a
@@ -1266,10 +1258,9 @@ class GoldSelector(GoldDoerWithTable):
             If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
             fields as one sequence per sample.
         vectorized_key: Key in the batch dictionary that contains the vectorized data for selection. Default is "vectorized".
-        include_vectorized_in_table: Whether to include the vectorized data in the selection table. Defaults to False.
-            When an existing selection table was created without it, the vectors of the rows already in the
-            table are read from the source table and filled in, keeping their selection and metadata.
-        It is only applied if the cluster table is created from a Table (it is forced anyway for Dataset).
+        include_vectorized_in_table: Whether to copy vectors from Table inputs. Defaults to False.
+            Dataset inputs always retain vectors. Resuming fills missing vectors
+            without changing existing selections or metadata.
         selection_key: Column name to store the selection value in the PixelTable table. Default is "selected".
         label_key: Optional key for label-based stratified selection.
         exclude_labels: Optional set of label strings to exclude from selection. Default is None.
@@ -1286,10 +1277,7 @@ class GoldSelector(GoldDoerWithTable):
         random_state: Optional random state for reproducibility during chunk assignment. Default is None.
     """
 
-    _MINIMAL_SCHEMA: dict[str, type] = {
-        "idx": pxt.Required[pxt.Int],
-        "idx_vector": pxt.Required[pxt.Int],
-    }
+    _ALLOW_SINGLETON_VECTOR_AXIS = True
 
     def __init__(
         self,
@@ -1325,10 +1313,9 @@ class GoldSelector(GoldDoerWithTable):
             collate_fn: Optional collate function for the DataLoader.
                 If None, `collate_keeping_sequences_as_sequences` is used.
             vectorized_key: Key pointing to the vector for selection. Defaults to "vectorized".
-            include_vectorized_in_table: Whether to include the vectorized data in the selection table. Defaults to False.
-            When an existing selection table was created without it, the vectors of the rows already in the
-            table are read from the source table and filled in, keeping their selection and metadata.
-                It is only applied if the selection table is created from a Table (it is forced anyway for Dataset).
+            include_vectorized_in_table: Whether to copy vectors from Table inputs. Defaults to False.
+                Dataset inputs always retain vectors. Resuming fills missing vectors
+                without changing existing selections or metadata.
             selection_key: Key for storing selection values. Defaults to "selected".
             label_key: Optional key for label stratification.
             exclude_labels: Optional set of label strings to exclude from selection. Default is None.
@@ -1412,10 +1399,10 @@ class GoldSelector(GoldDoerWithTable):
         """Set up the selection table based on the source dataset or table.
 
         Args:
-            select_from: Dataset or Table to select from. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key` and `idx` keys after applying the collate_fn.
-                If a Table is provided, it should contain at least the `vectorized_key`,
-                `idx` and `idx_vector` columns.
+            select_from: A Dataset whose collated dictionaries contain `vectorized_key`,
+                or a Table with that column, `idx` and `idx_vector`. For datasets,
+                missing vector IDs default to row positions and missing sample IDs
+                default to vector IDs.
 
         Returns: A PixelTable Table with the appropriate schema for selection,
             populated with rows corresponding to the source dataset or table.
@@ -1424,37 +1411,12 @@ class GoldSelector(GoldDoerWithTable):
             ValueError: If `allow_existing` is False and the table at `table_path` already exists, or
                 if an existing selection table is missing the expected primary key `idx_vector`.
         """
-        logger.info(f"Loading the existing selection table from {self.table_path}")
-        try:
-            old_selection_table = pxt.get_table(
-                self.table_path,
-                if_not_exists="ignore",
-            )
-        except Error:
-            logger.info(f"No existing selection table from {self.table_path}")
-            old_selection_table = None
-
-        # selection table is expected to have a primary key allowing to idempotent updates
-        if old_selection_table is not None:
-            check_pxt_table_has_primary_key(old_selection_table, {"idx_vector"})
-
-        if not self.allow_existing and old_selection_table is not None:
-            raise ValueError(
-                f"Table at path {self.table_path} already exists while "
-                "allow_existing is False."
-            )
-
-        if isinstance(select_from, Table):
-            selection_table = self._selection_table_from_table(
-                select_from=select_from,
-                old_selection_table=old_selection_table,
-            )
-        else:
-            selection_table = self._selection_table_from_dataset(
-                select_from, old_selection_table
-            )
-
-        return selection_table
+        return self._setup_vector_table(
+            select_from,
+            self.selection_key,
+            pxt.String,
+            exclude_labels=self.exclude_labels,
+        )
 
     def select_in_dataset(
         self,
@@ -1477,9 +1439,10 @@ class GoldSelector(GoldDoerWithTable):
         the table will be removed after the dataset is created.
 
         Args:
-            select_from: Dataset or Table to select from. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key` and `idx` keys after applying the collate_fn.
-                If a Table is provided, it should contain at least the `vectorized_key`, `idx` and `idx_vector` columns.
+            select_from: A Dataset whose collated dictionaries contain `vectorized_key`,
+                or a Table with that column, `idx` and `idx_vector`. For datasets,
+                missing vector IDs default to row positions and missing sample IDs
+                default to vector IDs.
             select_size: Number or ratio (between 0 and 1) of data points to select
             value: Value to set in the `selection_key` column for selected samples.
             restrict_to: Optional set of indices to restrict the search to.
@@ -1526,9 +1489,10 @@ class GoldSelector(GoldDoerWithTable):
         based on the vectors already present in the PixelTable table.
 
         Args:
-            select_from: Dataset or Table to select from. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key` and `idx` keys after applying the collate_fn.
-                If a Table is provided, it should contain at least the `vectorized_key`, `idx` and `idx_vector` columns.
+            select_from: A Dataset whose collated dictionaries contain `vectorized_key`,
+                or a Table with that column, `idx` and `idx_vector`. For datasets,
+                missing vector IDs default to row positions and missing sample IDs
+                default to vector IDs.
             select_size: Positive integer count or floating ratio in `(0, 1]` of
                 data points to select. Booleans are not accepted.
             value: Value to set in the `selection_key` column for selected samples.
@@ -1662,396 +1626,6 @@ class GoldSelector(GoldDoerWithTable):
         )
 
         return selection_table
-
-    def _selection_table_from_table(
-        self, select_from: Table, old_selection_table: Table | None
-    ) -> Table:
-        """Create or validate the selection table schema from a PixelTable table.
-
-        This private method sets up the table structure with necessary columns for tracking
-        selection status and ensures all rows from the source table are represented.
-
-        Args:
-            select_from: The source PixelTable table to select from.
-            old_selection_table: Existing selection table if resuming, or None.
-
-        Returns:
-            The selection table with proper schema and initial rows.
-
-        Raises:
-            ValueError: If the source table does not contain the required `vectorized_key` column,
-                or if the source table is empty when trying to infer the vectorized data schema.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        if self.label_key is not None:
-            minimal_schema[self.label_key] = pxt.String
-
-        selection_table = get_valid_table(
-            table=old_selection_table
-            if old_selection_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-
-        if self.vectorized_key not in select_from.columns():
-            raise ValueError(
-                f"Table at path {self.table_path} does not contain "
-                f"the required column {self.vectorized_key}."
-            )
-
-        selection_table_cols = selection_table.columns()
-        if self.selection_key not in selection_table_cols:
-            selection_table.add_column(
-                if_exists="error", **{self.selection_key: pxt.String}
-            )
-
-        if (
-            self.include_vectorized_in_table
-            and self.vectorized_key not in selection_table_cols
-        ):
-            idx_vectors = [row["idx_vector"] for row in select_from.sample(1).collect()]
-            if not idx_vectors:
-                raise ValueError(
-                    f"Source table at {self.table_path} is empty, cannot sample vectorized data for schema inference."
-                )
-            sample = get_sample_row_from_idx(
-                select_from,
-                idx_key="idx_vector",
-                # make sure to take an existing vector
-                idx=idx_vectors[0],
-                collate_fn=self.collate_fn,
-                expected_keys=[self.vectorized_key],
-            )
-
-            vectorized_value = sample[self.vectorized_key].squeeze(0)
-            selection_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        vectorized_value.shape, pxt.Float
-                    ]
-                }
-            )
-
-        if self.include_vectorized_in_table:
-            missing_idx = set(self._missing_vectorized_idx(selection_table))
-            if missing_idx:
-                source_idx = get_expr_from_column_name(select_from, "idx_vector")
-                missing_view = select_from.where(source_idx.isin(missing_idx)).select(
-                    source_idx,
-                    get_expr_from_column_name(select_from, self.vectorized_key),
-                )
-                self._fill_vectorized_column_from_dataset(
-                    GoldPxtTorchDataset(missing_view, keep_cache=False), selection_table
-                )
-
-        if selection_table.count() > 0:
-            to_select_indices = set(
-                [
-                    row["idx_vector"]
-                    for row in select_from.select(select_from.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            already_in_selection = set(
-                [
-                    row["idx_vector"]
-                    for row in selection_table.select(selection_table.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            still_to_select = to_select_indices.difference(already_in_selection)
-            if not still_to_select:
-                logger.info(
-                    f"The selection table is already initialized in {self.table_path}"
-                )
-                return selection_table
-
-        col_list = ["idx", self.vectorized_key]
-        if self.to_keep_schema is not None:
-            col_list.extend(list(self.to_keep_schema.keys()))
-
-        if self.selection_key in select_from.columns():
-            col_list.append(self.selection_key)
-
-        if self.label_key is not None and self.label_key in select_from.columns():
-            col_list.append(self.label_key)
-
-        self._add_rows_to_selection_table_from_dataset(
-            select_from=GoldPxtTorchDataset(
-                select_from.select(
-                    *[
-                        get_expr_from_column_name(select_from, col)
-                        for col in col_list + ["idx_vector"]
-                    ]
-                ),
-                keep_cache=False,
-            ),
-            selection_table=selection_table,
-            include_vectorized=self.include_vectorized_in_table,
-        )
-
-        return selection_table
-
-    def _selection_table_from_dataset(
-        self, select_from: Dataset, old_selection_table: Table | None
-    ) -> Table:
-        """Create or validate the selection table schema from a PyTorch Dataset.
-
-        This private method sets up the table structure with necessary columns
-        and validate that the vectorized column is present in the dataset.
-
-        Args:
-            select_from: The source PyTorch Dataset to select from.
-            old_selection_table: Existing selection table if resuming, or None.
-
-        Returns:
-            The selection table with proper schema.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        if self.label_key is not None:
-            minimal_schema[self.label_key] = pxt.String
-
-        selection_table = get_valid_table(
-            table=old_selection_table
-            if old_selection_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-        selection_table_cols = selection_table.columns()
-        if self.vectorized_key not in selection_table_cols:
-            sample = get_dataset_sample_dict(
-                select_from,
-                collate_fn=self.collate_fn,
-                expected=[self.vectorized_key],
-            )
-
-            vectorized_value = (
-                sample[self.vectorized_key].squeeze(0).detach().cpu().numpy()
-            )
-            selection_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        vectorized_value.shape, pxt.Float
-                    ]
-                }
-            )
-
-        if self.selection_key not in selection_table_cols:
-            selection_table.add_column(
-                if_exists="error", **{self.selection_key: pxt.String}
-            )
-
-        if self.include_vectorized_in_table:
-            # rows created before the column existed, or left empty by an interrupted run, get
-            # their vectors from the dataset: the dataset is read once more for them
-            self._fill_vectorized_column_from_dataset(select_from, selection_table)
-
-        self._add_rows_to_selection_table_from_dataset(
-            select_from, selection_table, include_vectorized=True
-        )
-
-        return selection_table
-
-    def _fill_vectorized_column_from_dataset(
-        self, vectors_dataset: Dataset, selection_table: Table
-    ) -> None:
-        """Fill missing vectors in the selection table.
-
-        The dataset is read in batches with the configured `collate_fn`.
-        Raise `ValueError` if a row to fill has no matching source sample.
-        """
-        missing_idx = set(self._missing_vectorized_idx(selection_table))
-        if not missing_idx:
-            return
-
-        dataloader = DataLoader(
-            vectors_dataset,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            collate_fn=self.collate_fn,
-        )
-
-        filled: set[int] = set()
-        for batch_idx, batch in tqdm(
-            enumerate(dataloader),
-            desc="Filling the vectors of the selection table",
-            total=(len(dataloader) if hasattr(vectors_dataset, "__len__") else None),
-        ):
-            if "idx_vector" not in batch:
-                # a dataset sample may carry no index; the insertion path derives it from
-                # the batch position, so the fill uses the same positional indices
-                starts = batch_idx * self.batch_size
-                batch["idx_vector"] = [
-                    starts + idx for idx in range(len(batch[self.vectorized_key]))
-                ]
-
-            batch_rows: list[dict[str, Any]] = []
-            for position, idx_value in enumerate(batch["idx_vector"]):
-                idx_vector = (
-                    int(idx_value.item())
-                    if isinstance(idx_value, torch.Tensor)
-                    else int(idx_value)
-                )
-                if idx_vector not in missing_idx:
-                    continue
-
-                vectorized_value = batch[self.vectorized_key][position]
-                vectorized_value = (
-                    vectorized_value.detach().cpu().numpy()
-                    if isinstance(vectorized_value, torch.Tensor)
-                    else np.asarray(vectorized_value)
-                )
-                batch_rows.append(
-                    {
-                        "idx_vector": idx_vector,
-                        self.vectorized_key: vectorized_value,
-                    }
-                )
-                filled.add(idx_vector)
-
-            if batch_rows:
-                selection_table.batch_update(batch_rows)
-
-        not_in_source = sorted(missing_idx - filled)
-        if not_in_source:
-            raise ValueError(
-                f"{len(not_in_source)} rows of the selection table in {self.table_path} have no "
-                f"sample in the source, so their {self.vectorized_key} cannot be filled: "
-                f"{not_in_source[:10]}"
-            )
-
-    def _missing_vectorized_idx(self, selection_table: Table) -> list[int]:
-        """Return the `idx_vector` values whose vector is still empty in the selection table."""
-        vector_col = get_expr_from_column_name(selection_table, self.vectorized_key)
-        return [
-            row["idx_vector"]
-            for row in selection_table.where(vector_col == None)  # noqa: E711
-            .select(selection_table.idx_vector)
-            .collect()
-        ]
-
-    def _add_rows_to_selection_table_from_dataset(
-        self,
-        select_from: Dataset,
-        selection_table: Table,
-        include_vectorized: bool = False,
-    ) -> None:
-        """Add rows from the source dataset to the selection table.
-
-        This private method iterates through the dataset in batches and populates the
-        selection table with vectorized data and metadata, skipping already processed samples.
-
-        Args:
-            select_from: The source PyTorch Dataset.
-            selection_table: The selection table to populate.
-            include_vectorized: Whether to include the vectorized data in the selection table.
-        """
-        dataloader = DataLoader(
-            select_from,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            collate_fn=self.collate_fn,
-        )
-
-        # the vectors already present in the selection table will be excluded
-        # from the batches to process to avoid duplicates and speed up processing
-        # as well as the ones with excluded labels if specified
-        to_exclude_from_batch = set(
-            [
-                row["idx_vector"]
-                for row in selection_table.select(selection_table.idx_vector).collect()
-            ]
-        )
-
-        ready_to_insert: list[dict[str, Any]] = []
-
-        for batch_idx, batch in tqdm(
-            enumerate(dataloader),
-            desc="Initializing rows for the selection table",
-            total=(
-                None if hasattr(select_from, "__len__") is False else len(dataloader)
-            ),
-        ):
-            # Stop if we've processed enough batches
-            if self.max_batches is not None and batch_idx >= self.max_batches:
-                break
-
-            if "idx_vector" not in batch:
-                starts = batch_idx * self.batch_size
-                batch["idx_vector"] = [
-                    starts + idx for idx in range(len(batch[self.vectorized_key]))
-                ]
-
-            if "idx" not in batch:
-                batch["idx"] = batch["idx_vector"]
-
-            if self.exclude_labels is not None and self.label_key in batch:
-                assert self.label_key is not None
-                to_exclude_from_batch.update(
-                    get_indices_with_labels(
-                        batch,
-                        self.label_key,
-                        self.exclude_labels,
-                        index_key="idx_vector",
-                    )
-                )
-
-            # Remove the vectors already present in the selection table to avoid duplicates and speed up processing
-            # and as well the ones with excluded labels
-            if to_exclude_from_batch:
-                batch = filter_batch_from_indices(
-                    batch,
-                    to_exclude_from_batch,
-                    index_key="idx_vector",
-                )
-
-                if len(batch) == 0:
-                    continue  # all samples already described
-
-            if self.selection_key not in batch:
-                batch[self.selection_key] = [
-                    None for _ in range(len(batch[self.vectorized_key]))
-                ]
-
-            # add newly added vectors to the exclusion set to avoid duplicates in the next batches
-            to_exclude_from_batch.update(
-                [
-                    idx.item() if isinstance(idx, torch.Tensor) else idx
-                    for idx in batch["idx_vector"]
-                ]
-            )
-            to_insert_keys = ["idx", self.selection_key]
-            if self.to_keep_schema is not None:
-                to_insert_keys.extend(list(self.to_keep_schema.keys()))
-            if self.label_key is not None and self.label_key in batch:
-                to_insert_keys.append(self.label_key)
-            if include_vectorized:
-                to_insert_keys.append(self.vectorized_key)
-
-            batch_as_list = make_batch_ready_for_table(
-                batch,
-                to_insert_keys,
-                "idx_vector",
-            )
-
-            ready_to_insert.extend(batch_as_list)
-            if len(ready_to_insert) >= self.min_pxt_insert_size:
-                selection_table.insert(ready_to_insert)
-                ready_to_insert = []
-
-        if ready_to_insert:
-            selection_table.insert(ready_to_insert)
 
     @staticmethod
     def get_selection_pxt_query(
