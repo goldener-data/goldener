@@ -1,3 +1,4 @@
+import math
 import re
 
 import numpy as np
@@ -8,10 +9,15 @@ import pixeltable as pxt
 from sklearn.cluster import BisectingKMeans, Birch, KMeans, MiniBatchKMeans
 from torch.utils.data import Dataset
 
+import goldener
 from goldener.clusterize import (
+    GoldClusteringMemoryEstimator,
+    GoldClusteringTool,
     GoldRandomClusteringTool,
     GoldClusterizer,
     GoldSKLearnClusteringTool,
+    MemoryEstimationResult,
+    MemoryScalingModel,
     get_random_chunk_assignment,
     get_chunk_assignments_from_table,
 )
@@ -1393,3 +1399,436 @@ class TestGoldClusterizer:
                 cluster_key=clusterizer.cluster_key,
                 label_key=clusterizer.label_key,
             )
+
+
+class _StubQuadraticTool(GoldClusteringTool):
+    @property
+    def memory_scaling_model(self) -> MemoryScalingModel:
+        return MemoryScalingModel.QUADRATIC
+
+    def fit(self, x: torch.Tensor, n_clusters: int) -> torch.Tensor:
+        return torch.zeros(len(x), dtype=torch.int64)
+
+    def predict(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(len(x), dtype=torch.int64)
+
+
+class TestMemoryScalingModel:
+    @pytest.mark.parametrize(
+        (
+            "model",
+            "sizes",
+            "usages",
+            "target_n",
+            "expected_target",
+            "budget",
+            "expected_n",
+        ),
+        [
+            pytest.param(
+                MemoryScalingModel.LINEAR,
+                (100, 200, 400, 800),
+                (1_500, 2_500, 4_500, 8_500),
+                2_000,
+                20_500.0,
+                10_500.0,
+                1_000,
+                id="linear_exact",
+            ),
+            pytest.param(
+                MemoryScalingModel.QUADRATIC,
+                (100, 200, 400, 800),
+                (22_000, 84_000, 328_000, 1_296_000),
+                1_000,
+                2_020_000.0,
+                510_000.0,
+                500,
+                id="quadratic_exact",
+            ),
+            pytest.param(
+                MemoryScalingModel.QUADRATIC,
+                (100, 200, 400),
+                (1_500, 2_500, 4_500),
+                1_000,
+                10_500.0,
+                6_500.0,
+                600,
+                id="quadratic_reduces_to_linear",
+            ),
+        ],
+    )
+    def test_fit_recovers_exact_curve_and_inverse_budget(
+        self,
+        model,
+        sizes,
+        usages,
+        target_n,
+        expected_target,
+        budget,
+        expected_n,
+    ):
+        predict_fn, solve_budget_fn, r2 = model.fit(sizes, usages)
+
+        assert r2 == pytest.approx(1.0, abs=1e-9)
+        assert predict_fn(target_n) == pytest.approx(expected_target, rel=1e-6)
+        assert solve_budget_fn(budget) == expected_n
+        assert solve_budget_fn(1.0) == 0
+
+    @pytest.mark.parametrize(
+        "model",
+        [MemoryScalingModel.LINEAR, MemoryScalingModel.QUADRATIC],
+        ids=["linear", "quadratic"],
+    )
+    def test_flat_curve_has_unbounded_budget_and_perfect_r2(self, model):
+        predict_fn, solve_budget_fn, r2 = model.fit((100, 200, 400), (500, 500, 500))
+
+        assert r2 == pytest.approx(1.0)
+        assert predict_fn(10_000) == pytest.approx(500.0)
+        assert solve_budget_fn(1_000.0) is None
+        assert solve_budget_fn(400.0) == 0
+
+    @pytest.mark.parametrize(
+        ("sizes", "usages", "match"),
+        [
+            pytest.param((100, 200), (100,), "same length", id="mismatched_lengths"),
+            pytest.param((100,), (100,), "At least two distinct", id="single_point"),
+            pytest.param((100, 100), (100, 200), "At least two distinct", id="dup"),
+            pytest.param((0, 100), (100, 200), "positive integers", id="non_positive"),
+        ],
+    )
+    def test_invalid_inputs_raise_value_error(self, sizes, usages, match):
+        with pytest.raises(ValueError, match=match):
+            MemoryScalingModel.LINEAR.fit(sizes, usages)
+
+
+class TestGoldClusteringMemoryEstimator:
+    def test_root_exports(self):
+        assert goldener.MemoryScalingModel is MemoryScalingModel
+        assert goldener.MemoryEstimationResult is MemoryEstimationResult
+        assert goldener.GoldClusteringMemoryEstimator is GoldClusteringMemoryEstimator
+
+    @pytest.mark.parametrize(
+        ("make_tool", "expected_model", "expected_probes"),
+        [
+            pytest.param(
+                lambda: GoldRandomClusteringTool(0),
+                MemoryScalingModel.LINEAR,
+                (256, 512, 1024, 2048, 4096),
+                id="random",
+            ),
+            pytest.param(
+                lambda: GoldSKLearnClusteringTool(KMeans(n_clusters=2, random_state=0)),
+                MemoryScalingModel.LINEAR,
+                (256, 512, 1024, 2048, 4096),
+                id="sklearn_kmeans",
+            ),
+            pytest.param(
+                lambda: _StubQuadraticTool(),
+                MemoryScalingModel.QUADRATIC,
+                (256, 512, 1024, 2048),
+                id="custom_quadratic",
+            ),
+            pytest.param(
+                lambda: GoldSKLearnClusteringTool(
+                    type(
+                        "AgglomerativeClustering",
+                        (),
+                        {"n_clusters": 2, "predict": lambda self, x: x},
+                    )()
+                ),
+                MemoryScalingModel.QUADRATIC,
+                (256, 512, 1024, 2048),
+                id="sklearn_quadratic_named",
+            ),
+        ],
+    )
+    def test_tool_memory_scaling_defaults(
+        self, make_tool, expected_model, expected_probes
+    ):
+        tool = make_tool()
+        assert tool.memory_scaling_model is expected_model
+        assert tool.default_probe_sizes == expected_probes
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            pytest.param({"input_shape": (0, 8)}, "input_shape", id="zero_rows"),
+            pytest.param({"input_shape": (10, -1)}, "input_shape", id="neg_dim"),
+            pytest.param({"n_clusters": 0}, "n_clusters", id="zero_clusters"),
+            pytest.param(
+                {"n_clusters": 20, "input_shape": (10, 8)}, "exceed", id="k_gt_b"
+            ),
+            pytest.param(
+                {"available_ram_bytes": 0}, "available_ram_bytes", id="zero_ram"
+            ),
+            pytest.param(
+                {"available_vram_bytes": -5}, "available_vram_bytes", id="neg_vram"
+            ),
+            pytest.param({"r2_threshold": 0.0}, "r2_threshold", id="zero_r2"),
+            pytest.param({"r2_threshold": 1.5}, "r2_threshold", id="gt_one_r2"),
+            pytest.param({"max_probe_time_s": 0.0}, "max_probe_time_s", id="zero_time"),
+            pytest.param({"probe_sizes": ()}, "probe_sizes", id="empty_probes"),
+        ],
+    )
+    def test_init_validation(self, kwargs, match):
+        base = {
+            "clustering_tool": GoldRandomClusteringTool(0),
+            "n_clusters": 2,
+            "input_shape": (100, 8),
+            "available_ram_bytes": 10_000,
+        }
+        base.update(kwargs)
+        with pytest.raises(ValueError, match=match):
+            GoldClusteringMemoryEstimator(**base)
+
+    @pytest.mark.parametrize(
+        (
+            "tool",
+            "ram_fn",
+            "input_shape",
+            "budget",
+            "expected_chunk",
+            "expected_n_chunks",
+        ),
+        [
+            pytest.param(
+                GoldRandomClusteringTool(0),
+                lambda n: 1_000 + 100 * n,
+                (10_000, 16),
+                2_000_000,
+                None,
+                1,
+                id="linear_full_fits",
+            ),
+            pytest.param(
+                GoldRandomClusteringTool(0),
+                lambda n: 1_000 + 100 * n,
+                (10_000, 16),
+                251_000,
+                2_500,
+                4,
+                id="linear_requires_chunking",
+            ),
+            pytest.param(
+                _StubQuadraticTool(),
+                lambda n: 1_000 + 2 * n * n,
+                (5_000, 16),
+                2_001_000,
+                1_000,
+                5,
+                id="quadratic_requires_chunking",
+            ),
+        ],
+    )
+    def test_confident_extrapolation_and_chunk_sizing(
+        self,
+        monkeypatch,
+        tool,
+        ram_fn,
+        input_shape,
+        budget,
+        expected_chunk,
+        expected_n_chunks,
+    ):
+        monkeypatch.setattr(
+            GoldClusteringMemoryEstimator,
+            "_measure_single_probe",
+            staticmethod(
+                lambda clustering_tool, n, feature_dim, n_clusters, measure_vram: (
+                    ram_fn(n),
+                    None,
+                )
+            ),
+        )
+        estimator = GoldClusteringMemoryEstimator(
+            clustering_tool=tool,
+            n_clusters=10,
+            input_shape=input_shape,
+            available_ram_bytes=budget,
+            probe_sizes=(100, 200, 400, 800),
+            isolate_probes=False,
+        )
+
+        result = estimator.estimate()
+
+        assert result.is_confident is True
+        assert result.r2_score == pytest.approx(1.0, abs=1e-6)
+        assert result.estimated_full_ram_bytes == ram_fn(input_shape[0])
+        assert result.estimated_full_vram_bytes is None
+        assert result.measured_vram_bytes is None
+        assert result.recommended_chunk_size == expected_chunk
+        assert result.recommended_n_chunks == expected_n_chunks
+        if expected_chunk is not None:
+            assert expected_n_chunks == math.ceil(input_shape[0] / expected_chunk)
+
+    @pytest.mark.parametrize(
+        ("noisy_ram_fn", "oom_above"),
+        [
+            pytest.param(
+                lambda n: {100: 10_000, 200: 90_000, 400: 20_000}.get(n, 100 * n),
+                None,
+                id="noisy_r2_triggers_budget_bracket",
+            ),
+            pytest.param(
+                lambda n: {100: 10_000, 200: 90_000, 400: 20_000}.get(n, 100 * n),
+                1_500,
+                id="noisy_r2_handles_oom_during_fallback",
+            ),
+        ],
+    )
+    def test_low_r2_triggers_conservative_fallback(
+        self, monkeypatch, noisy_ram_fn, oom_above
+    ):
+        def fake_probe(clustering_tool, n, feature_dim, n_clusters, measure_vram):
+            if oom_above is not None and n > oom_above:
+                raise MemoryError("simulated OOM")
+            return noisy_ram_fn(n), None
+
+        monkeypatch.setattr(
+            GoldClusteringMemoryEstimator,
+            "_measure_single_probe",
+            staticmethod(fake_probe),
+        )
+        budget = 200_000
+        estimator = GoldClusteringMemoryEstimator(
+            clustering_tool=GoldRandomClusteringTool(0),
+            n_clusters=10,
+            input_shape=(10_000, 16),
+            available_ram_bytes=budget,
+            probe_sizes=(100, 200, 400),
+            r2_threshold=0.99,
+            isolate_probes=False,
+        )
+
+        result = estimator.estimate()
+
+        assert result.is_confident is False
+        assert result.r2_score < 0.99
+        assert len(result.probe_sizes) > 3
+        assert result.recommended_chunk_size is not None
+        assert result.recommended_n_chunks == math.ceil(
+            10_000 / result.recommended_chunk_size
+        )
+        assert noisy_ram_fn(result.recommended_chunk_size) <= budget
+        if oom_above is not None:
+            assert result.recommended_chunk_size <= oom_above
+
+    @pytest.mark.parametrize(
+        "isolate_probes",
+        [True, False],
+        ids=["subprocess", "in_process"],
+    )
+    def test_real_probing_paths_and_random_state_preservation(self, isolate_probes):
+        tool = GoldSKLearnClusteringTool(KMeans(n_clusters=2, n_init=1), random_state=7)
+        initial_state = tool.random_state
+        assert initial_state is not None
+
+        estimator = GoldClusteringMemoryEstimator(
+            clustering_tool=tool,
+            n_clusters=2,
+            input_shape=(64, 8),
+            available_ram_bytes=2 * 1024**3,
+            probe_sizes=(16, 32),
+            max_probe_time_s=60.0,
+            isolate_probes=isolate_probes,
+        )
+        result = estimator.estimate()
+
+        assert result.probe_sizes == (16, 32)
+        assert len(result.measured_ram_bytes) == 2
+        assert all(val >= 0 for val in result.measured_ram_bytes)
+        assert result.recommended_chunk_size is None
+        assert result.recommended_n_chunks == 1
+        assert tool.random_state is not None
+        assert _same_random_state(tool.random_state, initial_state)
+
+    def test_max_probe_time_guard_stops_probing_early(self, monkeypatch):
+        probed: list[int] = []
+        clock = {"now": 0.0}
+
+        def fake_perf_counter() -> float:
+            return clock["now"]
+
+        def fake_probe(clustering_tool, n, feature_dim, n_clusters, measure_vram):
+            probed.append(n)
+            clock["now"] += 5.0
+            return 1_000 + 10 * n, None
+
+        monkeypatch.setattr("goldener.clusterize.time.perf_counter", fake_perf_counter)
+        monkeypatch.setattr(
+            GoldClusteringMemoryEstimator,
+            "_measure_single_probe",
+            staticmethod(fake_probe),
+        )
+
+        estimator = GoldClusteringMemoryEstimator(
+            clustering_tool=GoldRandomClusteringTool(0),
+            n_clusters=10,
+            input_shape=(10_000, 8),
+            available_ram_bytes=10_000_000,
+            probe_sizes=(100, 200, 400, 800),
+            max_probe_time_s=4.0,
+            isolate_probes=False,
+        )
+        result = estimator.estimate()
+
+        assert probed == [100]
+        assert result.probe_sizes == (100,)
+        assert result.is_confident is False
+        assert result.recommended_chunk_size == 100
+        assert result.recommended_n_chunks == 100
+
+    def test_vram_budget_with_mocked_cuda_and_cpu_fallback_warning(
+        self, monkeypatch, caplog
+    ):
+        vram_state = {"peak": 0}
+
+        class _CudaStubTool(GoldClusteringTool):
+            def fit(self, x: torch.Tensor, n_clusters: int) -> torch.Tensor:
+                vram_state["peak"] = 1_000 + 500 * len(x)
+                return torch.zeros(len(x), dtype=torch.int64)
+
+            def predict(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.zeros(len(x), dtype=torch.int64)
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 1_000)
+        monkeypatch.setattr(
+            torch.cuda, "max_memory_allocated", lambda: vram_state["peak"]
+        )
+
+        estimator = GoldClusteringMemoryEstimator(
+            clustering_tool=_CudaStubTool(),
+            n_clusters=10,
+            input_shape=(2_000, 8),
+            available_ram_bytes=10 * 1024**3,
+            available_vram_bytes=250_000,
+            probe_sizes=(100, 400),
+            isolate_probes=False,
+        )
+        result = estimator.estimate()
+
+        assert result.is_confident is True
+        assert result.measured_vram_bytes == (50_000, 200_000)
+        assert result.estimated_full_vram_bytes == 1_000_000
+        assert result.recommended_chunk_size == 500
+        assert result.recommended_n_chunks == 4
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="goldener.clusterize"):
+            cpu_result = GoldClusteringMemoryEstimator(
+                clustering_tool=_CudaStubTool(),
+                n_clusters=10,
+                input_shape=(64, 8),
+                available_ram_bytes=10 * 1024**3,
+                available_vram_bytes=250_000,
+                probe_sizes=(16, 32),
+                isolate_probes=False,
+            ).estimate()
+
+        assert cpu_result.measured_vram_bytes is None
+        assert cpu_result.estimated_full_vram_bytes is None
+        assert "CUDA is not available" in caplog.text
