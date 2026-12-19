@@ -33,7 +33,7 @@ def test_mmd_permutation_test(distance, exponent):
     generator = torch.Generator().manual_seed(10)
     tool = GoldMMDMatchingTool(distance, generator=generator)
     with pytest.raises(ValueError, match="fit"):
-        tool.detect(query)
+        tool.match(query)
     tool.fit(reference)
     with pytest.raises(ValueError, match="feature width"):
         tool.detect(torch.ones(2, 3))

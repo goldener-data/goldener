@@ -112,7 +112,7 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
             tolerance_factor: Positive multiple of the machine epsilon used to
                 count floating-point ties with the observed MMD².
             generator: Optional caller-owned generator advanced by matching.
-                If None, a new unseeded generator is created.
+                If None, a new torch generator is created with Pytorch default seed.
 
         Raises:
             ValueError: If `n_permutations` or `tolerance_factor` is not positive.
@@ -173,8 +173,6 @@ class GoldMMDMatchingTool(GoldDatasetMatchingTool):
 
         Args:
             pooled: Vectors shaped `(num_vectors, feature_dim)`.
-            distance: Metric defining the kernel: exp(-distance) for cosine and
-                exp(-distance² / 2) for Euclidean distance.
 
         Returns:
             Symmetric kernel matrix shaped `(num_vectors, num_vectors)`.
