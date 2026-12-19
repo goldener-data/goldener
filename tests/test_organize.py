@@ -200,6 +200,28 @@ class TestGoldClusterizedBatchSampler:
         shuffled_again_indices = [idx for batch in batch_sampler for idx in batch]
         assert shuffled_indices != shuffled_again_indices
 
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_iteration_random_state(self, clusterizer, vector_descriptor, shuffle):
+        dataset = DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)])
+        batch_sampler = GoldClusterizedBatchSampler(
+            dataset=dataset,
+            clusterizer=clusterizer,
+            batch_size=5,
+            descriptor=vector_descriptor,
+            vectorizer=None,
+            force_same_size=True,
+            shuffle=shuffle,
+            generator=None,
+        )
+        rng_state = torch.random.get_rng_state()
+        batches = [batch for batch in batch_sampler]
+        if shuffle:
+            assert not torch.equal(torch.random.get_rng_state(), rng_state)
+        else:
+            assert torch.equal(torch.random.get_rng_state(), rng_state)
+        assert len(batches) == 4
+        assert sorted(idx for batch in batches for idx in batch) == list(range(20))
+
     def test_multi_size_cluster(self, vector_descriptor):
         table_path = "unit_test.clusterizer_batcher"
 
