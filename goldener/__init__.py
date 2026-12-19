@@ -24,10 +24,13 @@ Most of the main classes are re-exported at the root of the package, e.g. `from 
 """
 
 from goldener.clusterize import (
+    GoldClusteringMemoryEstimator,
     GoldClusteringTool,
     GoldSKLearnClusteringTool,
     GoldRandomClusteringTool,
     GoldClusterizer,
+    MemoryEstimationResult,
+    MemoryScalingModel,
 )
 from goldener.describe import (
     GoldDescriptor,
@@ -103,10 +106,13 @@ from goldener.weigh import (
 __all__ = (
     "GoldDatasetMatchingTool",
     "GoldMMDMatchingTool",
+    "GoldClusteringMemoryEstimator",
     "GoldClusteringTool",
     "GoldSKLearnClusteringTool",
     "GoldRandomClusteringTool",
     "GoldClusterizer",
+    "MemoryEstimationResult",
+    "MemoryScalingModel",
     "GoldDescriptor",
     "GoldPredictionAnalysisTool",
     "GoldHardPredictionAnalysisTool",
