@@ -36,11 +36,11 @@ def test_mmd_permutation_test(distance, exponent):
         tool.match(query)
     tool.fit(reference)
     with pytest.raises(ValueError, match="feature width"):
-        tool.detect(torch.ones(2, 3))
+        tool.match(torch.ones(2, 3))
     reference.zero_()
     state = tool.random_state
     assert torch.equal(state, generator.get_state())
-    result = tool.detect(query)
+    result = tool.match(query)
     assert result["mmd2"] == pytest.approx(
         2 * (1 - torch.exp(torch.tensor(-exponent)).item())
     )
@@ -48,9 +48,9 @@ def test_mmd_permutation_test(distance, exponent):
     assert not torch.equal(state, generator.get_state())
     tool.update_random_state(state)
     assert torch.equal(state, generator.get_state())
-    assert tool.detect(query) == result
+    assert tool.match(query) == result
     tool.fit(query[:1])
-    assert tool.detect(query) == pytest.approx({"mmd2": 0.0, "p_value": 1.0})
+    assert tool.match(query) == pytest.approx({"mmd2": 0.0, "p_value": 1.0})
 
 
 @pytest.mark.parametrize(
