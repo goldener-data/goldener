@@ -850,6 +850,47 @@ class TestGoldDensityWeigher:
             == sample_scores
         )
 
+    def test_getter_normalizes_all_labels_independently(self):
+        table = pxt.create_table(
+            "unit_test.label_grouped_scores",
+            source=[
+                # label a: sample 0 has two vectors, sample 1 has one vector
+                {"idx": 0, "idx_vector": 10, "label": "a", "weight": 1.0},
+                {"idx": 0, "idx_vector": 11, "label": "a", "weight": 3.0},
+                {"idx": 1, "idx_vector": 12, "label": "a", "weight": 4.0},
+                # label b: different raw score range
+                {"idx": 2, "idx_vector": 20, "label": "b", "weight": 100.0},
+                {"idx": 2, "idx_vector": 21, "label": "b", "weight": 300.0},
+                {"idx": 3, "idx_vector": 22, "label": "b", "weight": 400.0},
+                # label c: all-zero group
+                {"idx": 4, "idx_vector": 30, "label": "c", "weight": 0.0},
+                {"idx": 5, "idx_vector": 31, "label": "c", "weight": 0.0},
+            ],
+        )
+
+        per_label = GoldDensityWeigher.get_weights_per_idx(
+            table, label_key="label", normalize=True
+        )
+
+        assert per_label == pytest.approx(
+            {0: 0.5, 1: 1.0, 2: 0.5, 3: 1.0, 4: 0.0, 5: 0.0}
+        )
+        assert GoldDensityWeigher.get_weights_per_idx(
+            table, label_key="label", label_value="b"
+        ) == pytest.approx({2: 0.5, 3: 1.0})
+        assert GoldDensityWeigher.get_weights_per_idx(
+            table, label_key="label", normalize=False
+        ) == {0: 2.0, 1: 4.0, 2: 200.0, 3: 400.0, 4: 0.0, 5: 0.0}
+
+        merged = {}
+        for label_value in ("a", "b", "c"):
+            merged.update(
+                GoldDensityWeigher.get_weights_per_idx(
+                    table, label_key="label", label_value=label_value
+                )
+            )
+        assert per_label == pytest.approx(merged)
+
     @pytest.mark.parametrize("random_state", [None, 42], ids=["unseeded", "seeded"])
     @pytest.mark.parametrize("partial_chunk", [False, True], ids=["whole", "partial"])
     def test_interrupted_chunk_resume_skips_committed_tool_calls(
@@ -1081,8 +1122,17 @@ class TestGoldDensityWeigher:
         ) == pytest.approx(
             {idx: score / max(selected.values()) for idx, score in selected.items()}
         )
-        with pytest.raises(ValueError, match="label_value must also be provided"):
-            weigher.get_weights_per_idx(result, label_key="label")
+        all_labels = weigher.get_weights_per_idx(result, label_key="label")
+        assert all_labels == pytest.approx(
+            {
+                **weigher.get_weights_per_idx(
+                    result, label_key="label", label_value="a"
+                ),
+                **weigher.get_weights_per_idx(
+                    result, label_key="label", label_value="b"
+                ),
+            }
+        )
         with pytest.raises(RuntimeError, match="No scores found"):
             weigher.get_weights_per_idx(result, label_key="label", label_value="absent")
 
