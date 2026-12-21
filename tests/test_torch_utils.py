@@ -13,6 +13,7 @@ from goldener.torch_utils import (
     ResetableTorchIterableDataset,
     get_unique_values_in_tensor,
     shuffle_list,
+    check_cuda_available,
 )
 
 
@@ -312,3 +313,25 @@ class TestShuffleList:
     def test_singleton_list(self):
         out = shuffle_list([42], generator=torch.Generator().manual_seed(0))
         assert out == [42]
+
+
+class TestCheckCudaAvailable:
+    @pytest.mark.parametrize(
+        ("cuda_available", "warn", "expect_warning"),
+        [
+            pytest.param(True, False, False, id="available_no_warn"),
+            pytest.param(True, True, False, id="available_warn_enabled"),
+            pytest.param(False, False, False, id="unavailable_no_warn"),
+            pytest.param(False, True, True, id="unavailable_warns"),
+        ],
+    )
+    def test_check_cuda_available(
+        self, monkeypatch, caplog, cuda_available, warn, expect_warning
+    ):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="goldener.torch_utils"):
+            result = check_cuda_available(warn_if_unavailable=warn)
+
+        assert result is cuda_available
+        assert ("CUDA is not available" in caplog.text) is expect_warning
