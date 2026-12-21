@@ -16,6 +16,7 @@ and group summaries. Dataset and table orchestration persist the results.
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
@@ -161,6 +162,36 @@ class PredictionAnalysis:
             else None,
         )
 
+    @staticmethod
+    def _probabilities_to_list(
+        probabilities: torch.Tensor | None,
+    ) -> list[float | None] | None:
+        """Convert probabilities to a JSON-safe list, replacing missing values by None.
+
+        Missing target and non-target classes are stored as NaN in the tensors, which is
+        not valid JSON and cannot be written to a Pixeltable Json column.
+        """
+        if probabilities is None:
+            return None
+        return [
+            None if math.isnan(probability) else probability
+            for probability in probabilities.tolist()
+        ]
+
+    @staticmethod
+    def _list_to_probabilities(
+        probabilities: list[float | None] | None,
+    ) -> torch.Tensor | None:
+        """Convert a list of probabilities back to a tensor, restoring missing values as NaN."""
+        if probabilities is None:
+            return None
+        return torch.tensor(
+            [
+                float("nan") if probability is None else probability
+                for probability in probabilities
+            ]
+        )
+
     def to_dict(self) -> dict:
         """Serialize the analysis as a dictionary."""
         return {
@@ -171,15 +202,11 @@ class PredictionAnalysis:
             "min_score": self.min_score,
             "max_score": self.max_score,
             "mode": self.mode,
-            "min_target_probability": (
-                self.min_target_probability.tolist()
-                if self.min_target_probability is not None
-                else None
+            "min_target_probability": self._probabilities_to_list(
+                self.min_target_probability
             ),
-            "max_non_target_probability": (
-                self.max_non_target_probability.tolist()
-                if self.max_non_target_probability is not None
-                else None
+            "max_non_target_probability": self._probabilities_to_list(
+                self.max_non_target_probability
             ),
         }
 
@@ -194,12 +221,12 @@ class PredictionAnalysis:
             min_score=data["min_score"],
             max_score=data["max_score"],
             mode=data["mode"],
-            min_target_probability=torch.tensor(data["min_target_probability"])
-            if data.get("min_target_probability") is not None
-            else None,
-            max_non_target_probability=torch.tensor(data["max_non_target_probability"])
-            if data.get("max_non_target_probability") is not None
-            else None,
+            min_target_probability=cls._list_to_probabilities(
+                data.get("min_target_probability")
+            ),
+            max_non_target_probability=cls._list_to_probabilities(
+                data.get("max_non_target_probability")
+            ),
         )
 
 
