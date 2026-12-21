@@ -266,6 +266,22 @@ for cluster_id in range(n_clusters):
 
 ```
 
+When clustering a large dataset under an explicit RAM (or CUDA VRAM) budget, `GoldClusteringMemoryEstimator` probes the clustering tool on small synthetic batches and recommends a safe `chunk` size for `GoldClusterizer`:
+
+```python
+from goldener import GoldClusteringMemoryEstimator, GoldSKLearnClusteringTool
+from sklearn.cluster import KMeans
+
+estimator = GoldClusteringMemoryEstimator(
+    clustering_tool=GoldSKLearnClusteringTool(KMeans(n_clusters=10)),
+    n_clusters=10,
+    input_shape=(50_000, 128),
+    available_ram_bytes=512 * 1024 * 1024,
+)
+result = estimator.estimate()
+# Pass `chunk=result.recommended_chunk_size` to `GoldClusterizer(...)` (`None` if full data fits).
+```
+
 ## Reducing dimensionality
 
 Depending on the dataset (size, data type, task), the computation tackled by Goldener can be quite resource intensive and time consuming. The dimensionality reduction aims to reduce the memory footprint and increase the speed for the downstream task. It can be quite useful to adapt the computation to the hardware constraints or access results in time constrained situation.

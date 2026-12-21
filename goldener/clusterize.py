@@ -7,21 +7,39 @@ when selecting or splitting it, and to balance the batches during training (`gol
 - `GoldClusteringTool` is the abstract interface of the clustering algorithms.
 - `GoldSKLearnClusteringTool` wraps a scikit-learn clustering estimator providing `predict` and `n_clusters`.
 - `GoldRandomClusteringTool` chunks the data randomly into clusters of almost equal size.
+- `MemoryScalingModel`, `MemoryEstimationResult`, and `GoldClusteringMemoryEstimator` estimate
+  peak RAM/VRAM usage and recommend safe chunk sizes for `GoldClusterizer`.
 - `GoldClusterizer` runs the clustering on a whole dataset of vectors, possibly in chunks, and stores the cluster
   assignments locally (one per vector by default, a sample with multiple vectors can then have multiple clusters).
   A companion view persists chunk membership for resumed clustering.
 """
 
+import copy
+import gc
+import json
 import math
+import os
+import pickle
+import subprocess
+import sys
+import threading
+import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import Enum
 from logging import getLogger
+from pathlib import Path
 from typing import Callable, Any
 
 import numpy as np
 import pixeltable as pxt
+import psutil
 from pixeltable import Error, Query
 from pixeltable.catalog import Table
+from scipy.optimize import nnls
+from typing_extensions import assert_never
 
 import torch
 from sklearn.base import ClusterMixin
@@ -48,12 +66,170 @@ from goldener.utils import (
     filter_batch_from_indices,
 )
 
+_resource: Any = None
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - Windows
+    pass
+
 
 logger = getLogger(__name__)
 
 
+class MemoryScalingModel(Enum):
+    """Parametric memory scaling models used to extrapolate clustering memory probes.
+
+    LINEAR: Ordinary least squares linear regression ($a_0 + a_1 n$), suited for
+        algorithms whose working memory scales linearly with sample count (such as
+        `KMeans`, `MiniBatchKMeans`, and `GoldRandomClusteringTool`).
+    QUADRATIC: Non-negative quadratic regression via `scipy.optimize.nnls`
+        ($a_0 + a_1 n + a_2 n^2$ with $a_0, a_1, a_2 \\ge 0$), suited for algorithms
+        that materialize $O(n^2)$ pairwise structures (such as `AgglomerativeClustering`
+        or `SpectralClustering`).
+    """
+
+    LINEAR = "linear"
+    QUADRATIC = "quadratic"
+
+    @staticmethod
+    def _compute_r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+        """Return the coefficient of determination ($R^2$) between observed and fitted values."""
+        ss_res = float(np.sum((y_true - y_pred) ** 2))
+        ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+        if ss_tot <= 0.0:
+            return 1.0 if ss_res <= 1e-12 else 0.0
+        return float(1.0 - ss_res / ss_tot)
+
+    @staticmethod
+    def _fit_linear(
+        sizes: np.ndarray,
+        usages: np.ndarray,
+    ) -> tuple[Callable[[float], float], Callable[[float], int | None], float]:
+        """Fit $a_0 + a_1 n$ via OLS and return predictor, budget solver, and $R^2$."""
+        slope, intercept = np.polyfit(sizes, usages, 1)
+        a0 = float(intercept)
+        a1 = float(slope)
+        y_pred = a0 + a1 * sizes
+        r2 = MemoryScalingModel._compute_r2(usages, y_pred)
+
+        def predict(n: float) -> float:
+            return max(0.0, a0 + a1 * n)
+
+        def solve_budget(budget_bytes: float) -> int | None:
+            if budget_bytes < a0:
+                return 0
+            if a1 <= 1e-12:
+                return None
+            return int(math.floor((budget_bytes - a0) / a1 + 1e-9))
+
+        return predict, solve_budget, r2
+
+    @staticmethod
+    def _fit_quadratic(
+        sizes: np.ndarray,
+        usages: np.ndarray,
+    ) -> tuple[Callable[[float], float], Callable[[float], int | None], float]:
+        """Fit $a_0 + a_1 n + a_2 n^2$ via NNLS and return predictor, budget solver, and $R^2$."""
+        scale = float(np.max(sizes))
+        u = sizes / scale
+        design = np.column_stack([np.ones_like(u), u, u**2])
+        coeffs, _ = nnls(design, usages)
+        a0 = float(coeffs[0])
+        a1 = float(coeffs[1] / scale)
+        a2 = float(coeffs[2] / (scale**2))
+        y_pred = a0 + a1 * sizes + a2 * (sizes**2)
+        r2 = MemoryScalingModel._compute_r2(usages, y_pred)
+
+        def predict(n: float) -> float:
+            return max(0.0, a0 + a1 * n + a2 * (n**2))
+
+        def solve_budget(budget_bytes: float) -> int | None:
+            if budget_bytes < a0:
+                return 0
+            rem = budget_bytes - a0
+            if a2 > 1e-18:
+                disc = a1**2 + 4.0 * a2 * rem
+                n_est = (-a1 + math.sqrt(max(0.0, disc))) / (2.0 * a2)
+                return int(math.floor(n_est + 1e-9))
+            if a1 > 1e-12:
+                return int(math.floor(rem / a1 + 1e-9))
+            return None
+
+        return predict, solve_budget, r2
+
+    @property
+    def min_probe_points(self) -> int:
+        """Minimum number of distinct probe sizes required to fit this scaling model."""
+        if self is MemoryScalingModel.LINEAR:
+            return 2
+        elif self is MemoryScalingModel.QUADRATIC:
+            return 3
+        else:
+            assert_never(self)
+
+    def fit(
+        self,
+        probe_sizes: Sequence[int],
+        measured_bytes: Sequence[int],
+    ) -> tuple[Callable[[float], float], Callable[[float], int | None], float]:
+        """Fit the scaling curve to probed sample sizes and measured peak memory bytes.
+
+        Args:
+            probe_sizes: Positive sample counts probed, containing at least two distinct
+                sizes for `LINEAR` or at least three distinct sizes for `QUADRATIC`.
+            measured_bytes: Measured peak memory delta in bytes corresponding to `probe_sizes`.
+
+        Returns:
+            A 3-tuple `(predict, solve_budget, r2_score)`:
+            - `predict(n)`: Returns estimated peak memory in bytes for sample count `n`.
+            - `solve_budget(budget_bytes)`: Returns the largest integer sample count whose
+              predicted memory is at most `budget_bytes`, `0` if even `n = 1` exceeds the
+              intercept, or `None` if the fitted curve is flat/non-increasing.
+            - `r2_score`: Coefficient of determination ($R^2$) on the probe measurements.
+
+        Raises:
+            ValueError: If `probe_sizes` and `measured_bytes` have mismatched lengths,
+                fewer distinct sizes than required by the model (`2` for `LINEAR`,
+                `3` for `QUADRATIC`), or non-positive probe sizes.
+        """
+        if len(probe_sizes) != len(measured_bytes):
+            raise ValueError(
+                "probe_sizes and measured_bytes must have the same length."
+            )
+        min_points = self.min_probe_points
+        if len(probe_sizes) < min_points or len(set(probe_sizes)) < min_points:
+            raise ValueError(
+                f"At least {min_points} distinct probe sizes are required to fit "
+                f"the {self.value} scaling model."
+            )
+        if any(size <= 0 for size in probe_sizes):
+            raise ValueError("All probe sizes must be positive integers.")
+
+        sizes_arr = np.asarray(probe_sizes, dtype=np.float64)
+        usages_arr = np.asarray(measured_bytes, dtype=np.float64)
+
+        if self is MemoryScalingModel.LINEAR:
+            return self._fit_linear(sizes_arr, usages_arr)
+        elif self is MemoryScalingModel.QUADRATIC:
+            return self._fit_quadratic(sizes_arr, usages_arr)
+        else:
+            assert_never(self)
+
+
 class GoldClusteringTool(ABC):
     """Run clustering on input vectors."""
+
+    @property
+    def memory_scaling_model(self) -> MemoryScalingModel:
+        """Memory scaling model assumed when extrapolating memory probes."""
+        return MemoryScalingModel.LINEAR
+
+    @property
+    def default_probe_sizes(self) -> tuple[int, ...]:
+        """Default laptop-safe sample sizes used when probing memory usage."""
+        if self.memory_scaling_model is MemoryScalingModel.QUADRATIC:
+            return (256, 512, 1024, 2048)
+        return (256, 512, 1024, 2048, 4096)
 
     @abstractmethod
     def fit(self, x: torch.Tensor, n_clusters: int) -> torch.Tensor:
@@ -340,6 +516,25 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
         tool: The wrapped scikit-learn clustering estimator.
     """
 
+    _QUADRATIC_ESTIMATOR_NAMES: frozenset[str] = frozenset(
+        {
+            "AgglomerativeClustering",
+            "AffinityPropagation",
+            "OPTICS",
+            "SpectralClustering",
+        }
+    )
+
+    @property
+    def memory_scaling_model(self) -> MemoryScalingModel:
+        """Return `QUADRATIC` for known $O(n^2)$ sklearn estimators, otherwise `LINEAR`."""
+        if any(
+            cls.__name__ in self._QUADRATIC_ESTIMATOR_NAMES
+            for cls in type(self.tool).__mro__
+        ):
+            return MemoryScalingModel.QUADRATIC
+        return MemoryScalingModel.LINEAR
+
     def __init__(
         self,
         tool: ClusterMixin,
@@ -480,6 +675,851 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
         )
         x_np = x.detach().cpu().numpy()
         return torch.from_numpy(self.tool.predict(x_np))
+
+
+@dataclass(frozen=True)
+class MemoryEstimationResult:
+    """Result of clustering memory estimation and chunk sizing.
+
+    Attributes:
+        estimated_full_ram_bytes: Estimated peak RAM delta in bytes for clustering all
+            `B` vectors at once.
+        estimated_full_vram_bytes: Estimated peak CUDA VRAM delta in bytes for clustering
+            all `B` vectors at once, or `None` when VRAM budgeting is not active.
+        recommended_chunk_size: Recommended maximum chunk size (`GoldClusterizer.chunk`)
+            to fit within the provided memory budget(s), or `None` when the full input
+            fits without chunking.
+        recommended_n_chunks: Number of chunks required (`1` when `recommended_chunk_size`
+            is `None`, otherwise `ceil(B / recommended_chunk_size)`).
+        r2_score: Coefficient of determination ($R^2$) of the fitted scaling model on the
+            initial probe measurements (minimum across RAM and active VRAM fits).
+        is_confident: Whether `r2_score >= r2_threshold` (the Crispy confidence gate).
+            When `False`, a conservative verified bracketed fallback search was used.
+        probe_sizes: Sample counts actually probed during estimation, sorted ascending.
+        measured_ram_bytes: Measured peak RAM delta in bytes aligned with `probe_sizes`.
+        measured_vram_bytes: Measured peak CUDA VRAM delta in bytes aligned with
+            `probe_sizes`, or `None` when VRAM budgeting is not active.
+    """
+
+    estimated_full_ram_bytes: int
+    estimated_full_vram_bytes: int | None
+    recommended_chunk_size: int | None
+    recommended_n_chunks: int
+    r2_score: float
+    is_confident: bool
+    probe_sizes: tuple[int, ...]
+    measured_ram_bytes: tuple[int, ...]
+    measured_vram_bytes: tuple[int, ...] | None
+
+
+class GoldClusteringMemoryEstimator:
+    """Estimate peak memory usage and recommend a safe chunk size for a `GoldClusteringTool`.
+
+    The estimator probes `clustering_tool.fit` on synthetic `torch.float32` tensors of shape
+    `(n, C)` for small sample counts `n`, measures peak RSS delta (and peak CUDA VRAM delta
+    when `available_vram_bytes` is provided and CUDA is available), and fits the tool's
+    `MemoryScalingModel`:
+    - `MemoryScalingModel.LINEAR`: OLS linear regression ($a_0 + a_1 n$).
+    - `MemoryScalingModel.QUADRATIC`: Non-negative quadratic regression via
+      `scipy.optimize.nnls` ($a_0 + a_1 n + a_2 n^2$).
+
+    Memory budgets (`available_ram_bytes`, `available_vram_bytes`) are always supplied
+    explicitly by the caller (no automatic hardware RAM/VRAM detection or hidden safety
+    margin). Input dtype is assumed to match the caller's target data (`torch.float32` for
+    synthetic probes), and dimensionality reduction is outside the estimator's scope (pass
+    the post-reduction `(B, C)` shape).
+
+    A confidence gate (`r2_score >= r2_threshold`, default `0.99`) decides whether the
+    parametric extrapolation is trusted directly:
+    - When `r2_score >= r2_threshold`, `is_confident` is `True` and the full-size estimate
+      and inverse budget solver determine `recommended_chunk_size` directly.
+    - When `r2_score < r2_threshold`, `is_confident` is `False` and a conservative verified
+      bracketed search runs (within `max_probe_time_s`) to find the largest verified safe
+      chunk size without risking OOM.
+
+    When `isolate_probes=True` (the default), each probe runs in a fresh Python subprocess
+    for accurate peak RSS delta measurement, OOM survival, and strict per-probe deadline
+    enforcement via `max_probe_time_s`. When `isolate_probes=False` (or if `clustering_tool`
+    cannot be pickled), probes execute in-process while preserving the tool's `random_state`
+    if supported; in-process mode checks `max_probe_time_s` before launching each probe,
+    but cannot preempt an already-running C/scikit-learn `fit()` call.
+
+    Attributes:
+        clustering_tool: The `GoldClusteringTool` instance to profile.
+        n_clusters: Number of clusters passed to `clustering_tool.fit`.
+        input_shape: Target `(B, C)` shape (total vector count and feature dimension).
+        available_ram_bytes: Explicit caller-provided RAM budget in bytes.
+        available_vram_bytes: Optional explicit caller-provided CUDA VRAM budget in bytes.
+        probe_sizes: Optional custom probe sample counts; defaults to
+            `clustering_tool.default_probe_sizes` clamped to `[n_clusters, B]`.
+        r2_threshold: Minimum $R^2$ required to trust direct scaling-model extrapolation.
+        max_probe_time_s: Optional wall-clock guard in seconds across all probes. Enforced
+            strictly per probe when `isolate_probes=True`; checked between probes when
+            `isolate_probes=False`.
+        isolate_probes: Whether to run each probe in an isolated subprocess.
+    """
+
+    _PROBE_SENTINEL: str = "__GOLDENER_PROBE_JSON__:"
+    _POLL_INTERVAL_S: float = 0.01
+    _FALLBACK_MAX_STEPS: int = 8
+    _FALLBACK_REL_TOL: float = 0.05
+
+    def __init__(
+        self,
+        clustering_tool: GoldClusteringTool,
+        n_clusters: int,
+        input_shape: tuple[int, int],
+        available_ram_bytes: int,
+        available_vram_bytes: int | None = None,
+        probe_sizes: tuple[int, ...] | None = None,
+        r2_threshold: float = 0.99,
+        max_probe_time_s: float | None = 30.0,
+        isolate_probes: bool = True,
+    ) -> None:
+        """Initialize the GoldClusteringMemoryEstimator.
+
+        Args:
+            clustering_tool: The `GoldClusteringTool` to estimate memory usage for.
+            n_clusters: Positive number of clusters; must not exceed `input_shape[0]`.
+            input_shape: Two-element `(B, C)` tuple with total vector count `B > 0`
+                and feature dimension `C > 0`.
+            available_ram_bytes: Explicit positive RAM budget in bytes.
+            available_vram_bytes: Optional explicit positive CUDA VRAM budget in bytes.
+            probe_sizes: Optional tuple of positive integer probe sizes. When `None`,
+                uses `clustering_tool.default_probe_sizes` filtered to `[n_clusters, B]`.
+            r2_threshold: Confidence gate threshold in `(0.0, 1.0]`. Defaults to `0.99`.
+            max_probe_time_s: Optional positive wall-clock time limit in seconds across
+                all probes. Defaults to `30.0`. When `isolate_probes=False`, remaining
+                time is checked before launching each probe, but an in-flight C/sklearn
+                `fit()` call cannot be preempted (use `isolate_probes=True` for strict
+                per-probe deadline enforcement).
+            isolate_probes: Whether to isolate each probe in a fresh subprocess.
+                Defaults to `True`.
+
+        Raises:
+            ValueError: If `input_shape`, `n_clusters`, budgets, `probe_sizes`,
+                `r2_threshold`, or `max_probe_time_s` have invalid values.
+        """
+        if len(input_shape) != 2 or input_shape[0] <= 0 or input_shape[1] <= 0:
+            raise ValueError(
+                f"input_shape must be a (B, C) tuple of positive integers, got {input_shape}."
+            )
+        validate_scalar(
+            n_clusters,
+            "n_clusters",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        if n_clusters > input_shape[0]:
+            raise ValueError(
+                f"n_clusters ({n_clusters}) cannot exceed input_shape[0] ({input_shape[0]})."
+            )
+        validate_scalar(
+            available_ram_bytes,
+            "available_ram_bytes",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            available_vram_bytes,
+            "available_vram_bytes",
+            kind="integer",
+            allow_none=True,
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            r2_threshold,
+            "r2_threshold",
+            kind="real",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        if r2_threshold > 1.0:
+            raise ValueError(f"r2_threshold must be in (0.0, 1.0], got {r2_threshold}.")
+        validate_scalar(
+            max_probe_time_s,
+            "max_probe_time_s",
+            kind="real",
+            allow_none=True,
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        if probe_sizes is not None:
+            if len(probe_sizes) == 0 or any(size <= 0 for size in probe_sizes):
+                raise ValueError(
+                    "probe_sizes must be a non-empty tuple of positive integers."
+                )
+
+        self.clustering_tool = clustering_tool
+        self.n_clusters = n_clusters
+        self.input_shape = (int(input_shape[0]), int(input_shape[1]))
+        self.available_ram_bytes = int(available_ram_bytes)
+        self.available_vram_bytes = (
+            int(available_vram_bytes) if available_vram_bytes is not None else None
+        )
+        self.probe_sizes = probe_sizes
+        self.r2_threshold = float(r2_threshold)
+        self.max_probe_time_s = (
+            float(max_probe_time_s) if max_probe_time_s is not None else None
+        )
+        self.isolate_probes = isolate_probes
+
+    @staticmethod
+    def _get_ru_maxrss_bytes() -> int:
+        """Return the current process's kernel peak RSS in bytes on Unix, or `0` on Windows."""
+        if _resource is None:
+            return 0
+        raw = int(_resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss)
+        return raw if sys.platform == "darwin" else raw * 1024
+
+    @staticmethod
+    def _measure_single_probe(
+        clustering_tool: GoldClusteringTool,
+        n: int,
+        feature_dim: int,
+        n_clusters: int,
+        measure_vram: bool,
+    ) -> tuple[int, int | None]:
+        """Run one synthetic `torch.float32` probe and return `(peak_ram_delta, peak_vram_delta)`."""
+        gc.collect()
+        proc = psutil.Process(os.getpid())
+        baseline_rss = int(proc.memory_info().rss)
+        baseline_hwm = GoldClusteringMemoryEstimator._get_ru_maxrss_bytes()
+
+        baseline_vram = 0
+        if measure_vram:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            baseline_vram = int(torch.cuda.memory_allocated())
+
+        polled_peak_rss = baseline_rss
+        stop_event = threading.Event()
+
+        def _poll_rss() -> None:
+            nonlocal polled_peak_rss
+            while not stop_event.is_set():
+                try:
+                    rss = int(proc.memory_info().rss)
+                    if rss > polled_peak_rss:
+                        polled_peak_rss = rss
+                except psutil.Error:
+                    break
+                stop_event.wait(GoldClusteringMemoryEstimator._POLL_INTERVAL_S)
+
+        poller = threading.Thread(target=_poll_rss, daemon=True)
+        poller.start()
+
+        try:
+            gen = torch.Generator().manual_seed(0)
+            x = torch.randn((n, feature_dim), dtype=torch.float32, generator=gen)
+            polled_peak_rss = max(polled_peak_rss, int(proc.memory_info().rss))
+            clustering_tool.fit(x, n_clusters)
+            polled_peak_rss = max(polled_peak_rss, int(proc.memory_info().rss))
+        finally:
+            stop_event.set()
+            poller.join(timeout=1.0)
+
+        polled_peak_rss = max(polled_peak_rss, int(proc.memory_info().rss))
+        polled_delta = max(0, polled_peak_rss - baseline_rss)
+
+        final_hwm = GoldClusteringMemoryEstimator._get_ru_maxrss_bytes()
+        hwm_delta = max(0, final_hwm - baseline_hwm) if final_hwm > baseline_hwm else 0
+        peak_ram_delta = max(polled_delta, hwm_delta)
+
+        peak_vram_delta: int | None = None
+        if measure_vram:
+            torch.cuda.synchronize()
+            peak_vram_delta = max(
+                0, int(torch.cuda.max_memory_allocated()) - baseline_vram
+            )
+
+        return peak_ram_delta, peak_vram_delta
+
+    @staticmethod
+    def _run_subprocess_worker() -> None:
+        """Subprocess entry point: unpickle probe spec from stdin and emit JSON metrics."""
+        payload = pickle.loads(sys.stdin.buffer.read())
+        try:
+            ram_bytes, vram_bytes = GoldClusteringMemoryEstimator._measure_single_probe(
+                clustering_tool=payload["clustering_tool"],
+                n=payload["n"],
+                feature_dim=payload["feature_dim"],
+                n_clusters=payload["n_clusters"],
+                measure_vram=payload["measure_vram"],
+            )
+            result: dict[str, Any] = {
+                "ram_bytes": ram_bytes,
+                "vram_bytes": vram_bytes,
+                "oom": False,
+            }
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            result = {"ram_bytes": None, "vram_bytes": None, "oom": True}
+        print(
+            f"{GoldClusteringMemoryEstimator._PROBE_SENTINEL}{json.dumps(result)}",
+            flush=True,
+        )
+
+    def _resolve_probe_sizes(self) -> tuple[int, ...]:
+        """Filter or generate sorted unique probe sizes within `[n_clusters, B]`."""
+        total_vectors = self.input_shape[0]
+        min_points = self.clustering_tool.memory_scaling_model.min_probe_points
+        raw_sizes = (
+            self.probe_sizes
+            if self.probe_sizes is not None
+            else self.clustering_tool.default_probe_sizes
+        )
+        filtered = sorted(
+            {int(s) for s in raw_sizes if self.n_clusters <= s <= total_vectors}
+        )
+        if len(filtered) >= min_points:
+            return tuple(filtered)
+        available_distinct = total_vectors - self.n_clusters + 1
+        if available_distinct <= min_points:
+            return tuple(range(self.n_clusters, total_vectors + 1))
+        target_count = min(max(len(raw_sizes), min_points, 3), 4, available_distinct)
+        generated = sorted(
+            {
+                int(round(val))
+                for val in np.geomspace(
+                    self.n_clusters, total_vectors, num=target_count
+                )
+            }
+        )
+        generated = [s for s in generated if self.n_clusters <= s <= total_vectors]
+        if self.n_clusters not in generated:
+            generated.insert(0, self.n_clusters)
+        if total_vectors not in generated:
+            generated.append(total_vectors)
+        return tuple(sorted(set(generated)))
+
+    def _should_measure_vram(self) -> bool:
+        """Return whether CUDA VRAM measurement is active."""
+        if self.available_vram_bytes is None:
+            return False
+        if not torch.cuda.is_available():
+            logger.warning(
+                "available_vram_bytes was provided, but CUDA is not available; "
+                "skipping VRAM measurement."
+            )
+            return False
+        return True
+
+    def _fits_budget(self, ram_bytes: int, vram_bytes: int | None) -> bool:
+        """Return whether measured or predicted memory fits within all active budgets."""
+        if ram_bytes > self.available_ram_bytes:
+            return False
+        if (
+            self.available_vram_bytes is not None
+            and vram_bytes is not None
+            and vram_bytes > self.available_vram_bytes
+        ):
+            return False
+        return True
+
+    def _remaining_time_s(self, start_time: float) -> float | None:
+        """Return remaining wall-clock probe time in seconds, or `None` if unbounded."""
+        if self.max_probe_time_s is None:
+            return None
+        return max(0.0, self.max_probe_time_s - (time.perf_counter() - start_time))
+
+    def _probe_in_process(
+        self,
+        n: int,
+        measure_vram: bool,
+    ) -> tuple[int | None, int | None, bool, bool]:
+        """Run one probe in-process while preserving `clustering_tool` random state."""
+        saved_state = getattr(self.clustering_tool, "random_state", None)
+        update_random_state = getattr(self.clustering_tool, "update_random_state", None)
+        state_snapshot = copy.deepcopy(saved_state) if saved_state is not None else None
+        try:
+            ram_bytes, vram_bytes = self._measure_single_probe(
+                clustering_tool=self.clustering_tool,
+                n=n,
+                feature_dim=self.input_shape[1],
+                n_clusters=self.n_clusters,
+                measure_vram=measure_vram,
+            )
+            return ram_bytes, vram_bytes, False, False
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return None, None, True, False
+        finally:
+            if state_snapshot is not None and callable(update_random_state):
+                update_random_state(state_snapshot)
+
+    def _probe_subprocess(
+        self,
+        n: int,
+        measure_vram: bool,
+        timeout_s: float | None,
+    ) -> tuple[int | None, int | None, bool, bool]:
+        """Run one probe in an isolated Python subprocess."""
+        payload = pickle.dumps(
+            {
+                "clustering_tool": self.clustering_tool,
+                "n": n,
+                "feature_dim": self.input_shape[1],
+                "n_clusters": self.n_clusters,
+                "measure_vram": measure_vram,
+            }
+        )
+        env = os.environ.copy()
+        package_root = str(Path(__file__).resolve().parent.parent)
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        if package_root not in existing_pythonpath.split(os.pathsep):
+            env["PYTHONPATH"] = (
+                f"{package_root}{os.pathsep}{existing_pythonpath}"
+                if existing_pythonpath
+                else package_root
+            )
+        cmd = [
+            sys.executable,
+            "-c",
+            "from goldener.clusterize import GoldClusteringMemoryEstimator; "
+            "GoldClusteringMemoryEstimator._run_subprocess_worker()",
+        ]
+        try:
+            completed = subprocess.run(
+                cmd,
+                input=payload,
+                capture_output=True,
+                timeout=timeout_s,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                f"Memory probe at n={n} timed out after {timeout_s:.2f}s."
+                if timeout_s is not None
+                else f"Memory probe at n={n} timed out."
+            )
+            return None, None, False, True
+
+        if completed.returncode != 0:
+            stderr_text = completed.stderr.decode("utf-8", errors="replace").strip()
+            logger.warning(
+                f"Isolated memory probe at n={n} exited with code {completed.returncode}"
+                + (f": {stderr_text[-300:]}" if stderr_text else ".")
+            )
+            return None, None, True, False
+
+        stdout_text = completed.stdout.decode("utf-8", errors="replace")
+        for line in reversed(stdout_text.splitlines()):
+            if line.startswith(self._PROBE_SENTINEL):
+                parsed = json.loads(line[len(self._PROBE_SENTINEL) :])
+                return (
+                    parsed["ram_bytes"],
+                    parsed["vram_bytes"],
+                    bool(parsed["oom"]),
+                    False,
+                )
+
+        raise RuntimeError(
+            f"Isolated memory probe at n={n} produced no parseable output."
+        )
+
+    def _run_probe(
+        self,
+        n: int,
+        measure_vram: bool,
+        start_time: float,
+        use_subprocess: bool,
+    ) -> tuple[int | None, int | None, bool, bool]:
+        """Dispatch a single probe respecting the wall-clock time guard."""
+        remaining = self._remaining_time_s(start_time)
+        if remaining is not None and remaining <= 0.0:
+            return None, None, False, True
+        if use_subprocess:
+            return self._probe_subprocess(n, measure_vram, timeout_s=remaining)
+        return self._probe_in_process(n, measure_vram)
+
+    def _compute_chunks(self, max_safe_size: int | None) -> tuple[int | None, int]:
+        """Convert a maximum safe chunk size into `(recommended_chunk_size, recommended_n_chunks)`.
+
+        Raises:
+            RuntimeError: If `max_safe_size` is smaller than `self.n_clusters`.
+        """
+        total_vectors = self.input_shape[0]
+        if max_safe_size is None or max_safe_size >= total_vectors:
+            return None, 1
+        if max_safe_size < self.n_clusters:
+            raise RuntimeError(
+                "No chunk size at least n_clusters fits the provided memory budget."
+            )
+        chunk_size = int(max_safe_size)
+        return chunk_size, math.ceil(total_vectors / chunk_size)
+
+    def _run_fallback_search(
+        self,
+        measured_by_size: dict[int, tuple[int, int | None]],
+        upper_unsafe_n: int | None,
+        measure_vram: bool,
+        start_time: float,
+        use_subprocess: bool,
+    ) -> int:
+        """Run a conservative verified bracketed search when extrapolation is not confident.
+
+        Raises:
+            RuntimeError: If no verified chunk size at least `self.n_clusters` fits the budget.
+        """
+        total_vectors = self.input_shape[0]
+        safe_sizes = [
+            n
+            for n, (ram_b, vram_b) in measured_by_size.items()
+            if self._fits_budget(ram_b, vram_b)
+        ]
+        unsafe_sizes = [
+            n
+            for n, (ram_b, vram_b) in measured_by_size.items()
+            if not self._fits_budget(ram_b, vram_b)
+        ]
+        if upper_unsafe_n is not None:
+            unsafe_sizes.append(upper_unsafe_n)
+
+        if not safe_sizes and self.n_clusters not in measured_by_size:
+            remaining = self._remaining_time_s(start_time)
+            if remaining is None or remaining > 0.0:
+                ram_b, vram_b, oom, timed_out = self._run_probe(
+                    self.n_clusters, measure_vram, start_time, use_subprocess
+                )
+                if not timed_out and not oom and ram_b is not None:
+                    measured_by_size[self.n_clusters] = (ram_b, vram_b)
+                    if self._fits_budget(ram_b, vram_b):
+                        safe_sizes.append(self.n_clusters)
+                    else:
+                        unsafe_sizes.append(self.n_clusters)
+
+        if not safe_sizes:
+            raise RuntimeError(
+                "No chunk size at least n_clusters fits the provided memory budget."
+            )
+
+        n_low = max(safe_sizes)
+        n_high: int | None = min(unsafe_sizes) if unsafe_sizes else None
+
+        if n_low >= total_vectors:
+            return total_vectors
+
+        steps_used = 0
+
+        # Phase 1: cautiously expand by 2x until hitting the budget, B, or time guard.
+        while (
+            n_high is None
+            and n_low < total_vectors
+            and steps_used < self._FALLBACK_MAX_STEPS
+        ):
+            remaining = self._remaining_time_s(start_time)
+            if remaining is not None and remaining <= 0.0:
+                break
+            nxt = min(total_vectors, n_low * 2)
+            if nxt <= n_low:
+                break
+            steps_used += 1
+            ram_b, vram_b, oom, timed_out = self._run_probe(
+                nxt, measure_vram, start_time, use_subprocess
+            )
+            if timed_out:
+                break
+            if oom or ram_b is None:
+                n_high = nxt
+                break
+            measured_by_size[nxt] = (ram_b, vram_b)
+            if self._fits_budget(ram_b, vram_b):
+                n_low = nxt
+            else:
+                n_high = nxt
+                break
+
+        # Phase 2: binary search inside [n_low, n_high] to tighten the verified safe bound.
+        while (
+            n_high is not None
+            and steps_used < self._FALLBACK_MAX_STEPS
+            and (n_high - n_low) / max(1, n_high) > self._FALLBACK_REL_TOL
+        ):
+            remaining = self._remaining_time_s(start_time)
+            if remaining is not None and remaining <= 0.0:
+                break
+            mid = (n_low + n_high) // 2
+            if mid <= n_low or mid >= n_high:
+                break
+            steps_used += 1
+            ram_b, vram_b, oom, timed_out = self._run_probe(
+                mid, measure_vram, start_time, use_subprocess
+            )
+            if timed_out:
+                break
+            if oom or ram_b is None:
+                n_high = mid
+                continue
+            measured_by_size[mid] = (ram_b, vram_b)
+            if self._fits_budget(ram_b, vram_b):
+                n_low = mid
+            else:
+                n_high = mid
+
+        return n_low
+
+    @staticmethod
+    def _collect_sorted_measurements(
+        measured_by_size: dict[int, tuple[int, int | None]],
+        measure_vram: bool,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...] | None]:
+        """Return size-sorted `(probe_sizes, ram_bytes, vram_bytes)` tuples."""
+        sorted_sizes = tuple(sorted(measured_by_size))
+        ram_vals = tuple(measured_by_size[n][0] for n in sorted_sizes)
+        if not measure_vram:
+            return sorted_sizes, ram_vals, None
+        vram_list: list[int] = []
+        for n in sorted_sizes:
+            vram = measured_by_size[n][1]
+            vram_list.append(0 if vram is None else vram)
+        return sorted_sizes, ram_vals, tuple(vram_list)
+
+    def estimate(self) -> MemoryEstimationResult:
+        """Probe `clustering_tool` and estimate memory usage and safe chunk sizing.
+
+        Returns:
+            A `MemoryEstimationResult` containing extrapolated full-dataset memory usage,
+            chunk recommendation (`recommended_chunk_size=None` and `recommended_n_chunks=1`
+            when the full dataset fits), $R^2$ confidence diagnostics, and probe measurements.
+
+        Raises:
+            RuntimeError: If even the smallest probe fails to complete within the memory
+                or wall-clock time limits, or if no chunk size at least `n_clusters` fits
+                the provided memory budget.
+        """
+        total_vectors = self.input_shape[0]
+        measure_vram = self._should_measure_vram()
+        initial_sizes = self._resolve_probe_sizes()
+        start_time = time.perf_counter()
+
+        use_subprocess = self.isolate_probes
+        if use_subprocess:
+            try:
+                pickle.dumps(self.clustering_tool)
+            except (pickle.PicklingError, AttributeError, TypeError):
+                logger.warning(
+                    "Clustering tool cannot be pickled for subprocess isolation; "
+                    "falling back to in-process probing."
+                )
+                use_subprocess = False
+
+        measured_by_size: dict[int, tuple[int, int | None]] = {}
+        upper_unsafe_n: int | None = None
+
+        for idx, probe_n in enumerate(initial_sizes):
+            if idx > 0:
+                remaining = self._remaining_time_s(start_time)
+                if remaining is not None and remaining <= 0.0:
+                    logger.warning(
+                        f"Stopping memory probes after {idx} runs due to "
+                        f"max_probe_time_s={self.max_probe_time_s}s."
+                    )
+                    break
+
+            ram_b, vram_b, oom, timed_out = self._run_probe(
+                probe_n, measure_vram, start_time, use_subprocess
+            )
+            if timed_out:
+                break
+            if oom or ram_b is None:
+                upper_unsafe_n = probe_n
+                break
+
+            measured_by_size[probe_n] = (ram_b, vram_b)
+            if not self._fits_budget(ram_b, vram_b):
+                upper_unsafe_n = probe_n
+                break
+
+        if not measured_by_size:
+            if upper_unsafe_n is not None and upper_unsafe_n <= self.n_clusters:
+                raise RuntimeError(
+                    "No chunk size at least n_clusters fits the provided memory budget."
+                )
+            raise RuntimeError(
+                "Memory estimation failed: no probe completed within the provided "
+                "memory and time limits."
+            )
+
+        sorted_sizes, ram_vals, vram_vals = self._collect_sorted_measurements(
+            measured_by_size, measure_vram
+        )
+        scaling_model = self.clustering_tool.memory_scaling_model
+        min_points = scaling_model.min_probe_points
+
+        # Too few distinct probes to fit the model (e.g., small [n_clusters, B] range or early stop).
+        if len(sorted_sizes) < min_points:
+            verified_safe_n = self._run_fallback_search(
+                measured_by_size=measured_by_size,
+                upper_unsafe_n=upper_unsafe_n,
+                measure_vram=measure_vram,
+                start_time=start_time,
+                use_subprocess=use_subprocess,
+            )
+            rec_chunk, rec_n_chunks = self._compute_chunks(verified_safe_n)
+
+            final_sizes, final_ram, final_vram = self._collect_sorted_measurements(
+                measured_by_size, measure_vram
+            )
+            est_ram, est_vram = self._estimate_full_usage(
+                measured_by_size=measured_by_size,
+                final_sizes=final_sizes,
+                final_ram=final_ram,
+                final_vram=final_vram,
+                scaling_model=scaling_model,
+                measure_vram=measure_vram,
+            )
+            return MemoryEstimationResult(
+                estimated_full_ram_bytes=est_ram,
+                estimated_full_vram_bytes=est_vram,
+                recommended_chunk_size=rec_chunk,
+                recommended_n_chunks=rec_n_chunks,
+                r2_score=0.0,
+                is_confident=False,
+                probe_sizes=final_sizes,
+                measured_ram_bytes=final_ram,
+                measured_vram_bytes=final_vram,
+            )
+
+        ram_predict, ram_solve, ram_r2 = scaling_model.fit(sorted_sizes, ram_vals)
+        est_full_ram = (
+            measured_by_size[total_vectors][0]
+            if total_vectors in measured_by_size
+            else max(0, int(round(ram_predict(total_vectors))))
+        )
+
+        vram_solve: Callable[[float], int | None] | None = None
+        est_full_vram: int | None = None
+        r2_score = ram_r2
+
+        if vram_vals is not None:
+            vram_predict, vram_solve, vram_r2 = scaling_model.fit(
+                sorted_sizes, vram_vals
+            )
+            est_full_vram = (
+                measured_by_size[total_vectors][1]
+                if total_vectors in measured_by_size
+                else max(0, int(round(vram_predict(total_vectors))))
+            )
+            r2_score = min(ram_r2, vram_r2)
+
+        is_confident = r2_score >= self.r2_threshold
+
+        if is_confident:
+            if upper_unsafe_n is None and self._fits_budget(
+                est_full_ram, est_full_vram
+            ):
+                rec_chunk, rec_n_chunks = None, 1
+            else:
+                ram_limit_n = ram_solve(self.available_ram_bytes)
+                vram_limit_n = (
+                    vram_solve(self.available_vram_bytes)
+                    if vram_solve is not None and self.available_vram_bytes is not None
+                    else None
+                )
+                bounds = [
+                    n
+                    for n in (total_vectors, ram_limit_n, vram_limit_n)
+                    if n is not None
+                ]
+                if upper_unsafe_n is not None:
+                    bounds.append(upper_unsafe_n - 1)
+                rec_chunk, rec_n_chunks = self._compute_chunks(min(bounds))
+            return MemoryEstimationResult(
+                estimated_full_ram_bytes=est_full_ram,
+                estimated_full_vram_bytes=est_full_vram,
+                recommended_chunk_size=rec_chunk,
+                recommended_n_chunks=rec_n_chunks,
+                r2_score=r2_score,
+                is_confident=True,
+                probe_sizes=sorted_sizes,
+                measured_ram_bytes=ram_vals,
+                measured_vram_bytes=vram_vals,
+            )
+
+        logger.info(
+            f"Memory scaling fit R^2={r2_score:.4f} is below r2_threshold={self.r2_threshold:.4f}; "
+            "running conservative verified fallback search."
+        )
+        verified_safe_n = self._run_fallback_search(
+            measured_by_size=measured_by_size,
+            upper_unsafe_n=upper_unsafe_n,
+            measure_vram=measure_vram,
+            start_time=start_time,
+            use_subprocess=use_subprocess,
+        )
+        rec_chunk, rec_n_chunks = self._compute_chunks(verified_safe_n)
+
+        final_sizes, final_ram, final_vram = self._collect_sorted_measurements(
+            measured_by_size, measure_vram
+        )
+        est_full_ram, est_full_vram = self._estimate_full_usage(
+            measured_by_size=measured_by_size,
+            final_sizes=final_sizes,
+            final_ram=final_ram,
+            final_vram=final_vram,
+            scaling_model=scaling_model,
+            measure_vram=measure_vram,
+        )
+
+        return MemoryEstimationResult(
+            estimated_full_ram_bytes=est_full_ram,
+            estimated_full_vram_bytes=est_full_vram,
+            recommended_chunk_size=rec_chunk,
+            recommended_n_chunks=rec_n_chunks,
+            r2_score=r2_score,
+            is_confident=False,
+            probe_sizes=final_sizes,
+            measured_ram_bytes=final_ram,
+            measured_vram_bytes=final_vram,
+        )
+
+    def _estimate_full_usage(
+        self,
+        measured_by_size: dict[int, tuple[int, int | None]],
+        final_sizes: tuple[int, ...],
+        final_ram: tuple[int, ...],
+        final_vram: tuple[int, ...] | None,
+        scaling_model: MemoryScalingModel,
+        measure_vram: bool,
+    ) -> tuple[int, int | None]:
+        """Estimate full `(B, C)` RAM and optional VRAM usage from collected probes."""
+        total_vectors = self.input_shape[0]
+        if total_vectors in measured_by_size:
+            return (
+                measured_by_size[total_vectors][0],
+                measured_by_size[total_vectors][1] if measure_vram else None,
+            )
+
+        fit_model: MemoryScalingModel | None = None
+        if len(final_sizes) >= scaling_model.min_probe_points:
+            fit_model = scaling_model
+        elif len(final_sizes) >= MemoryScalingModel.LINEAR.min_probe_points:
+            fit_model = MemoryScalingModel.LINEAR
+
+        if fit_model is not None:
+            ram_pred, _, _ = fit_model.fit(final_sizes, final_ram)
+            est_ram = max(0, int(round(ram_pred(total_vectors))))
+            est_vram: int | None = None
+            if final_vram is not None:
+                vram_pred, _, _ = fit_model.fit(final_sizes, final_vram)
+                est_vram = max(0, int(round(vram_pred(total_vectors))))
+            return est_ram, est_vram
+
+        only_n = final_sizes[0]
+        est_ram = int(round(final_ram[0] * total_vectors / only_n))
+        est_vram = (
+            int(round(final_vram[0] * total_vectors / only_n))
+            if final_vram is not None
+            else None
+        )
+        return est_ram, est_vram
 
 
 class GoldClusterizer(GoldDoerWithTable):
