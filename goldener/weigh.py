@@ -1397,34 +1397,40 @@ class GoldDensityWeigher(GoldDoerWithTable):
 
         Sample scores are aggregated, then optionally clipped, then normalized.
         By default, each returned score is divided by the largest returned score
-        when it is positive; all-zero scores remain zero. The default
-        `statistics.mean` avoids overflow when aggregating large finite scores.
+        in its normalization group when it is positive; all-zero scores remain
+        zero. The default `statistics.mean` avoids overflow when aggregating
+        large finite scores.
 
         Args:
             table: PixelTable table in which every vector has a score.
             weight_key: Column containing raw vector scores. Defaults to "weight".
             idx_key: "idx" aggregates vectors belonging to each sample;
                 "idx_vector" returns individual vector scores. Defaults to "idx".
-            label_key: Optional label column to filter. Requires `label_value`.
-            label_value: Label to select when `label_key` is provided.
+            label_key: Optional label column to filter or to group by. When
+                provided without `label_value`, scores are normalized separately
+                for each label and the returned mapping contains all labels.
+            label_value: Label to select when `label_key` is provided. If None,
+                all labels in `label_key` are returned with per-label
+                normalization.
             aggregation: Function applied to each sample's vector scores.
                 Defaults to the arithmetic mean. Ignored for "idx_vector".
             normalize: Whether to divide by the maximum returned score after
-                filtering and aggregation. Defaults to True. False returns raw
-                or aggregated scores without rescaling.
+                filtering and aggregation within each normalization group.
+                Defaults to True. False returns raw or aggregated scores without
+                rescaling.
             max_raw_score: Optional maximum for the returned raw scores. Scores
                 above it are set to it and smaller scores are unchanged. It is
                 applied after sample aggregation (or directly to vector scores
                 for "idx_vector") and before normalization, so the clipped
-                maximum becomes the normalization reference. Must be finite and
-                positive. Defaults to None, which disables clipping.
+                maximum becomes the normalization reference for its group. Must
+                be finite and positive. Defaults to None, which disables
+                clipping.
 
         Returns:
             A dictionary mapping the requested sample or vector indices to weights.
 
         Raises:
-            ValueError: If `label_key` is provided without `label_value`, or if
-                `max_raw_score` is not a finite positive number.
+            ValueError: If `max_raw_score` is not a finite positive number.
             RuntimeError: If any vector in the table lacks a score, or no scores
                 are found for the requested filter.
         """
@@ -1446,40 +1452,66 @@ class GoldDensityWeigher(GoldDoerWithTable):
 
         idx_vector_col = get_expr_from_column_name(table, "idx_vector")
         idx_col = get_expr_from_column_name(table, "idx")
-        pool: Table | Query = table
-        if label_key is not None:
-            if label_value is None:
-                raise ValueError(
-                    "If label_key is provided, label_value must also be provided."
-                )
-            label_col = get_expr_from_column_name(table, label_key)
-            pool = pool.where(label_col == label_value)
 
-        rows = pool.select(idx_col, idx_vector_col, weight_col).collect()
-        scores: dict[int, float]
-        if idx_key == "idx_vector":
-            scores = {int(row["idx_vector"]): float(row[weight_key]) for row in rows}
+        label_values: list[str | None]
+        if label_key is None:
+            label_values = [None]
         else:
-            scores_per_index = defaultdict(list)
-            for row in rows:
-                scores_per_index[int(row["idx"])].append(float(row[weight_key]))
+            label_col = get_expr_from_column_name(table, label_key)
+            if label_value is None:
+                label_values = [
+                    row[label_key]
+                    for row in table.select(label_col).distinct().collect()
+                ]
+            else:
+                label_values = [label_value]
 
-            scores = {
-                idx: aggregation(index_scores)
-                for idx, index_scores in scores_per_index.items()
-            }
-
-        if not scores:
+        if not label_values:
             raise RuntimeError(
                 "No scores found for the specified index key and label filter."
             )
 
-        if max_raw_score is not None:
-            scores = {idx: min(score, max_raw_score) for idx, score in scores.items()}
+        scores: dict[int, float] = {}
+        for selected_label in label_values:
+            pool: Table | Query = table
+            if label_key is not None:
+                label_col = get_expr_from_column_name(table, label_key)
+                pool = pool.where(label_col == selected_label)
 
-        if normalize:
-            max_score = np.max(list(scores.values()))
-            if max_score > 0:
-                scores = {idx: score / max_score for idx, score in scores.items()}
+            rows = pool.select(idx_col, idx_vector_col, weight_col).collect()
+            group_scores: dict[int, float]
+            if idx_key == "idx_vector":
+                group_scores = {
+                    int(row["idx_vector"]): float(row[weight_key]) for row in rows
+                }
+            else:
+                scores_per_index: dict[int, list[float]] = defaultdict(list)
+                for row in rows:
+                    scores_per_index[int(row["idx"])].append(float(row[weight_key]))
+
+                group_scores = {
+                    idx: aggregation(index_scores)
+                    for idx, index_scores in scores_per_index.items()
+                }
+
+            if not group_scores:
+                raise RuntimeError(
+                    "No scores found for the specified index key and label filter."
+                )
+
+            if max_raw_score is not None:
+                group_scores = {
+                    idx: min(score, max_raw_score)
+                    for idx, score in group_scores.items()
+                }
+
+            if normalize:
+                max_score = np.max(list(group_scores.values()))
+                if max_score > 0:
+                    group_scores = {
+                        idx: score / max_score for idx, score in group_scores.items()
+                    }
+
+            scores.update(group_scores)
 
         return scores
