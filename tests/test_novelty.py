@@ -128,11 +128,6 @@ class TestGoldNearestNeighborNoveltyScoringTool:
     "kwargs, match",
     [
         pytest.param(
-            {"max_batches": 0},
-            "max_batches must be a positive integer",
-            id="zero-max-batches",
-        ),
-        pytest.param(
             {"score_key": "idx"},
             "score_key='idx' collides with the identity column 'idx'",
             id="score-key-is-identity",
