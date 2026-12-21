@@ -16,7 +16,7 @@ and group summaries. Dataset and table orchestration persist the results.
 from __future__ import annotations
 
 import logging
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
@@ -34,6 +34,7 @@ from goldener.clusterize import get_random_chunk_assignment
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import filter_batch_from_indices
 from goldener.do import GoldDoerWithTable
+from goldener.profile import GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,
@@ -203,7 +204,7 @@ class PredictionAnalysis:
         )
 
 
-class GoldPredictionAnalysisTool(ABC):
+class GoldPredictionAnalysisTool(GoldTool):
     """Compute per-vector severity and one summary for a vector group.
 
     Attributes:

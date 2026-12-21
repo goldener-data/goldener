@@ -11,15 +11,16 @@ individual samples.
   discrepancy and a permutation test on the pooled group memberships.
 """
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 
 import torch
 
 from goldener.distance import DistanceType
+from goldener.profile import GoldTool
 from goldener.utils import validate_batched_tensor, validate_scalar
 
 
-class GoldDatasetMatchingTool(ABC):
+class GoldDatasetMatchingTool(GoldTool):
     """Compare a query population to a fitted reference in a shared feature space.
 
     Attributes:

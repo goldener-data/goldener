@@ -10,7 +10,7 @@ The embedding tools are used by the `goldener.describe.GoldDescriptor` to comput
   (concatenation, addition, average, max) into a single embedding.
 """
 
-from abc import abstractmethod, ABC
+from abc import abstractmethod
 from typing_extensions import assert_never
 from typing import Dict, List, Callable, Any
 
@@ -19,8 +19,10 @@ from enum import Enum
 
 import torch
 
+from goldener.profile import GoldTool
 
-class GoldEmbeddingTool(ABC):
+
+class GoldEmbeddingTool(GoldTool):
     """Abstract base class for embedding extraction from models.
 
     This class defines the interface for embedding tools that can embed and optionally

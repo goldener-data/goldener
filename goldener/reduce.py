@@ -10,7 +10,7 @@ on high dimensional embeddings:
 """
 
 import logging
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from typing import Any
 
 import numpy as np
@@ -22,13 +22,14 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.random_projection import GaussianRandomProjection
 
+from goldener.profile import GoldTool
 from goldener.utils import validate_batched_tensor
 
 
 logger = logging.getLogger(__name__)
 
 
-class GoldReductionTool(ABC):
+class GoldReductionTool(GoldTool):
     """Reduce the dimensionality of 2D vectors.
 
     Base class for all dimensionality reduction tools.
