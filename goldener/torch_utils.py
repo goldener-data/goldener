@@ -299,3 +299,19 @@ def shuffle_list(items: list[T], generator: torch.Generator) -> list[T]:
     return [
         items[int(i)] for i in torch.randperm(len(items), generator=generator).tolist()
     ]
+
+
+def check_cuda_available(warn_if_unavailable: bool = False) -> bool:
+    """Return whether CUDA is available, optionally logging a warning if not.
+
+    Args:
+        warn_if_unavailable: Whether to emit a warning when CUDA is unavailable.
+            Defaults to `False`.
+
+    Returns:
+        `True` when `torch.cuda.is_available()` is `True`, otherwise `False`.
+    """
+    available = bool(torch.cuda.is_available())
+    if not available and warn_if_unavailable:
+        logger.warning("CUDA is not available; skipping GPU/VRAM operations.")
+    return available

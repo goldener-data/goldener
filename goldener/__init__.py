@@ -19,18 +19,16 @@ already done:
 - `goldener.weigh`: compute per-sample weights from embedding-space density.
 - `goldener.analyze`: analyze the predictions (loss or probability) of a model on a dataset.
 - `goldener.match`: compare vector distributions with specialized tools.
+- `goldener.profile`: estimate memory usage and recommend chunk sizes for tools.
 
 Most of the main classes are re-exported at the root of the package, e.g. `from goldener import GoldSplitter`.
 """
 
 from goldener.clusterize import (
-    GoldClusteringMemoryEstimator,
     GoldClusteringTool,
     GoldSKLearnClusteringTool,
     GoldRandomClusteringTool,
     GoldClusterizer,
-    MemoryEstimationResult,
-    MemoryScalingModel,
 )
 from goldener.describe import (
     GoldDescriptor,
@@ -67,6 +65,14 @@ from goldener.novelty import (
     GoldNearestNeighborNoveltyScoringTool,
     GoldNoveltyScorer,
     GoldNoveltyScoringTool,
+)
+from goldener.profile import (
+    GoldExtrapolator,
+    GoldLinearExtrapolator,
+    GoldMemoryEstimator,
+    GoldQuadraticExtrapolator,
+    GoldTool,
+    MemoryEstimationResult,
 )
 from goldener.pxt_utils import GoldPxtTorchDataset
 from goldener.reduce import (
@@ -106,13 +112,10 @@ from goldener.weigh import (
 __all__ = (
     "GoldDatasetMatchingTool",
     "GoldMMDMatchingTool",
-    "GoldClusteringMemoryEstimator",
     "GoldClusteringTool",
     "GoldSKLearnClusteringTool",
     "GoldRandomClusteringTool",
     "GoldClusterizer",
-    "MemoryEstimationResult",
-    "MemoryScalingModel",
     "GoldDescriptor",
     "GoldPredictionAnalysisTool",
     "GoldHardPredictionAnalysisTool",
@@ -130,6 +133,12 @@ __all__ = (
     "GoldNoveltyScoringTool",
     "GoldNearestNeighborNoveltyScoringTool",
     "GoldNoveltyScorer",
+    "GoldExtrapolator",
+    "GoldLinearExtrapolator",
+    "GoldMemoryEstimator",
+    "GoldQuadraticExtrapolator",
+    "GoldTool",
+    "MemoryEstimationResult",
     "GoldPxtTorchDataset",
     "GoldReductionTool",
     "GoldReductionToolWithFit",
