@@ -234,11 +234,15 @@ def test_max_batches_rejects_invalid_values(make_doer, value):
     ("name", "value"),
     [
         ("min_pxt_insert_size", 0),
+        ("min_pxt_insert_size", -1),
         ("min_pxt_insert_size", 1.5),
+        ("min_pxt_insert_size", True),
         ("batch_size", 0),
+        ("batch_size", -1),
         ("batch_size", True),
         ("num_workers", -1),
         ("num_workers", 1.5),
+        ("num_workers", True),
     ],
 )
 def test_table_doer_rejects_invalid_numeric_arguments(name, value):

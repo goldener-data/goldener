@@ -117,10 +117,10 @@ class GoldDoerWithTable(GoldDoer):
             label_key: Optional key for label stratification.
 
         Raises:
-            ValueError: If `min_pxt_insert_size`, `batch_size` or `num_workers` is
-                invalid, if a key attribute is named after an identity column, if key
-                attributes share the same value, or if `to_keep_schema` defines an
-                identity column.
+            ValueError: If `max_batches`, `min_pxt_insert_size`, `batch_size` or
+                `num_workers` is invalid, if a key attribute is named after an
+                identity column, if key attributes share the same value, or if
+                `to_keep_schema` defines an identity column.
         """
         validate_scalar(
             min_pxt_insert_size,
