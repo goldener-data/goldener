@@ -567,34 +567,6 @@ class TestGoldClusterizer:
             source_rows.append(row)
         return pxt.create_table(path, source=source_rows, if_exists="replace_force")
 
-    def test_cluster_table_creation_from_table(self):
-        src_path = "unit_test.src_cluster_table_input"
-        cluster_path = "unit_test.test_cluster_from_table"
-
-        src_table = self._make_src_table(src_path, n=5)
-
-        clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=False,
-        )
-
-        cluster_table = clusterizer._cluster_table_from_table(
-            cluster_from=src_table,
-            old_cluster_table=None,
-        )
-
-        assert set(cluster_table.columns()) >= {
-            "idx",
-            "idx_vector",
-            clusterizer.cluster_key,
-        }
-        row_indices = [
-            row["idx_vector"]
-            for row in cluster_table.select(cluster_table.idx_vector).collect()
-        ]
-        assert set(row_indices) == set(range(5))
-
     def test_cluster_table_from_table_when_missing_vectorized(self):
         src_path = "unit_test.src_cluster_table_invalid"
         src_table = pxt.create_table(
@@ -609,10 +581,7 @@ class TestGoldClusterizer:
         )
 
         with pytest.raises(ValueError, match="does not contain the required column"):
-            clusterizer._cluster_table_from_table(
-                cluster_from=src_table,
-                old_cluster_table=None,
-            )
+            clusterizer.cluster_in_table(src_table, n_clusters=2)
 
     def test_cluster_table_from_dataset(self):
         table_path = "unit_test.test_cluster_initialize"
@@ -626,10 +595,7 @@ class TestGoldClusterizer:
             allow_existing=False,
         )
 
-        cluster_table = clusterizer._cluster_table_from_dataset(
-            cluster_from=dataset,
-            old_cluster_table=None,
-        )
+        cluster_table = clusterizer.cluster_in_table(dataset, n_clusters=2)
 
         assert set(cluster_table.columns()) >= {
             clusterizer.vectorized_key,
@@ -677,70 +643,28 @@ class TestGoldClusterizer:
         ]
         assert set(distinct_clusters).issubset(set(range(4)))
 
-    def test_cluster_in_table_from_table(self):
-        src_path = "unit_test.src_cluster_table"
-        cluster_path = "unit_test.test_cluster_from_table_full"
-
-        src_table = self._make_src_table(src_path, n=20)
-
+    @pytest.mark.parametrize(
+        "include_vectorized_in_table", [False, True], ids=["omitted", "stored"]
+    )
+    def test_cluster_in_table_from_table(self, include_vectorized_in_table):
+        src_table = self._make_src_table("unit_test.src_cluster_table", n=20)
         clusterizer = GoldClusterizer(
-            table_path=cluster_path,
+            table_path="unit_test.test_cluster_from_table_full",
             clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
+            include_vectorized_in_table=include_vectorized_in_table,
         )
 
         cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=4)
 
-        assert cluster_table.count() == 20
-        assert (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-            == 20
-        )
-        distinct_clusters = [
-            row[clusterizer.cluster_key]
-            for row in cluster_table.select(cluster_table[clusterizer.cluster_key])
-            .distinct()
-            .collect()
-        ]
-        assert set(distinct_clusters).issubset(set(range(4)))
-
-    def test_cluster_in_table_from_table_with_vectorized_included(self):
-        src_path = "unit_test.src_cluster_table"
-        cluster_path = "unit_test.test_cluster_from_table_full"
-
-        src_table = self._make_src_table(src_path, n=20)
-
-        clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-            include_vectorized_in_table=True,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=4)
-
-        assert cluster_table.count() == 20
-        assert (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-            == 20
-        )
-        distinct_clusters = [
-            row[clusterizer.cluster_key]
-            for row in cluster_table.select(cluster_table[clusterizer.cluster_key])
-            .distinct()
-            .collect()
-        ]
-        assert set(distinct_clusters).issubset(set(range(4)))
+        columns = set(cluster_table.columns())
+        assert columns >= {"idx", "idx_vector", clusterizer.cluster_key}
+        assert (clusterizer.vectorized_key in columns) == include_vectorized_in_table
+        rows = cluster_table.collect()
+        assert len(rows) == 20
+        assert {(row["idx"], row["idx_vector"]) for row in rows} == {
+            (i, i) for i in range(20)
+        }
+        assert all(row[clusterizer.cluster_key] in range(4) for row in rows)
 
     def test_cluster_in_table_with_invalid_n_clusters(self):
         table_path = "unit_test.test_cluster_invalid_n"
@@ -1318,10 +1242,7 @@ class TestGoldClusterizer:
             label_key="label",
         )
 
-        cluster_table = clusterizer._cluster_table_from_table(
-            cluster_from=src_table,
-            old_cluster_table=None,
-        )
+        cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=2)
 
         cluster_table.where(cluster_table.idx_vector.isin([0, 1, 2])).update(
             {clusterizer.cluster_key: 0}

@@ -142,9 +142,7 @@ class TestGoldSelector:
 
         selector = GoldSelector(table_path=desc_path, allow_existing=False)
 
-        pxt_table = selector._selection_table_from_table(
-            src_table, old_selection_table=None
-        )
+        pxt_table = selector.setup_selection_table(src_table)
 
         assert set(pxt_table.columns()) == {
             selector.selection_key,
@@ -168,9 +166,7 @@ class TestGoldSelector:
         selector = GoldSelector(table_path="unit_test.test_select", allow_existing=True)
 
         with pytest.raises(ValueError, match="does not contain the required column"):
-            selector._selection_table_from_table(
-                select_from=src_table, old_selection_table=None
-            )
+            selector.setup_selection_table(src_table)
 
     def test_selection_table_from_table_when_invalid_old(self):
         src_path = "unit_test.src_table_invalid"
@@ -178,33 +174,30 @@ class TestGoldSelector:
             src_path,
             source=[
                 {
-                    "idx": 0,
+                    "idx_vector": 0,
                 }
             ],
+            primary_key="idx_vector",
             if_exists="replace_force",
         )
 
         selector = GoldSelector(table_path=src_path, allow_existing=True)
 
         with pytest.raises(ValueError, match="The table is missing required"):
-            selector._selection_table_from_table(
-                select_from=src_table, old_selection_table=src_table
-            )
+            selector.setup_selection_table(src_table)
 
     def test_selection_table_from_dataset(self):
         table_path = "unit_test.test_select_initialize"
 
         sample = {
-            "vectorized": torch.rand(5),
+            "vectorized": torch.rand(1),
             "idx": 0,
         }
         dataset = DummyDataset([sample, sample])
 
         selector = GoldSelector(table_path=table_path, allow_existing=False)
 
-        pxt_table = selector._selection_table_from_dataset(
-            dataset, old_selection_table=None
-        )
+        pxt_table = selector.setup_selection_table(dataset)
 
         assert set(pxt_table.columns()) == {
             selector.selection_key,
@@ -217,6 +210,10 @@ class TestGoldSelector:
             for row in pxt_table.select(pxt_table.idx_vector).collect()
         ]
         assert set(row_indices) == {0, 1}
+        for row in pxt_table.collect():
+            np.testing.assert_array_equal(
+                row["vectorized"], sample["vectorized"].numpy()
+            )
 
     def test_select_in_table_from_dataset(self, caplog: pytest.LogCaptureFixture):
         table_path = "unit_test.test_select_from_dataset"
@@ -745,7 +742,8 @@ class TestGoldSelector:
             == 6
         )
 
-    def test_select_in_table_fills_vectors_of_existing_rows(self):
+    @pytest.mark.parametrize("resume_from", ["table", "dataset"])
+    def test_select_in_table_fills_vectors_of_existing_rows(self, resume_from):
         src_path = "unit_test.test_select_fill_vectors_src"
 
         src_table = pxt.create_table(
@@ -768,6 +766,7 @@ class TestGoldSelector:
             table_path="unit_test.test_select_fill_vectors",
             allow_existing=True,
             batch_size=10,
+            max_batches=5,
             to_keep_schema={"meta": pxt.String},
         )
         partial_table = selector.select_in_table(
@@ -776,15 +775,26 @@ class TestGoldSelector:
         selected_before = selector.get_selection_indices(
             partial_table, "train", selector.selection_key
         )
-        meta_before = {
-            row["idx_vector"]: row["meta"] for row in partial_table.collect()
-        }
+        meta_before = {row["idx_vector"]: row["meta"] for row in src_table.collect()}
 
         # resuming with the vectors in the table fills the rows that were already there
+        assert partial_table.count() == 50
         selector.include_vectorized_in_table = True
-        selection_table = selector.select_in_table(
-            src_table, select_size=6, value="train"
-        )
+        selector.max_batches = None
+        source = src_table
+        reads = []
+        if resume_from == "dataset":
+
+            class CountingDataset(DummyDataset):
+                def __getitem__(self, idx):
+                    reads.append(idx)
+                    return super().__getitem__(idx)
+
+            source = CountingDataset([dict(row) for row in src_table.collect()])
+
+        selection_table = selector.select_in_table(source, select_size=6, value="train")
+        if resume_from == "dataset":
+            assert reads == list(range(100))
 
         assert selection_table.count() == 100
         assert selector.vectorized_key in selection_table.columns()

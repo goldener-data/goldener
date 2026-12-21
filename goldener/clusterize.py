@@ -20,32 +20,25 @@ from typing import Callable, Any
 
 import numpy as np
 import pixeltable as pxt
-from pixeltable import Error, Query
+from pixeltable import Query
 from pixeltable.catalog import Table
 
 import torch
 from sklearn.base import ClusterMixin
-from torch.utils.data import Dataset, DataLoader
-from tqdm import tqdm
+from torch.utils.data import Dataset
 
-from goldener.do import GoldDoerWithTable
+from goldener._vector_staging import _VectorTableDoer
 from goldener.pxt_utils import (
     set_value_to_idx_rows,
     GoldPxtTorchDataset,
     get_expr_from_column_name,
-    get_valid_table,
-    make_batch_ready_for_table,
-    check_pxt_table_has_primary_key,
-    get_sample_row_from_idx,
     assign_chunk,
     get_chunk_view,
 )
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
-from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
     validate_scalar,
     validate_batched_tensor,
-    filter_batch_from_indices,
 )
 
 
@@ -482,7 +475,7 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
         return torch.from_numpy(self.tool.predict(x_np))
 
 
-class GoldClusterizer(GoldDoerWithTable):
+class GoldClusterizer(_VectorTableDoer):
     """Cluster data points from vectorized samples.
 
     The GoldClusterizer processes a dataset or PixelTable table to perform clustering using a
@@ -535,11 +528,9 @@ class GoldClusterizer(GoldDoerWithTable):
             of the sample (suboptimal but easiest solution). Default is False.
     """
 
-    _MINIMAL_SCHEMA: dict[str, type] = {
-        "idx": pxt.Required[pxt.Int],
-        "idx_vector": pxt.Required[pxt.Int],
-    }
     _RESERVED_KEYS: frozenset[str] = frozenset({"idx", "idx_vector", "chunk"})
+
+    _ALLOW_SINGLETON_VECTOR_AXIS = True
 
     def __init__(
         self,
@@ -674,9 +665,10 @@ class GoldClusterizer(GoldDoerWithTable):
         the table will be removed after the dataset is created.
 
         Args:
-            cluster_from: Dataset or Table to cluster. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key`, `idx_vector` and `idx` keys after applying the collate_fn.
-                If a Table is provided, it should contain at least the `vectorized_key` and `idx` columns.
+            cluster_from: A Dataset whose collated dictionaries contain `vectorized_key`,
+                or a Table with that column, `idx` and `idx_vector`. For datasets,
+                missing vector IDs default to row positions and missing sample IDs
+                default to vector IDs.
             n_clusters: Number of clusters to create.
             restrict_to: Optional set of indices to restrict the clustering to.
                 If provided, only the selected indices in `restriction_idx_key` will be used for the clustering.
@@ -720,9 +712,10 @@ class GoldClusterizer(GoldDoerWithTable):
         based on the vectors already present in the PixelTable table.
 
         Args:
-            cluster_from: Dataset or Table to select from. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key` and `idx` keys after applying the collate_fn.
-                If a Table is provided, it should contain at least the `vectorized_key`, `idx` and `idx_vector` columns.
+            cluster_from: A Dataset whose collated dictionaries contain `vectorized_key`,
+                or a Table with that column, `idx` and `idx_vector`. For datasets,
+                missing vector IDs default to row positions and missing sample IDs
+                default to vector IDs.
             n_clusters: Number of clusters to create.
             restrict_to: Optional set of indices to restrict the clustering to.
                 If provided, only the selected indices in `restriction_idx_key` will be used for the clustering.
@@ -746,40 +739,14 @@ class GoldClusterizer(GoldDoerWithTable):
                 "cluster_in_table requires n_clusters to be greater than 1."
             )
 
-        logger.info(f"Loading the existing clustering table from {self.table_path}")
-        try:
-            old_cluster_table = pxt.get_table(
-                self.table_path,
-                if_not_exists="ignore",
-            )
-        except Error:
-            logger.info(f"No existing clustering table from {self.table_path}")
-            old_cluster_table = None
-
-        # clustering table is expected to have a primary key allowing to idempotent updates
-        if old_cluster_table is not None:
-            check_pxt_table_has_primary_key(old_cluster_table, {"idx_vector"})
-
-        if not self.allow_existing and old_cluster_table is not None:
-            raise ValueError(
-                f"Table at path {self.table_path} already exists and "
-                "allow_existing is set to False."
-            )
-
-        if isinstance(cluster_from, Table):
-            cluster_table = self._cluster_table_from_table(
-                cluster_from=cluster_from,
-                old_cluster_table=old_cluster_table,
-                restrict_to=restrict_to,
-                restriction_idx_key=restriction_idx_key,
-            )
-        else:
-            cluster_table = self._cluster_table_from_dataset(
-                cluster_from,
-                old_cluster_table,
-                restrict_to=restrict_to,
-                restriction_idx_key=restriction_idx_key,
-            )
+        cluster_table = self._setup_vector_table(
+            cluster_from,
+            self.cluster_key,
+            pxt.Int,
+            restrict_to=restrict_to,
+            restriction_idx_key=restriction_idx_key,
+        )
+        if not isinstance(cluster_from, Table):
             cluster_from = cluster_table
 
         assert isinstance(cluster_from, Table)
@@ -815,322 +782,6 @@ class GoldClusterizer(GoldDoerWithTable):
         )
 
         return cluster_table
-
-    def _cluster_table_from_table(
-        self,
-        cluster_from: Table,
-        old_cluster_table: Table | None,
-        restrict_to: set[int] | None = None,
-        restriction_idx_key: str = "idx_vector",
-    ) -> Table:
-        """Create or validate the cluster table schema from a PixelTable table.
-
-        This private method sets up the table structure with necessary columns for tracking
-        clustering status and ensures all rows from the source table are represented.
-
-        Args:
-            cluster_from: The source PixelTable table to cluster.
-            old_cluster_table: Existing cluster table if resuming, or None.
-            restrict_to: Optional set of indices to add to the cluster table.
-            restriction_idx_key: Column name used to restrict source rows.
-
-        Returns:
-            The cluster table with proper schema and initial rows.
-
-        Raises:
-            ValueError: If the source table does not contain the required `vectorized_key` column,
-                or if the source table is empty when trying to infer the vectorized data schema.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        if self.label_key is not None:
-            minimal_schema[self.label_key] = pxt.String
-
-        cluster_table = get_valid_table(
-            table=old_cluster_table
-            if old_cluster_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-
-        if self.vectorized_key not in cluster_from.columns():
-            raise ValueError(
-                f"Table at path {self.table_path} does not contain "
-                f"the required column {self.vectorized_key}."
-            )
-
-        cluster_table_cols = cluster_table.columns()
-        if self.cluster_key not in cluster_table_cols:
-            cluster_table.add_column(if_exists="error", **{self.cluster_key: pxt.Int})
-
-        if (
-            self.include_vectorized_in_table
-            and self.vectorized_key not in cluster_table_cols
-        ):
-            idx_vectors = [
-                row["idx_vector"] for row in cluster_from.sample(1).collect()
-            ]
-            if not idx_vectors:
-                raise ValueError(
-                    f"Source table at {self.table_path} is empty, cannot sample vectorized data for schema inference."
-                )
-            sample = get_sample_row_from_idx(
-                cluster_from,
-                idx_key="idx_vector",
-                # make sure to take an existing vector
-                idx=idx_vectors[0],
-                collate_fn=self.collate_fn,
-                expected_keys=[self.vectorized_key],
-            )
-
-            vectorized_value = sample[self.vectorized_key].squeeze(0)
-            cluster_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        vectorized_value.shape, pxt.Float
-                    ]
-                }
-            )
-
-        if cluster_table.count() > 0:
-            to_cluster_indices = set(
-                [
-                    row["idx_vector"]
-                    for row in cluster_from.select(cluster_from.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            already_in_cluster_table = set(
-                [
-                    row["idx_vector"]
-                    for row in cluster_table.select(cluster_table.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            still_to_cluster = to_cluster_indices.difference(already_in_cluster_table)
-            if not still_to_cluster:
-                logger.info(
-                    f"The cluster table is already initialized in {self.table_path}"
-                )
-                return cluster_table
-
-        col_list = ["idx", self.vectorized_key]
-        if self.to_keep_schema is not None:
-            col_list.extend(list(self.to_keep_schema.keys()))
-
-        if self.cluster_key in cluster_from.columns():
-            col_list.append(self.cluster_key)
-
-        if self.label_key is not None and self.label_key in cluster_from.columns():
-            col_list.append(self.label_key)
-
-        self._add_rows_to_cluster_table_from_dataset(
-            cluster_from=GoldPxtTorchDataset(
-                cluster_from.select(
-                    *[
-                        get_expr_from_column_name(cluster_from, col)
-                        for col in col_list + ["idx_vector"]
-                    ]
-                ),
-                keep_cache=False,
-            ),
-            cluster_table=cluster_table,
-            include_vectorized=self.include_vectorized_in_table,
-            restrict_to=restrict_to,
-            restriction_idx_key=restriction_idx_key,
-        )
-
-        return cluster_table
-
-    def _cluster_table_from_dataset(
-        self,
-        cluster_from: Dataset,
-        old_cluster_table: Table | None,
-        restrict_to: set[int] | None = None,
-        restriction_idx_key: str = "idx_vector",
-    ) -> Table:
-        """Create or validate the cluster table schema from a PyTorch Dataset.
-
-        This private method sets up the table structure with necessary columns
-        and validate that the vectorized column is present in the dataset.
-
-        Args:
-            cluster_from: The source PyTorch Dataset to select from.
-            old_cluster_table: Existing clustering table if resuming, or None.
-            restrict_to: Optional set of indices to add to the cluster table.
-            restriction_idx_key: Key used to restrict source samples.
-
-        Returns:
-            The clustering table with proper schema.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        if self.label_key is not None:
-            minimal_schema[self.label_key] = pxt.String
-
-        cluster_table = get_valid_table(
-            table=old_cluster_table
-            if old_cluster_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-        cluster_table_cols = cluster_table.columns()
-        if self.vectorized_key not in cluster_table_cols:
-            sample = get_dataset_sample_dict(
-                cluster_from,
-                collate_fn=self.collate_fn,
-                expected=[self.vectorized_key],
-            )
-
-            vectorized_value = (
-                sample[self.vectorized_key].squeeze(0).detach().cpu().numpy()
-            )
-            cluster_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        vectorized_value.shape, pxt.Float
-                    ]
-                }
-            )
-
-        if self.cluster_key not in cluster_table_cols:
-            cluster_table.add_column(if_exists="error", **{self.cluster_key: pxt.Int})
-
-        self._add_rows_to_cluster_table_from_dataset(
-            cluster_from,
-            cluster_table,
-            include_vectorized=True,
-            restrict_to=restrict_to,
-            restriction_idx_key=restriction_idx_key,
-        )
-
-        return cluster_table
-
-    def _add_rows_to_cluster_table_from_dataset(
-        self,
-        cluster_from: Dataset,
-        cluster_table: Table,
-        include_vectorized: bool = False,
-        restrict_to: set[int] | None = None,
-        restriction_idx_key: str = "idx_vector",
-    ) -> None:
-        """Add rows from the source dataset to the cluster table.
-
-        This private method iterates through the dataset in batches and populates the
-        cluster table with vectorized data and metadata, skipping already processed samples.
-
-        Args:
-            cluster_from: The source PyTorch Dataset.
-            cluster_table: The clustering table to populate.
-            include_vectorized: Whether to include the vectorized data in the cluster table.
-            restrict_to: Optional set of indices to add to the cluster table.
-            restriction_idx_key: Key used to restrict source samples.
-        """
-        dataloader = DataLoader(
-            cluster_from,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            collate_fn=self.collate_fn,
-        )
-
-        already_in_clustering = set(
-            [
-                row["idx_vector"]
-                for row in cluster_table.select(cluster_table.idx_vector).collect()
-            ]
-        )
-        not_empty = (
-            len(already_in_clustering) > 0
-        )  # allow to filter out already described samples
-
-        ready_to_insert: list[dict[str, Any]] = []
-
-        for batch_idx, batch in tqdm(
-            enumerate(dataloader),
-            desc="Initializing rows for the clustering table",
-            total=(
-                None if hasattr(cluster_from, "__len__") is False else len(dataloader)
-            ),
-        ):
-            # Stop if we've processed enough batches
-            if self.max_batches is not None and batch_idx >= self.max_batches:
-                break
-
-            if "idx_vector" not in batch:
-                starts = batch_idx * self.batch_size
-                batch["idx_vector"] = [
-                    starts + idx for idx in range(len(batch[self.vectorized_key]))
-                ]
-
-            if "idx" not in batch:
-                batch["idx"] = batch["idx_vector"]
-
-            if restrict_to is not None:
-                to_remove = {
-                    int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
-                    for idx in batch[restriction_idx_key]
-                } - restrict_to
-                if to_remove:
-                    batch = filter_batch_from_indices(
-                        batch,
-                        to_remove,
-                        index_key=restriction_idx_key,
-                    )
-                    if len(batch) == 0:
-                        continue
-
-            # Keep only not yet included samples in the batch
-            if not_empty:
-                batch = filter_batch_from_indices(
-                    batch,
-                    already_in_clustering,
-                    index_key="idx_vector",
-                )
-
-                if len(batch) == 0:
-                    continue  # all samples already described
-
-            if self.cluster_key not in batch:
-                batch[self.cluster_key] = [
-                    None for _ in range(len(batch[self.vectorized_key]))
-                ]
-
-            already_in_clustering.update(
-                [
-                    idx.item() if isinstance(idx, torch.Tensor) else idx
-                    for idx in batch["idx_vector"]
-                ]
-            )
-            to_insert_keys = ["idx", self.cluster_key]
-            if self.to_keep_schema is not None:
-                to_insert_keys.extend(list(self.to_keep_schema.keys()))
-            if self.label_key is not None and self.label_key in batch:
-                to_insert_keys.append(self.label_key)
-            if include_vectorized:
-                to_insert_keys.append(self.vectorized_key)
-
-            batch_as_list = make_batch_ready_for_table(
-                batch,
-                to_insert_keys,
-                "idx_vector",
-            )
-
-            ready_to_insert.extend(batch_as_list)
-            if len(ready_to_insert) >= self.min_pxt_insert_size:
-                cluster_table.insert(ready_to_insert)
-                ready_to_insert = []
-
-        if ready_to_insert:
-            cluster_table.insert(ready_to_insert)
 
     @staticmethod
     def get_cluster_pxt_query(

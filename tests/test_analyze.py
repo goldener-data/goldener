@@ -355,7 +355,7 @@ class TestGoldPredictionAnalyzer:
             pytest.param(
                 False,
                 {"performance": 0.5},
-                "missing expected keys.*vectorized",
+                "required column vectorized",
                 id="dataset-missing-vector",
             ),
             pytest.param(
@@ -405,6 +405,25 @@ class TestGoldPredictionAnalyzer:
                 ]
             )
         ]
+
+    def test_repairs_different_missing_inputs_in_one_batch(
+        self, pxt_unit_test_dir, grouped_losses
+    ):
+        analyzer = GoldPredictionAnalyzer(
+            "unit_test.repair", GoldHardPredictionAnalysisTool(), batch_size=2
+        )
+        source = grouped_losses[:2]
+        staged = analyzer.setup_analysis_table(source)
+        staged.where(staged.idx_vector == 0).update({"vectorized": None})
+        staged.where(staged.idx_vector == 1).update({"performance": None})
+        source[0]["performance"] = 1.0
+        source[1]["vectorized"] = torch.zeros(2)
+
+        repaired = analyzer.setup_analysis_table(source)
+        rows = sorted(repaired.collect(), key=lambda row: row["idx_vector"])
+        assert [row["performance"] for row in rows] == [0.25, 0.75]
+        for row in rows:
+            np.testing.assert_array_equal(row["vectorized"], [1.0, 1.0])
 
     def test_interrupted_analysis_resumes_only_pending_groups(
         self, pxt_unit_test_dir, grouped_losses
