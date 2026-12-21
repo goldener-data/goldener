@@ -1,3 +1,4 @@
+import json
 from unittest.mock import DEFAULT, Mock
 
 import numpy as np
@@ -492,3 +493,49 @@ class TestGoldPredictionAnalyzer:
     def test_rejects_invalid_retrieval_options(self, analyzed_groups, options, match):
         with pytest.raises(ValueError, match=match):
             GoldPredictionAnalyzer.get_prediction_analyses(analyzed_groups, **options)
+
+
+class TestPredictionAnalysis:
+    @staticmethod
+    def _analysis_with_missing_probabilities() -> PredictionAnalysis:
+        return PredictionAnalysis.from_scores(
+            scores=torch.tensor([0.25, 0.5]),
+            mode="target",
+            min_target_probability=torch.tensor([0.5, float("nan")]),
+            max_non_target_probability=torch.tensor([float("nan"), 0.25]),
+        )
+
+    def test_to_dict_replaces_missing_probabilities_by_none(self) -> None:
+        analysis = self._analysis_with_missing_probabilities()
+
+        as_dict = analysis.to_dict()
+
+        assert as_dict["min_target_probability"] == [0.5, None]
+        assert as_dict["max_non_target_probability"] == [None, 0.25]
+        json.dumps(as_dict, allow_nan=False)
+
+    def test_from_dict_restores_missing_probabilities(self) -> None:
+        analysis = self._analysis_with_missing_probabilities()
+
+        restored = PredictionAnalysis.from_dict(analysis.to_dict())
+
+        torch.testing.assert_close(
+            restored.min_target_probability,
+            analysis.min_target_probability,
+            equal_nan=True,
+        )
+        torch.testing.assert_close(
+            restored.max_non_target_probability,
+            analysis.max_non_target_probability,
+            equal_nan=True,
+        )
+
+    def test_to_dict_can_be_stored_in_a_json_column(self, pxt_unit_test_dir) -> None:
+        analysis = self._analysis_with_missing_probabilities()
+        table = pxt.create_table("unit_test.analysis", {"analysis": pxt.Json})
+
+        table.insert([{"analysis": analysis.to_dict()}])
+
+        stored = table.select(table.analysis).collect()[0]["analysis"]
+        assert stored["min_target_probability"] == [0.5, None]
+        assert stored["max_non_target_probability"] == [None, 0.25]
