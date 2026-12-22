@@ -31,7 +31,8 @@ class GoldDoer:
         This is the base class for features instantiating data orchestration.
 
     Attributes:
-        doer_id: Stable identifier of the doer type, used in intermediate table metadata.
+        doer_id: Stable identifier of the doer type, used in intermediate
+            table metadata.
         allow_existing: Whether to allow using existing tables. Defaults to True.
         drop_table: Whether to drop intermediate tables. Defaults to False.
         max_batches: Optional maximum number of batches to process.
@@ -75,7 +76,9 @@ class GoldDoer:
 
 
 class GoldDoerWithTable(GoldDoer):
-    """Shared initialization for data-orchestration features that populate intermediate tables.
+    """Shared initialization for data-orchestration features.
+
+    Features that populate intermediate tables.
 
     The column names of the table are validated at initialization.
     `_RESERVED_KEYS` holds `idx` and `idx_vector`. Those names are merged with
@@ -88,7 +91,8 @@ class GoldDoerWithTable(GoldDoer):
 
     Attributes:
         table_path: Path to the PixelTable table where results are stored.
-        doer_id: Stable identifier of the doer type, used in intermediate table metadata.
+        doer_id: Stable identifier of the doer type, used in intermediate
+            table metadata.
         allow_existing: Whether to allow using existing tables. Defaults to True.
         drop_table: Whether to drop intermediate tables. Defaults to False.
         max_batches: Optional maximum number of batches to process.
@@ -103,10 +107,10 @@ class GoldDoerWithTable(GoldDoer):
 
     Note:
         This is the base class for features instantiating data orchestration that
-        populate an intermediate table.  `_MINIMAL_SCHEMA` defines the minimal
-        expected columns in the intermediary table. Each subclass should adapt it if needed.
-        `idx_vector` stays reserved through `_RESERVED_KEYS` when a subclass schema
-        does not list it.
+        populate an intermediate table. `_MINIMAL_SCHEMA` defines the minimal
+        expected columns in the intermediary table. Each subclass should adapt it
+        if needed. `idx_vector` stays reserved through `_RESERVED_KEYS` when a
+        subclass schema does not list it.
     """
 
     _RESERVED_KEYS: frozenset[str] = frozenset({"idx", "idx_vector"})

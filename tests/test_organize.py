@@ -144,7 +144,9 @@ def make_multi_size_batch_sampler(
     generator: torch.Generator | None,
     strategy: ExhaustedClusterStrategy = ExhaustedClusterStrategy.RESTART,
 ) -> GoldClusterizedBatchSampler:
-    dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+    dataset = UniqueDataset(
+        DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+    )
     clusterizer = GoldClusterizer(
         table_path="unit_test.clusterizer_batcher",
         clustering_tool=DummyMultiSizesClusteringTool(5),
@@ -173,7 +175,9 @@ def get_sampling_details_from_epochs(
 @pytest.mark.usefixtures("pxt_unit_test_dir")
 class TestGoldClusterizedBatchSampler:
     def test_simple_usage(self, clusterizer, vector_descriptor):
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         batch_sampler = GoldClusterizedBatchSampler(
             dataset=dataset,
             clusterizer=clusterizer,
@@ -202,7 +206,9 @@ class TestGoldClusterizedBatchSampler:
 
     @pytest.mark.parametrize("shuffle", [False, True])
     def test_iteration_random_state(self, clusterizer, vector_descriptor, shuffle):
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         batch_sampler = GoldClusterizedBatchSampler(
             dataset=dataset,
             clusterizer=clusterizer,
@@ -225,7 +231,9 @@ class TestGoldClusterizedBatchSampler:
     def test_multi_size_cluster(self, vector_descriptor):
         table_path = "unit_test.clusterizer_batcher"
 
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         clusterizer = GoldClusterizer(
             table_path=table_path,
             clustering_tool=DummyMultiSizesClusteringTool(5),
@@ -284,7 +292,9 @@ class TestGoldClusterizedBatchSampler:
 
     def test_force_set_size_failure(self, vector_descriptor):
         table_path = "unit_test.clusterizer_batcher"
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         clusterizer = GoldClusterizer(
             table_path=table_path,
             clustering_tool=DummyMultiSizesClusteringTool(5),
@@ -305,7 +315,9 @@ class TestGoldClusterizedBatchSampler:
             )
 
     def test_with_generator(self, clusterizer, vector_descriptor):
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         clusterizer.allow_existing = True
         vector_descriptor.allow_existing = True
         generator = torch.Generator().manual_seed(42)
@@ -360,7 +372,9 @@ class TestGoldClusterizedBatchSampler:
         ]
 
     def test_n_clusters_above_batch_size(self, vector_descriptor):
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         clusterizer = GoldClusterizer(
             table_path="unit_test.clusterizer_batcher_n_clusters_above_batch_size",
             clustering_tool=DummySingleSizeClusteringTool(),
@@ -386,7 +400,9 @@ class TestGoldClusterizedBatchSampler:
         assert batches_indices == list(range(20))
 
     def test_n_clusters_below_batch_size_with_stop_strategy(self, vector_descriptor):
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         clusterizer = GoldClusterizer(
             table_path="unit_test.clusterizer_batcher_n_clusters_below_batch_size",
             clustering_tool=DummySingleSizeClusteringTool(),
@@ -405,12 +421,13 @@ class TestGoldClusterizedBatchSampler:
         )
 
         batches = list(batch_sampler)
-        assert (
-            len(batches) == 3
-        )  # 1st cluster is always drawn twice per batch and is exhausted after the 3rd one
+        # 1st cluster is always drawn twice per batch and is exhausted after the 3rd one
+        assert len(batches) == 3
 
     def test_n_clusters_below_batch_size_with_exclude_strategy(self, vector_descriptor):
-        dataset = UniqueDataset(DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset")
+        dataset = UniqueDataset(
+            DummyDataset([{"data": torch.rand(4, 1)} for _ in range(20)]), "dataset"
+        )
         clusterizer = GoldClusterizer(
             table_path="unit_test.clusterizer_batcher_n_clusters_below_batch_size",
             clustering_tool=DummySingleSizeClusteringTool(),

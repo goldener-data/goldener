@@ -1,12 +1,16 @@
 """Organize data into balanced or progressively expanding training batches.
 
-`GoldClusterizedBatchSampler` balances batches across clusters. `GoldDensityWeightsCurriculumBatchSampler`
-admits samples in ascending embedding-density order according to a pacing schedule.
+`GoldClusterizedBatchSampler` balances batches across clusters.
+`GoldDensityWeightsCurriculumBatchSampler` admits samples in ascending
+embedding-density order according to a pacing schedule.
 
-- `ExhaustedClusterStrategy` controls how cluster-balanced sampling handles depleted pools.
+- `ExhaustedClusterStrategy` controls how cluster-balanced sampling handles
+  depleted pools.
 - `PacingFunction` selects the schedule used by the curriculum sampler.
-- `GoldClusterizedBatchSampler` orchestrates embedding, vectorization, clustering, and balanced batches.
-- `GoldDensityWeightsCurriculumBatchSampler` orchestrates embedding, optional vectorization, density scoring, and easy-to-hard batches.
+- `GoldClusterizedBatchSampler` orchestrates embedding, vectorization,
+  clustering, and balanced batches.
+- `GoldDensityWeightsCurriculumBatchSampler` orchestrates embedding, optional
+  vectorization, density scoring, and easy-to-hard batches.
 """
 
 from enum import Enum
@@ -18,7 +22,7 @@ from logging import getLogger
 from typing import Iterator
 
 import torch
-from torch.utils.data import Dataset, IterableDataset, Sampler, Subset
+from torch.utils.data import IterableDataset, Sampler, Subset
 from torch import Generator
 from goldener.describe import GoldDescriptor
 from goldener.clusterize import GoldClusterizer
