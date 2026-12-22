@@ -19,7 +19,7 @@ import torch
 from pixeltable.catalog import Table
 from torch.utils.data import Dataset
 
-from goldener._vector_staging import _VectorTableDoer
+from goldener.do import GoldDoerFromVectors
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     get_expr_from_column_name,
@@ -242,7 +242,7 @@ class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
         return (result / k).to(device=x.device, dtype=x.dtype)
 
 
-class GoldLabelPredictor(_VectorTableDoer):
+class GoldLabelPredictor(GoldDoerFromVectors):
     """Persist label predictions for vectorized samples.
 
     The GoldLabelPredictor processes a dataset or PixelTable table to predict
@@ -287,7 +287,7 @@ class GoldLabelPredictor(_VectorTableDoer):
         predictor: GoldLabelPredictionTool,
         vectorized_key: str = "vectorized",
         prediction_key: str = "prediction",
-        include_vectorized_in_table: bool = False,
+        include_vectors_in_table: bool = False,
         to_keep_schema: dict[str, type] | None = None,
         min_pxt_insert_size: int = 100,
         chunk: int | None = None,
@@ -306,7 +306,7 @@ class GoldLabelPredictor(_VectorTableDoer):
             predictor: Label prediction tool to fit before predicting.
             vectorized_key: Input vector column or dataset item key.
             prediction_key: Output column for per-vector class confidences.
-            include_vectorized_in_table: Retain original vectors for Table input.
+            include_vectors_in_table: Retain original vectors for Table input.
                 Dataset-backed prediction tables always retain vectors.
             to_keep_schema: Optional schema for additional columns to preserve.
             min_pxt_insert_size: Minimum number of source rows to accumulate
@@ -330,7 +330,7 @@ class GoldLabelPredictor(_VectorTableDoer):
         self.predictor = predictor
         self.vectorized_key = vectorized_key
         self.prediction_key = prediction_key
-        self.include_vectorized_in_table = include_vectorized_in_table
+        self.include_vectorized_in_table = include_vectors_in_table
         self.chunk = chunk
         self.distribute = distribute
         super().__init__(
@@ -461,7 +461,7 @@ class GoldLabelPredictor(_VectorTableDoer):
             ValueError: If `allow_existing` is False and the table already exists,
                 or required columns, vectors, indices, or stored schema are invalid.
         """
-        return self._setup_vector_table(to_label, self.prediction_key, pxt.Array)
+        return self._setup_intermediary_table(to_label, self.prediction_key, pxt.Array)
 
     def _distributed_predict(self, prediction_table: Table, to_label: Table) -> None:
         """Reject distributed label prediction.

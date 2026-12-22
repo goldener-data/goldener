@@ -86,7 +86,7 @@ def test_defaults(make_doer):
         assert doer.num_workers == 0
         assert doer.table_path == "unit_test.doer"
         assert doer.label_key is None
-        assert doer._MINIMAL_SCHEMA["idx"] == pxt.Required[pxt.Int]
+        assert doer._MINIMAL_GOLD_SCHEMA["idx"] == pxt.Required[pxt.Int]
 
 
 def test_custom_settings(make_doer):
@@ -199,14 +199,14 @@ def test_plain_doer_accepts_index_names():
         plain = _PlainDoer(value)
         assert plain.data_key == value
     assert not hasattr(GoldDoer, "RESERVED_KEYS")
-    assert not hasattr(GoldDoer, "_RESERVED_KEYS")
+    assert not hasattr(GoldDoer, "_GOLD_INDEX_KEYS")
     assert not hasattr(GoldDoer, "_key_attributes")
     assert not hasattr(GoldDoer, "_identity_column_names")
     assert not hasattr(GoldDoer, "_validate_key_attributes")
 
 
 def test_table_doer_merges_reserved_keys_with_schema():
-    assert GoldDoerWithTable._RESERVED_KEYS == frozenset({"idx", "idx_vector"})
+    assert GoldDoerWithTable._GOLD_INDEX_KEYS == frozenset({"idx", "idx_vector"})
     doer = GoldDoerWithTable(table_path="unit_test.doer")
     assert doer._identity_column_names() == {"idx", "idx_vector"}
     descriptor = _table_doer(GoldDescriptor)()

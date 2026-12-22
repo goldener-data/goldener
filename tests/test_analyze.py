@@ -183,7 +183,7 @@ class TestGoldPredictionAnalyzer:
             cluster_key=None,
             analysis_key="severity",
             to_keep_schema={"note": pxt.String},
-            include_vectorized_in_table=as_table,
+            include_vectors_in_table=as_table,
         )
         table = analyzer.analyze_in_table(source)
         (stored,) = table.select().collect()

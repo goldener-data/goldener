@@ -590,7 +590,7 @@ class TestGoldDensityWeigher:
             batch_size=2,
             max_batches=1,
             to_keep_schema={"label": pxt.String},
-            include_vectorized_in_table=include_vectorized_in_table,
+            include_vectors_in_table=include_vectorized_in_table,
         )
 
         staged = weigher.setup_weighing_table(source)
@@ -631,7 +631,7 @@ class TestGoldDensityWeigher:
             batch_size=2,
             max_batches=2,
             to_keep_schema={"label": pxt.String},
-            include_vectorized_in_table=include_vectorized_in_table,
+            include_vectors_in_table=include_vectorized_in_table,
         )
         staged = resumed.setup_weighing_table(source)
         assert staged.count() == 4
@@ -668,7 +668,7 @@ class TestGoldDensityWeigher:
             batch_size=2,
             max_batches=2,
             to_keep_schema={"label": pxt.String},
-            include_vectorized_in_table=include_vectorized_in_table,
+            include_vectors_in_table=include_vectorized_in_table,
         )
         again.weigh_in_table(source)
         assert new_tool.calls == 0
@@ -1274,7 +1274,7 @@ class TestGoldDensityWeigher:
             random_state=1,
             weighing_batch_size=weighing_batch_size,
             reducer=TrackingReducer() if use_reducer else None,
-            include_vectorized_in_table=False,
+            include_vectors_in_table=False,
             batch_size=2,
         )
         result = weigher.weigh_in_table(source)

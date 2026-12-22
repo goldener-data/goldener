@@ -23,7 +23,7 @@ from pixeltable.catalog import Table
 from torch.utils.data import Dataset
 
 from goldener.distance import DistanceType
-from goldener._vector_staging import _VectorTableDoer
+from goldener.do import GoldDoerFromVectors
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     get_expr_from_column_name,
@@ -217,7 +217,7 @@ class GoldNearestNeighborNoveltyScoringTool(GoldNoveltyScoringTool):
         return result
 
 
-class GoldNoveltyScorer(_VectorTableDoer):
+class GoldNoveltyScorer(GoldDoerFromVectors):
     """Persist novelty scores for vectorized samples.
 
     The GoldNoveltyScorer processes a dataset or PixelTable table to score already
@@ -269,7 +269,7 @@ class GoldNoveltyScorer(_VectorTableDoer):
         vectorized_key: str = "vectorized",
         score_key: str = "novelty",
         label_key: str | None = None,
-        include_vectorized_in_table: bool = False,
+        include_vectors_in_table: bool = False,
         chunk: int | None = None,
         collate_fn: Callable | None = None,
         to_keep_schema: dict[str, type] | None = None,
@@ -295,7 +295,7 @@ class GoldNoveltyScorer(_VectorTableDoer):
             score_key: Output score column.
             label_key: Optional label column for grouping query vectors. Each label
                 uses its dictionary entry, or the shared tool when one is supplied.
-            include_vectorized_in_table: Retain original vectors for table input.
+            include_vectors_in_table: Retain original vectors for table input.
                 Dataset-backed score tables always retain vectors for persisted scoring.
                 Retained bfloat16 vectors are stored as float32 because PixelTable does
                 not support bfloat16 arrays. Scoring uses the stored vector dtype.
@@ -341,7 +341,7 @@ class GoldNoveltyScorer(_VectorTableDoer):
         self.reducer = reducer
         self.chunk = chunk
         self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectorized_in_table
+        self.include_vectorized_in_table = include_vectors_in_table
         self.score_key = score_key
         self.distribute = distribute
 
@@ -485,7 +485,7 @@ class GoldNoveltyScorer(_VectorTableDoer):
             ValueError: If `allow_existing` is False and the table already exists,
                 or required columns, vectors, indices, or stored schema are invalid.
         """
-        return self._setup_vector_table(to_score, self.score_key, pxt.Float)
+        return self._setup_intermediary_table(to_score, self.score_key, pxt.Float)
 
     def _distributed_score(self, scoring_table: Table, to_score: Table) -> None:
         """Reject distributed scoring.

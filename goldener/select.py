@@ -35,7 +35,7 @@ from goldener.clusterize import (
     GoldClusteringTool,
     get_random_chunk_assignment,
 )
-from goldener._vector_staging import _VectorTableDoer
+from goldener.do import GoldDoerFromVectors
 from goldener.distance import (
     DistanceType,
     compute_cluster_centroids_and_intra_distances,
@@ -1230,7 +1230,7 @@ class GoldClusterComplexitySelectionTool(GoldSelectionTool):
         )
 
 
-class GoldSelector(_VectorTableDoer):
+class GoldSelector(GoldDoerFromVectors):
     """Select a subset of data points from vectorized samples.
 
     The GoldSelector processes a dataset or PixelTable table to perform coresubset selection using a
@@ -1287,7 +1287,7 @@ class GoldSelector(_VectorTableDoer):
         chunk: int | None = None,
         collate_fn: Callable | None = None,
         vectorized_key: str = "vectorized",
-        include_vectorized_in_table: bool = False,
+        include_vectors_in_table: bool = False,
         selection_key: str = "selected",
         label_key: str | None = None,
         exclude_labels: set[str] | None = None,
@@ -1313,7 +1313,7 @@ class GoldSelector(_VectorTableDoer):
             collate_fn: Optional collate function for the DataLoader.
                 If None, `collate_keeping_sequences_as_sequences` is used.
             vectorized_key: Key pointing to the vector for selection. Defaults to "vectorized".
-            include_vectorized_in_table: Whether to copy vectors from Table inputs. Defaults to False.
+            include_vectors_in_table: Whether to copy vectors from Table inputs. Defaults to False.
                 Dataset inputs always retain vectors. Resuming fills missing vectors
                 without changing existing selections or metadata.
             selection_key: Key for storing selection values. Defaults to "selected".
@@ -1351,7 +1351,7 @@ class GoldSelector(_VectorTableDoer):
         self.reducer = reducer
         self.chunk = chunk
         self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectorized_in_table
+        self.include_vectorized_in_table = include_vectors_in_table
         self.selection_key = selection_key
         if exclude_labels is not None and label_key is None:
             raise ValueError(
@@ -1411,7 +1411,7 @@ class GoldSelector(_VectorTableDoer):
             ValueError: If `allow_existing` is False and the table at `table_path` already exists, or
                 if an existing selection table is missing the expected primary key `idx_vector`.
         """
-        return self._setup_vector_table(
+        return self._setup_intermediary_table(
             select_from,
             self.selection_key,
             pxt.String,

@@ -651,7 +651,7 @@ class TestGoldClusterizer:
         clusterizer = GoldClusterizer(
             table_path="unit_test.test_cluster_from_table_full",
             clustering_tool=GoldRandomClusteringTool(random_state=0),
-            include_vectorized_in_table=include_vectorized_in_table,
+            include_vectors_in_table=include_vectorized_in_table,
         )
 
         cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=4)

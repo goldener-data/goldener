@@ -725,7 +725,7 @@ class TestGoldSelector:
             allow_existing=True,
             batch_size=10,
             max_batches=None,
-            include_vectorized_in_table=True,
+            include_vectors_in_table=True,
         )
 
         selection_table = selector.select_in_table(
@@ -865,7 +865,7 @@ class TestGoldSelector:
             table_path="unit_test.test_select_fill_vectors_missing",
             allow_existing=True,
             batch_size=10,
-            include_vectorized_in_table=True,
+            include_vectors_in_table=True,
         )
         with pytest.raises(ValueError, match=r"cannot be filled: \[3\]"):
             selector.select_in_table(src_table, select_size=4, value="train")

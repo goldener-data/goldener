@@ -94,7 +94,7 @@ _INTEGER_DTYPES = (
 
 def validate_batched_tensor(
     tensor: torch.Tensor | None,
-    dim: int,
+    dim: int | None,
     batch_size: int | None,
     name: str,
     *,
@@ -110,7 +110,7 @@ def validate_batched_tensor(
 
     Args:
         tensor: Tensor to validate. Booleans are not accepted.
-        dim: Required number of dimensions, at least one.
+        dim: Required number of dimensions, or `None` to skip this check.
         batch_size: Required size of dimension 0, or `None` to skip this check.
         name: Argument name included in error messages.
         kind: Whether to require an integer or floating tensor.
@@ -138,7 +138,7 @@ def validate_batched_tensor(
     if (
         not isinstance(tensor, torch.Tensor)
         or tensor.ndim == 0
-        or tensor.ndim != dim
+        or (dim is not None and tensor.ndim != dim)
         or (
             not tensor.is_floating_point()
             if kind == "floating"
@@ -174,7 +174,6 @@ def validate_batched_tensor(
         raise ValueError(f"{name} must contain only {requirement} values.")
 
     return tensor
-
 
 def check_x_and_y_shapes(x_shape: tuple[int, ...], y_shape: tuple[int, ...]) -> None:
     """Check compatibility of shapes of x and y tensors.

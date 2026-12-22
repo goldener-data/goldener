@@ -36,7 +36,7 @@ from torch.utils.data import Dataset
 
 from goldener.clusterize import get_random_chunk_assignment
 from goldener.distance import DistanceType
-from goldener._vector_staging import _VectorTableDoer
+from goldener.do import GoldDoerFromVectors
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     get_expr_from_column_name,
@@ -527,7 +527,7 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
         return scores.detach()
 
 
-class GoldDensityWeigher(_VectorTableDoer):
+class GoldDensityWeigher(GoldDoerFromVectors):
     """Weigh vectorized samples using their neighborhood density.
 
     The GoldDensityWeigher processes a dataset or PixelTable table to compute
@@ -607,7 +607,7 @@ class GoldDensityWeigher(_VectorTableDoer):
         drop_table: bool = False,
         max_batches: int | None = None,
         random_state: int | None = None,
-        include_vectorized_in_table: bool = False,
+        include_vectors_in_table: bool = False,
         label_key: str | None = None,
         exclude_same_sample: bool = False,
     ) -> None:
@@ -626,7 +626,7 @@ class GoldDensityWeigher(_VectorTableDoer):
             collate_fn: Optional collate function for the DataLoader.
                 If None, `collate_keeping_sequences_as_sequences` is used.
             vectorized_key: Key pointing to the vector for weighing. Defaults to "vectorized".
-            include_vectorized_in_table: Whether to include the vectorized data in the weighing table. Defaults to False.
+            include_vectors_in_table: Whether to include the vectorized data in the weighing table. Defaults to False.
                 It is only applied if the weighing table is created from a Table (it is forced anyway for Dataset).
             weight_key: Key for storing raw per-vector scores. Defaults to "weight".
             label_key: Optional key for label stratification. Default is None.
@@ -678,7 +678,7 @@ class GoldDensityWeigher(_VectorTableDoer):
         )
         self.chunk = chunk
         self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectorized_in_table
+        self.include_vectorized_in_table = include_vectors_in_table
         self.weight_key = weight_key
         self.label_key = label_key
         if distribute:
@@ -827,7 +827,7 @@ class GoldDensityWeigher(_VectorTableDoer):
                 or if required result columns or the source vector column are missing.
                 This does not validate all stored column types or source values.
         """
-        return self._setup_vector_table(to_weigh, self.weight_key, pxt.Float)
+        return self._setup_intermediary_table(to_weigh, self.weight_key, pxt.Float)
 
     def _distributed_weigh(self, weighing_table: Table, to_weigh: Table) -> None:
         """Reject distributed weighing, which is not implemented.

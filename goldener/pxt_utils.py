@@ -404,7 +404,7 @@ def count_computed_elements(table: Table, col_expr: Expr, idx_col: Expr) -> int:
 
 def get_valid_table(
     table: Table | str,
-    minimal_schema: dict[str, type],
+    minimal_schema: dict[str, type | None],
     primary_key: str | None = None,
 ) -> Table:
     """Get a valid PixelTable view for a given table.

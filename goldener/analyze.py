@@ -28,7 +28,7 @@ from torch.utils.data import Dataset
 
 
 from goldener.clusterize import get_random_chunk_assignment
-from goldener._vector_staging import _VectorTableDoer
+from goldener.do import GoldDoerFromVectors
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     get_expr_from_column_name,
@@ -414,7 +414,7 @@ class GoldHardPredictionAnalysisTool(GoldPredictionAnalysisTool):
         )
 
 
-class GoldPredictionAnalyzer(_VectorTableDoer):
+class GoldPredictionAnalyzer(GoldDoerFromVectors):
     """Make prediction analysis for groups of vectorized samples.
 
     The GoldPredictionAnalyzer processes a dataset or PixelTable table using a
@@ -478,7 +478,7 @@ class GoldPredictionAnalyzer(_VectorTableDoer):
         distribute: bool = False,
         max_batches: int | None = None,
         drop_table: bool = False,
-        include_vectorized_in_table: bool = False,
+        include_vectors_in_table: bool = False,
         random_state: int | None = None,
     ) -> None:
         """Initialize the GoldPredictionAnalyzer.
@@ -492,7 +492,7 @@ class GoldPredictionAnalyzer(_VectorTableDoer):
             target_key: Optional column containing class targets. Defaults to None.
             cluster_key: Optional column containing integer cluster IDs. Defaults to "cluster".
             label_key: Optional column used to group vectors by label. Defaults to None.
-            include_vectorized_in_table: Whether to copy vectors, predictions, and targets from Table inputs.
+            include_vectors_in_table: Whether to copy vectors, predictions, and targets from Table inputs.
                 Defaults to False. Dataset inputs always retain vectors.
             chunk: Positive integer maximum number of source Table rows compute together. Defaults to None, which uses `batch_size`.
             distribute: Whether to use distributed processing. Only False is supported. Defaults to False.
@@ -562,7 +562,7 @@ class GoldPredictionAnalyzer(_VectorTableDoer):
             allow_zero=True,
             allow_none=True,
         )
-        self.include_vectorized_in_table = include_vectorized_in_table
+        self.include_vectorized_in_table = include_vectors_in_table
         self.cluster_key = cluster_key
         self.vectorized_key = vectorized_key
         self.prediction_key = prediction_key
@@ -705,7 +705,7 @@ class GoldPredictionAnalyzer(_VectorTableDoer):
         extra_inputs: dict[str, type] = {self.prediction_key: pxt.Float}
         if self.target_key is not None:
             extra_inputs[self.target_key] = pxt.Int
-        return self._setup_vector_table(
+        return self._setup_intermediary_table(
             to_analyse,
             self.analysis_key,
             pxt.Json,

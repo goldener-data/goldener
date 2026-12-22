@@ -432,7 +432,7 @@ class TestGoldNoveltyScorer:
         scorer = GoldNoveltyScorer(
             scorer=GoldNearestNeighborNoveltyScoringTool(),
             table_path="unit_test.novelty_vector_schema_output",
-            include_vectorized_in_table=True,
+            include_vectors_in_table=True,
         )
 
         with pytest.raises(ValueError, match="vector column has an incompatible shape"):

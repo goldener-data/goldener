@@ -27,7 +27,7 @@ import torch
 from sklearn.base import ClusterMixin
 from torch.utils.data import Dataset
 
-from goldener._vector_staging import _VectorTableDoer
+from goldener.do import GoldDoerFromVectors
 from goldener.pxt_utils import (
     set_value_to_idx_rows,
     GoldPxtTorchDataset,
@@ -475,7 +475,7 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
         return torch.from_numpy(self.tool.predict(x_np))
 
 
-class GoldClusterizer(_VectorTableDoer):
+class GoldClusterizer(GoldDoerFromVectors):
     """Cluster data points from vectorized samples.
 
     The GoldClusterizer processes a dataset or PixelTable table to perform clustering using a
@@ -528,7 +528,7 @@ class GoldClusterizer(_VectorTableDoer):
             of the sample (suboptimal but easiest solution). Default is False.
     """
 
-    _RESERVED_KEYS: frozenset[str] = frozenset({"idx", "idx_vector", "chunk"})
+    _GOLD_INDEX_KEYS: frozenset[str] = frozenset({"idx", "idx_vector", "chunk"})
 
     _ALLOW_SINGLETON_VECTOR_AXIS = True
 
@@ -540,7 +540,7 @@ class GoldClusterizer(_VectorTableDoer):
         chunk: int | None = None,
         collate_fn: Callable | None = None,
         vectorized_key: str = "vectorized",
-        include_vectorized_in_table: bool = False,
+        include_vectors_in_table: bool = False,
         cluster_key: str = "cluster",
         label_key: str | None = None,
         to_keep_schema: dict[str, type] | None = None,
@@ -566,7 +566,7 @@ class GoldClusterizer(_VectorTableDoer):
                 If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
                 fields as one sequence per sample.
             vectorized_key: Key in the batch dictionary that contains the vectorized data for the clustering. Default is "vectorized".
-            include_vectorized_in_table: Whether to keep the vectorized data in the cluster table. Defaults to False.
+            include_vectors_in_table: Whether to keep the vectorized data in the cluster table. Defaults to False.
                     It is only applied if the cluster table is created from a Table (it is forced anyway for Dataset).
             cluster_key: Column name to store the clustering value in the PixelTable table. Default is "cluster".
             label_key: Optional key for label-based stratified clustering.
@@ -605,7 +605,7 @@ class GoldClusterizer(_VectorTableDoer):
         )
         self.chunk = chunk
         self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectorized_in_table
+        self.include_vectorized_in_table = include_vectors_in_table
         self.cluster_key = cluster_key
         if distribute:
             raise NotImplementedError(
@@ -739,7 +739,7 @@ class GoldClusterizer(_VectorTableDoer):
                 "cluster_in_table requires n_clusters to be greater than 1."
             )
 
-        cluster_table = self._setup_vector_table(
+        cluster_table = self._setup_intermediary_table(
             cluster_from,
             self.cluster_key,
             pxt.Int,

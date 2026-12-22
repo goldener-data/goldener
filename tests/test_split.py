@@ -740,7 +740,7 @@ class TestGoldSplitter:
             table_path="unit_test.descriptor_split",
             embedder=embedder,
             vectorizer=GoldTensorVectorizationTool(),
-            description_key="vectorized",
+            result_key="vectorized",
             batch_size=2,
             collate_fn=None,
             device=torch.device("cpu"),
