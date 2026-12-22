@@ -11,7 +11,7 @@ from torch.utils.data import Dataset
 from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
 from goldener.describe import GoldDescriptor
 from goldener.embed import GoldTorchEmbeddingToolConfig, GoldTorchEmbeddingTool
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.torch_utils import UniqueDataset, collate_keeping_sequences_as_sequences
 from goldener.split import GoldSplitter, GoldSet, check_sets_validity
 from goldener.vectorize import GoldTensorVectorizationTool, GoldVectorizer
 from goldener.select import GoldSelector
@@ -48,6 +48,10 @@ class DummyDataset(Dataset):
 
     def __getitem__(self, idx):
         return self._samples[idx]
+
+
+def identified(samples: list[dict]) -> UniqueDataset:
+    return UniqueDataset(DummyDataset(samples), "split-dataset")
 
 
 @pytest.fixture(scope="function")
@@ -120,7 +124,7 @@ class TestGoldSplitter:
 
     def test_split_in_table_from_dataset(self, basic_splitter):
         split_table = basic_splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(10)
@@ -279,7 +283,7 @@ class TestGoldSplitter:
         )
 
         split_table = splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": str(idx % 2)}
                     for idx in range(10)
@@ -318,7 +322,7 @@ class TestGoldSplitter:
         )
 
         split_table = splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {
                         "data": torch.rand(3, 8, 8),
@@ -377,7 +381,7 @@ class TestGoldSplitter:
             match="Sampling size as int must be equal to the total number of samples",
         ):
             gold_splitter.split_in_table(
-                to_split=DummyDataset(
+                to_split=identified(
                     [
                         {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                         for idx in range(10)
@@ -411,7 +415,7 @@ class TestGoldSplitter:
             ValueError, match="label_key and label_value must be set together"
         ):
             splitter.split_in_table(
-                to_split=DummyDataset(
+                to_split=identified(
                     [
                         {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                         for idx in range(10)
@@ -429,7 +433,7 @@ class TestGoldSplitter:
         )
 
         split_table = splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(2)
@@ -463,7 +467,7 @@ class TestGoldSplitter:
 
         with pytest.raises(ValueError, match="While trying to adjust counts"):
             splitter.split_in_table(
-                to_split=DummyDataset(
+                to_split=identified(
                     [
                         {
                             "data": torch.rand(3, 8, 8),
@@ -504,7 +508,7 @@ class TestGoldSplitter:
         )
 
         split_table = splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(10)
@@ -544,7 +548,7 @@ class TestGoldSplitter:
             match="Not enough data to split among",
         ):
             splitter.split_in_table(
-                to_split=DummyDataset(
+                to_split=identified(
                     [
                         {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                         for idx in range(10)
@@ -556,7 +560,7 @@ class TestGoldSplitter:
         basic_splitter.in_described_table = True
         basic_splitter.drop_table = True
         split_dataset = basic_splitter.split_in_dataset(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(10)
@@ -596,7 +600,7 @@ class TestGoldSplitter:
         basic_splitter.in_described_table = True
         basic_splitter.drop_table = False
         split_dataset = basic_splitter.split_in_dataset(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(10)
@@ -630,7 +634,7 @@ class TestGoldSplitter:
             drop_table=True,
         )
         basic_splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(10)
@@ -646,7 +650,7 @@ class TestGoldSplitter:
 
         basic_splitter.in_described_table = True
         basic_splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(10)
@@ -661,7 +665,7 @@ class TestGoldSplitter:
             pxt.get_table(basic_splitter.vectorizer.table_path)
 
     def test_split_in_table_from_dataset_with_restart(self, basic_splitter):
-        dataset = DummyDataset(
+        dataset = identified(
             [
                 {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                 for idx in range(10)
@@ -669,6 +673,9 @@ class TestGoldSplitter:
         )
         basic_splitter.max_batches = 2
         basic_splitter.split_in_table(to_split=dataset)
+
+        with pytest.raises(ValueError, match="created from input 'split-dataset'"):
+            basic_splitter.split_in_table(UniqueDataset(dataset.dataset, "different"))
 
         basic_splitter.max_batches = None
         _ = basic_splitter.split_in_table(
@@ -765,7 +772,7 @@ class TestGoldSplitter:
         assert splitter.descriptor.max_batches == 1
 
         split_table = splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
                     {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
                     for idx in range(10)
@@ -806,9 +813,13 @@ class TestGoldSplitter:
         )
         splitter.vectorizer.collate_fn = None
         split_table = splitter.split_in_table(
-            to_split=DummyDataset(
+            to_split=identified(
                 [
-                    {"embeddings": torch.rand(4, 8, 8), "idx": idx, "label": "dummy"}
+                    {
+                        "embeddings": torch.rand(4, 8, 8),
+                        "idx": idx,
+                        "label": "dummy",
+                    }
                     for idx in range(10)
                 ]
             )

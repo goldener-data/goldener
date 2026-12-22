@@ -1,7 +1,8 @@
 """Utilities to work with PyTorch tensors and datasets.
 
 This module gathers helpers to collate batches, convert tensors from/to numpy vectors and access the samples of
-datasets, as well as `ResetableTorchIterableDataset`, an iterable dataset that can be re-initialized.
+datasets, as well as `ResetableTorchIterableDataset`, an iterable dataset that can be re-initialized, and
+`UniqueDataset`, which attaches a user-provided identifier to a dataset.
 """
 
 from collections.abc import Sequence
@@ -299,3 +300,32 @@ def shuffle_list(items: list[T], generator: torch.Generator) -> list[T]:
     return [
         items[int(i)] for i in torch.randperm(len(items), generator=generator).tolist()
     ]
+
+
+class UniqueDataset:
+    """Associate a dataset with a user-provided identifier.
+
+    `goldener.describe.GoldDescriptor` and
+    `goldener.vectorize.GoldVectorizer` record the identifier when writing
+    results. Use the same ID when resuming work on the same indexed samples
+    and a different ID when the dataset contents or index mapping change.
+
+    Attributes:
+        dataset: The wrapped dataset.
+        dataset_id: Non-empty caller-supplied identifier for the indexed samples.
+    """
+
+    def __init__(self, dataset: Dataset, dataset_id: str) -> None:
+        """Initialize a UniqueDataset.
+
+        Args:
+            dataset: The dataset to wrap.
+            dataset_id: The identifier of the dataset.
+
+        Raises:
+            ValueError: If `dataset_id` is empty or is not a string.
+        """
+        if not isinstance(dataset_id, str) or not dataset_id:
+            raise ValueError("dataset_id must be a non-empty string.")
+        self.dataset = dataset
+        self.dataset_id = dataset_id

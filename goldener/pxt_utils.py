@@ -11,7 +11,7 @@ import uuid
 
 import pixeltable as pxt
 from pixeltable import Query
-from pixeltable.catalog import Table
+from pixeltable.catalog import Table, retry_loop
 from pixeltable.exprs import Expr
 import pixeltable.functions as pxtf
 
@@ -19,6 +19,7 @@ import torch
 from pixeltable.type_system import ArrayType
 from pixeltable.utils.pytorch import PixeltablePytorchDataset
 
+from goldener.torch_utils import UniqueDataset
 from goldener.utils import get_ratios_for_counts
 
 
@@ -402,24 +403,157 @@ def count_computed_elements(table: Table, col_expr: Expr, idx_col: Expr) -> int:
     )
 
 
+def get_input_identity(data: UniqueDataset | Table) -> tuple[str, str]:
+    """Return the identifier and type recorded for a doer's input.
+
+    Args:
+        data: An identified PyTorch dataset or a PixelTable table.
+
+    Returns:
+        The caller's dataset identifier and dataset class name, or the table
+        identifier with its version and the type name `pixeltable.Table`.
+
+    Raises:
+        ValueError: If the input is neither a `UniqueDataset` nor a `Table`.
+    """
+    if isinstance(data, UniqueDataset):
+        return data.dataset_id, type(data.dataset).__name__
+    if isinstance(data, Table):
+        return f"{data._id}_{data.get_metadata()['version']}", "pixeltable.Table"
+    raise ValueError(
+        f"Expected `UniqueDataset` or `Table`, got {type(data).__name__}. "
+        "Wrap dataset inputs in `UniqueDataset` with a stable identifier."
+    )
+
+
+def _validate_goldener_entry(
+    entry: Any, expected: dict[str, str], table_path: str, doer_id: str
+) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError(f"Table at {table_path} has invalid metadata for {doer_id}.")
+    stored_id = entry.get("input_id")
+    stored_type = entry.get("input_type")
+    if not isinstance(stored_id, str) or not stored_id:
+        raise ValueError(
+            f"Table at {table_path} has no stored input identifier for {doer_id}."
+        )
+    if not isinstance(stored_type, str) or not stored_type:
+        raise ValueError(
+            f"Table at {table_path} has no stored input type for {doer_id}."
+        )
+
+    input_id, input_type = expected["input_id"], expected["input_type"]
+    same_id = stored_id == input_id
+    if input_type == "pixeltable.Table" and stored_type in ("Table", input_type):
+        same_id = stored_id.rsplit("_", 1)[0] == input_id.rsplit("_", 1)[0]
+        stored_type = input_type
+    if stored_type != input_type or not same_id:
+        raise ValueError(
+            f"Table at {table_path} was created from input {stored_id!r} "
+            f"(type {stored_type!r}), not input {input_id!r} (type {input_type!r})."
+        )
+    if "output_key" in entry and entry["output_key"] != expected["output_key"]:
+        raise ValueError(
+            f"Table at {table_path} already records output column "
+            f"{entry['output_key']!r} for {doer_id}."
+        )
+
+
+def _check_goldener_metadata(
+    table: Table,
+    table_path: str,
+    doer_id: str,
+    entry: dict[str, str],
+    kept_columns: set[str],
+) -> None:
+    """Check a loaded table's metadata for a doer without modifying the table.
+
+    The doer's entry is stored when its table is created. Reopening a table only
+    validates that stored entry against the requested input and output.
+    """
+    metadata = table.get_metadata()["custom_metadata"] or {}
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Table at {table_path} must have object custom metadata.")
+    entries = metadata.get("goldener", {})
+    if not isinstance(entries, dict):
+        raise ValueError(f"Table at {table_path} has invalid Goldener metadata.")
+
+    output_key = entry["output_key"]
+    other_outputs = {
+        column
+        for key, other in entries.items()
+        if key != doer_id
+        and isinstance(other, dict)
+        and isinstance(column := other.get("output_key"), str)
+    }
+    if kept_columns & other_outputs or output_key in other_outputs:
+        raise ValueError(
+            f"Table at {table_path} has result columns registered to another doer "
+            "that overlap this doer's output or kept columns."
+        )
+
+    if doer_id not in entries:
+        raise ValueError(
+            f"Table at {table_path} was created without Goldener metadata for "
+            f"{doer_id}, so its results cannot be reused."
+        )
+    _validate_goldener_entry(entries[doer_id], entry, table_path, doer_id)
+
+
+def _write_goldener_results(
+    table: Table, rows: list[dict[str, Any]], output_key: str, primary_key: str
+) -> None:
+    """Persist a batch while allocating vector IDs under the table's write lock."""
+
+    @retry_loop(tbl=table._tbl_version_path, for_write=True, lock_mutable_tree=True)
+    def write() -> None:
+        output = get_expr_from_column_name(table, output_key)
+        input_indices = {row["idx"] for row in rows}
+        completed = {
+            row["idx"]
+            for row in table.where((output != None) & table.idx.isin(input_indices))  # noqa: E711
+            .select(table.idx)
+            .distinct()
+            .collect()
+        }
+        pending = [row for row in rows if row["idx"] not in completed]
+        if not pending:
+            return
+        if primary_key == "idx_vector":
+            first_index = (
+                get_max_value_in_column(table, table.idx_vector) + 1
+                if table.count()
+                else 0
+            )
+            pending = [
+                {**row, "idx_vector": first_index + offset}
+                for offset, row in enumerate(pending)
+            ]
+        table.batch_update(pending, if_not_exists="insert")
+
+    write()
+
+
 def get_valid_table(
     table: Table | str,
     minimal_schema: dict[str, type],
     primary_key: str | None = None,
+    custom_metadata: dict[str, Any] | None = None,
 ) -> Table:
-    """Get a valid PixelTable view for a given table.
+    """Check the required column names of a table or create it from the schema.
 
     Args:
-        table: The PixelTable table.
+        table: An existing PixelTable table or the path at which to create one.
         minimal_schema: A dictionary representing the minimal expected schema
             (keys are column names, values are expected types).
+        primary_key: Optional primary key column of a newly created table.
+        custom_metadata: Optional metadata attached when creating the table.
 
     Returns:
-        A valid PixelTable view for the given table.
+        The existing or newly created PixelTable table.
 
     Raises:
-        ValueError: If the table is missing expected keys, has excluded keys,
-        or if the existing view does not point to the provided table.
+        ValueError: If the existing table is missing required columns.
     """
 
     if isinstance(table, Table):
@@ -435,6 +569,7 @@ def get_valid_table(
             table,
             schema=minimal_schema,
             primary_key=primary_key,
+            custom_metadata=custom_metadata,
         )
         assert isinstance(created_table, Table)
         table = created_table
