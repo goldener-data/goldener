@@ -137,6 +137,65 @@ gs = GoldSelector(
 )
 ```
 
+## Scoring novel vectors against a reference
+
+New data does not always resemble the data already known by a model or a team. Some samples show situations that
+were never seen before, some come from a shifted distribution, and some are simply mislabeled. Finding them by hand
+in a large batch of new data is slow and error prone.
+
+Goldener can score how novel each new sample is compared to a reference set, such as the training set, previously
+reviewed data, or data known to be correctly annotated. The higher the score, the less the sample resembles the
+reference. These scores can be used to prioritize annotation or review, to detect out-of-distribution data or drift
+in production, or to check annotations by comparing the samples of each label to a reference of the same label.
+
+`GoldNoveltyScorer` compares the new and reference samples using their embeddings. Scores are stored per vector;
+when a sample has multiple vectors, retrieving scores by sample `idx` keeps its highest vector score by default.
+
+```python
+from goldener import GoldNearestNeighborNoveltyScoringTool, GoldNoveltyScorer
+
+# reference_vectors is a 2D tensor and new_vectors is a PixelTable table,
+# both produced with the same embedding model and vectorization settings.
+tool = GoldNearestNeighborNoveltyScoringTool()
+tool.fit(reference_vectors)
+scorer = GoldNoveltyScorer(table_path="my_table_for_novelty", scorer=tool)
+score_table = scorer.score_in_table(new_vectors)
+
+# Up to 50 samples, from the most novel to the least novel.
+most_novel = GoldNoveltyScorer.get_novelty_scores_per_idx(
+    score_table, idx_key="idx", k=50
+)
+```
+
+See [Find wrong labels with a reference you trust](docs/posts/GOLD_NOVELTY_SCORING.md) for a runnable label check, results on synthetic embeddings, and triage of unlabeled data.
+
+## Check for distribution shift
+
+A production batch can look different from the training population even when individual samples look familiar.
+Use a `GoldDatasetMatchingTool` to compare whole populations, for example to detect drift between the training set and
+new data, or to check how closely a split or a selection resembles a reference.
+Produce both populations with the same embedding model and vectorization settings, as 2D tensors with one vector
+per row.
+
+```python
+import torch
+
+from goldener import GoldMMDMatchingTool
+
+tool = GoldMMDMatchingTool(generator=torch.Generator().manual_seed(42))
+tool.fit(training_vectors)
+result = tool.match(production_vectors)
+print(result)  # {"mmd2": ..., "p_value": ...}
+```
+
+With GoldMMDMatchingTool, the test returns the squared maximum mean discrepancy (`mmd2`) between the two populations and a permutation
+`p_value`. Larger discrepancies and small p-values warrant investigation. They cannot establish that accuracy fell,
+and a large p-value cannot prove that the populations are equivalent. The default 99 permutations give a minimum
+p-value of 0.01. The kernel needs quadratic memory in the total number of vectors, so subsample large populations before matching.
+
+Try [Spot a change in what customers buy together](docs/posts/GOLD_DATASET_MATCHING.md) to see how two batches of café orders
+can have identical item totals and very different drink and pastry pairings.
+
 ## Splitting annotated data in train and validation sets
 
 Goldener can split data between the train and validation sets ensuring that the training set is containing
@@ -246,7 +305,7 @@ Goldener proposes a batch sampler grouping data into groups of similar content, 
 from goldener import GoldClusterizedBatchSampler, GoldClusterizer, GoldDescriptor, UniqueDataset
 
 # Reuse the descriptor and clusterizer from earlier examples.
-# Keep vectorized_key aligned with gd.description_key on the clusterizer.
+# Configure the descriptor to vectorize its embeddings and match the clusterizer's vectorized_key.
 # my_dataset is user-supplied.
 gd = GoldDescriptor(...)
 gc = GoldClusterizer(...)
@@ -259,6 +318,43 @@ batch_sampler = GoldClusterizedBatchSampler(
     n_clusters=10,
 )
 ```
+
+## Introduce atypical samples gradually
+
+When a model is new to a dataset, less common examples can be harder to learn from at the start of training. A curriculum sampler can begin with the most typical embedding neighborhoods and admit more atypical samples over later epochs. Density provides an embedding-space estimate of how typical a sample is. It can differ from task difficulty.
+
+```python
+from torch.utils.data import DataLoader
+from goldener import GoldDensityWeightsCurriculumBatchSampler, GoldDensityWeigher, GoldDescriptor, GoldTensorVectorizationTool, PacingFunction
+
+# `embedder` is a configured embedding tool with batched channel-first output.
+descriptor = GoldDescriptor(
+    table_path="training_embeddings",
+    embedder=embedder,
+    vectorizer=GoldTensorVectorizationTool(),
+)
+weigher = GoldDensityWeigher(table_path="training_density", vectorized_key=descriptor.description_key)
+sampler = GoldDensityWeightsCurriculumBatchSampler(
+    training_data,
+    batch_size=32,
+    weigher=weigher,
+    descriptor=descriptor,
+    pacing=PacingFunction.LINEAR,
+    start_ratio=0.3,
+    full_data_epoch=10,
+)
+loader = DataLoader(training_data, batch_sampler=sampler)
+for epoch in range(30):
+    sampler.set_epoch(epoch)
+    for batch in loader:
+        ...
+```
+
+The sampler ranks samples once by their mean density score and grows the admitted prefix according to the pacing schedule.
+To evaluate a schedule directly, use `PacingFunction.LINEAR.pacing_function(0.5)`,
+which returns `0.5` halfway to the full-data epoch.
+
+Follow a runnable example that plots which synthetic bicycle routes enter training over time. [Start training on typical routes, then bring in the detours](docs/posts/GOLD_DENSITY_CURRICULUM.md)
 
 ## Weighting samples by embedding density
 
@@ -292,6 +388,56 @@ weigher = GoldDensityWeigher(table_path="my_table_for_weights")
 weighted = weigher.weigh_in_table(vectors)
 sample_weights = GoldDensityWeigher.get_weights_per_idx(weighted)
 ```
+
+## Predicting labels from annotated examples
+
+If you've labeled part of a dataset, `GoldLabelPredictor` can suggest labels for the rest.
+It uses embeddings to find similar annotated examples. Each neighbor votes for its labels,
+and the scores show how many neighbors agree on each label. Use the suggestions to speed up
+annotation and focus review on samples where neighbors disagree.
+
+```python
+from goldener import GoldKnnLabelPredictionTool, GoldLabelPredictor
+
+# reference_vectors contains embeddings from labeled samples.
+# reference_targets marks their labels, with one column per class.
+# query_vectors is a PixelTable table of embeddings from unlabeled samples.
+tool = GoldKnnLabelPredictionTool(k=5)
+tool.fit(reference_vectors, reference_targets)
+predictor = GoldLabelPredictor("label_predictions", predictor=tool)
+predictions = predictor.predict_in_table(query_vectors)
+```
+
+The result table gives a score for each label based on votes from the five nearest annotated examples.
+
+Try the predictor on synthetic audio clips and use the votes to decide which part of a recording to listen to first. [Which recordings contain an alarm?](docs/posts/GOLD_LABEL_PREDICTION.md)
+
+## Finding model failures by semantic slice
+
+Global metrics can hide groups of related examples where a model performs poorly. `GoldPredictionAnalyzer`
+combines precomputed embeddings, cluster assignments, and per-vector losses or probabilities. It reports
+the mean severity for each cluster and returns per-vector scores for member review.
+The severity computation depends on the provided prediction and the mode of the `GoldPredictionAnalysisTool`.
+The global severity is the mean of the severity per vector present in the cluster.
+
+```python
+from goldener import GoldPredictionAnalyzer, GoldHardPredictionAnalysisTool
+
+analyzer = GoldPredictionAnalyzer(
+    table_path="prediction_analysis",
+    analyzer=GoldHardPredictionAnalysisTool(),
+    vectorized_key="vectorized",
+    prediction_key="loss",
+    cluster_key="cluster",
+)
+analysis_table = analyzer.analyze_in_table(clustered_table)
+analyses = analyzer.get_prediction_analyses(analysis_table)
+```
+
+The input table must keep one vector, prediction, cluster assignment, sample `idx`, and unique `idx_vector` per row.
+Inspect the highest-severity clusters first (order followed by default), then review their highest-severity examples.
+
+Use ten synthetic point clouds to tell an isolated mistake from a recurring one. [Which 3D scans does your model keep getting wrong?](docs/posts/GOLD_PREDICTION_ANALYSIS.md)
 
 # Installation
 

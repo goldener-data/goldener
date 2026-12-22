@@ -14,8 +14,11 @@ already done:
 - `goldener.clusterize`: group the vectors in clusters.
 - `goldener.select`: select the most representative subset of samples.
 - `goldener.split`: split a dataset in multiple sets (train, validation, test, ...).
-- `goldener.organize`: balance the batches with the clusters of the data during training.
+- `goldener.organize`: balance training batches across clusters or introduce samples through a curriculum.
+- `goldener.labelize`: predict class confidences from annotated reference vectors.
 - `goldener.weigh`: compute per-sample weights from embedding-space density.
+- `goldener.analyze`: analyze the predictions (loss or probability) of a model on a dataset.
+- `goldener.match`: compare vector distributions with specialized tools.
 
 Most of the main classes are re-exported at the root of the package, e.g. `from goldener import GoldSplitter`.
 """
@@ -29,6 +32,12 @@ from goldener.clusterize import (
 from goldener.describe import (
     GoldDescriptor,
 )
+from goldener.analyze import (
+    GoldHardPredictionAnalysisTool,
+    GoldPredictionAnalysisTool,
+    GoldPredictionAnalyzer,
+    PredictionAnalysis,
+)
 from goldener.embed import (
     EmbeddingFusionStrategy,
     GoldEmbeddingFusionTool,
@@ -37,7 +46,25 @@ from goldener.embed import (
     GoldTorchEmbeddingToolConfig,
     GoldMultiModalTorchEmbeddingTool,
 )
-from goldener.organize import GoldClusterizedBatchSampler
+from goldener.labelize import (
+    GoldLabelPredictionTool,
+    GoldKnnLabelPredictionTool,
+    GoldLabelPredictor,
+)
+from goldener.match import (
+    GoldDatasetMatchingTool,
+    GoldMMDMatchingTool,
+)
+from goldener.organize import (
+    GoldClusterizedBatchSampler,
+    GoldDensityWeightsCurriculumBatchSampler,
+    PacingFunction,
+)
+from goldener.novelty import (
+    GoldNearestNeighborNoveltyScoringTool,
+    GoldNoveltyScorer,
+    GoldNoveltyScoringTool,
+)
 from goldener.pxt_utils import GoldPxtTorchDataset
 from goldener.reduce import (
     GoldReductionTool,
@@ -46,12 +73,15 @@ from goldener.reduce import (
     GoldTorchModuleReductionTool,
 )
 from goldener.select import (
+    ClusterComplexityType,
+    GoldClusterComplexitySelectionTool,
     GoldSelectionTool,
     GoldSelector,
     GoldGreedyClosestPointSelectionTool,
     GoldGreedyFarthestPointSelectionTool,
     GoldGreedyKCenterSelectionTool,
     GoldGreedyKernelPointsSelectionTool,
+    WithinClusterSelectionStrategy,
 )
 from goldener.split import GoldSet, GoldSplitter
 from goldener.torch_utils import ResetableTorchIterableDataset, UniqueDataset
@@ -65,16 +95,23 @@ from goldener.vectorize import (
 from goldener.weigh import (
     GoldDensityWeighingTool,
     GoldKnnDensityWeighingTool,
+    GoldTorchModuleDensityWeighingTool,
     GoldDensityWeigher,
 )
 
 
 __all__ = (
+    "GoldDatasetMatchingTool",
+    "GoldMMDMatchingTool",
     "GoldClusteringTool",
     "GoldSKLearnClusteringTool",
     "GoldRandomClusteringTool",
     "GoldClusterizer",
     "GoldDescriptor",
+    "GoldPredictionAnalysisTool",
+    "GoldHardPredictionAnalysisTool",
+    "GoldPredictionAnalyzer",
+    "PredictionAnalysis",
     "EmbeddingFusionStrategy",
     "GoldEmbeddingFusionTool",
     "GoldEmbeddingTool",
@@ -82,11 +119,19 @@ __all__ = (
     "GoldTorchEmbeddingToolConfig",
     "GoldMultiModalTorchEmbeddingTool",
     "GoldClusterizedBatchSampler",
+    "GoldDensityWeightsCurriculumBatchSampler",
+    "PacingFunction",
+    "GoldNoveltyScoringTool",
+    "GoldNearestNeighborNoveltyScoringTool",
+    "GoldNoveltyScorer",
     "GoldPxtTorchDataset",
     "GoldReductionTool",
     "GoldReductionToolWithFit",
     "GoldSKLearnReductionTool",
     "GoldTorchModuleReductionTool",
+    "ClusterComplexityType",
+    "GoldClusterComplexitySelectionTool",
+    "WithinClusterSelectionStrategy",
     "GoldSelectionTool",
     "GoldSelector",
     "GoldGreedyClosestPointSelectionTool",
@@ -104,5 +149,9 @@ __all__ = (
     "GoldVectorizer",
     "GoldDensityWeighingTool",
     "GoldKnnDensityWeighingTool",
+    "GoldTorchModuleDensityWeighingTool",
     "GoldDensityWeigher",
+    "GoldLabelPredictionTool",
+    "GoldKnnLabelPredictionTool",
+    "GoldLabelPredictor",
 )

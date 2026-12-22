@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from goldener.utils import validate_positive_integer
+from goldener.utils import validate_scalar
 from torchvision.transforms.v2 import Transform
 
 
@@ -36,7 +36,13 @@ class PatchifyImageMask(Transform):
                 is outside `[0, 1]`. Boolean patch sizes are not accepted.
         """
         super().__init__()
-        validate_positive_integer(patch_size, "patch_size")
+        validate_scalar(
+            patch_size,
+            "patch_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
         self.patch_size = patch_size
 
         if not 0.0 <= match_ratio <= 1.0:

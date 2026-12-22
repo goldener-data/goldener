@@ -43,8 +43,8 @@ from goldener.pxt_utils import (
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
-    validate_positive_integer,
-    validate_vectorized_input,
+    validate_scalar,
+    validate_batched_tensor,
     filter_batch_from_indices,
 )
 
@@ -60,8 +60,8 @@ class GoldClusteringTool(ABC):
         """Fit the clustering tool from a given set of vectors into n clusters.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             n_clusters: Number of clusters to form.
 
         Returns:
@@ -74,8 +74,8 @@ class GoldClusteringTool(ABC):
         """Assign the input vectors to the clusters.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Returns:
             A 1D tensor with one cluster index per input row.
@@ -163,8 +163,8 @@ class GoldRandomClusteringTool(GoldClusteringTool):
         A call that raises does not.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             n_clusters: Number of clusters to form.
 
         Returns:
@@ -174,7 +174,13 @@ class GoldRandomClusteringTool(GoldClusteringTool):
             ValueError: If `x` is not a finite floating 2D tensor with positive
                 feature width, or `n_clusters` exceeds the number of rows in `x`.
         """
-        validate_vectorized_input(x, "GoldRandomClusteringTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         total = len(x)
 
         if n_clusters > total:
@@ -212,7 +218,7 @@ def get_random_chunk_assignment(
 
     Returns:
         A list of chunks, where each chunk is a list of indices
-        from `to_chunk` randomly assigned.
+        from `to_chunk` randomly assigned and sorted.
 
     Raises:
         ValueError: If `to_chunk` is empty or if `max_chunk_size` is not a positive integer or None.
@@ -220,11 +226,18 @@ def get_random_chunk_assignment(
     if not to_chunk:
         raise ValueError("to_chunk must be a non-empty list of indices.")
 
-    validate_positive_integer(max_chunk_size, "max_chunk_size", allow_none=True)
+    validate_scalar(
+        max_chunk_size,
+        "max_chunk_size",
+        kind="integer",
+        require_nonnegative=True,
+        allow_zero=False,
+        allow_none=True,
+    )
 
     to_chunk_size = len(to_chunk)
     if max_chunk_size is None or max_chunk_size >= to_chunk_size:
-        return [to_chunk]  # all in one chunk
+        return [sorted(to_chunk)]  # all in one chunk
 
     chunk_count = math.ceil(
         to_chunk_size / max_chunk_size
@@ -239,11 +252,13 @@ def get_random_chunk_assignment(
     )
 
     return [
-        [
-            idx_vector
-            for vect_pos, idx_vector in enumerate(to_chunk)
-            if random_assignment[vect_pos] == chunk_idx
-        ]
+        sorted(
+            [
+                idx_vector
+                for vect_pos, idx_vector in enumerate(to_chunk)
+                if random_assignment[vect_pos] == chunk_idx
+            ]
+        )
         for chunk_idx in range(chunk_count)
     ]
 
@@ -419,8 +434,8 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
         """Fit the scikit-learn clustering tool on the input vectors and return cluster assignments.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
             n_clusters: Number of clusters to form.
 
         Returns:
@@ -430,7 +445,13 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
             ValueError: If `x` is not a finite floating 2D tensor with positive
                 feature width.
         """
-        validate_vectorized_input(x, "GoldSKLearnClusteringTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         self.tool.n_clusters = n_clusters
         x_np = x.detach().cpu().numpy()
         labels = self.tool.fit(x_np).labels_
@@ -440,8 +461,8 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
         """Assign the input vectors to clusters using the fitted scikit-learn clustering tool.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Returns:
             A 1D tensor of cluster indices predicted for each input vector.
@@ -450,7 +471,13 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
             ValueError: If `x` is not a finite floating 2D tensor with positive
                 feature width.
         """
-        validate_vectorized_input(x, "GoldSKLearnClusteringTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_np = x.detach().cpu().numpy()
         return torch.from_numpy(self.tool.predict(x_np))
 
@@ -577,7 +604,14 @@ class GoldClusterizer(GoldDoerWithTable):
         """
         self.clustering_tool = clustering_tool
         self.reducer = reducer
-        validate_positive_integer(chunk, "chunk", allow_none=True)
+        validate_scalar(
+            chunk,
+            "chunk",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
         self.chunk = chunk
         self.vectorized_key = vectorized_key
         self.include_vectorized_in_table = include_vectorized_in_table

@@ -6,10 +6,13 @@ import pytest
 import torch
 from torch.utils.data import Subset
 
+from goldener.analyze import GoldHardPredictionAnalysisTool, GoldPredictionAnalyzer
 from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
 from goldener.describe import GoldDescriptor
 from goldener.do import GoldDoer, GoldDoerWithTable
 from goldener.embed import GoldTorchEmbeddingTool, GoldTorchEmbeddingToolConfig
+from goldener.labelize import GoldKnnLabelPredictionTool, GoldLabelPredictor
+from goldener.novelty import GoldNearestNeighborNoveltyScoringTool, GoldNoveltyScorer
 from goldener.select import GoldGreedyKCenterSelectionTool, GoldSelector
 from goldener.torch_utils import UniqueDataset, collate_keeping_sequences_as_sequences
 from goldener.vectorize import GoldTensorVectorizationTool, GoldVectorizer
@@ -24,7 +27,10 @@ from goldener.weigh import GoldDensityWeigher
         GoldSelector,
         GoldClusterizer,
         GoldVectorizer,
+        GoldNoveltyScorer,
         GoldDensityWeigher,
+        GoldLabelPredictor,
+        GoldPredictionAnalyzer,
     ],
     ids=lambda cls: cls.__name__,
 )
@@ -45,8 +51,14 @@ def _table_doer(cls):
         kwargs["clustering_tool"] = GoldRandomClusteringTool()
     elif cls is GoldVectorizer:
         kwargs["vectorizer"] = GoldTensorVectorizationTool()
+    elif cls is GoldNoveltyScorer:
+        kwargs["scorer"] = GoldNearestNeighborNoveltyScoringTool()
     elif cls is GoldSelector:
         kwargs["selection_tool"] = GoldGreedyKCenterSelectionTool(device="cpu")
+    elif cls is GoldLabelPredictor:
+        kwargs["predictor"] = GoldKnnLabelPredictionTool()
+    elif cls is GoldPredictionAnalyzer:
+        kwargs["analyzer"] = GoldHardPredictionAnalysisTool()
     return partial(cls, **kwargs)
 
 
@@ -57,7 +69,16 @@ def test_defaults(make_doer):
     assert doer.allow_existing is True
     assert doer.drop_table is False
     assert doer.max_batches is None
-    if isinstance(doer, (GoldSelector, GoldDensityWeigher)):
+    if isinstance(
+        doer,
+        (
+            GoldSelector,
+            GoldDensityWeigher,
+            GoldNoveltyScorer,
+            GoldLabelPredictor,
+            GoldPredictionAnalyzer,
+        ),
+    ):
         assert doer.include_vectorized_in_table is False
     if isinstance(doer, GoldDoerWithTable):
         assert doer.collate_fn is collate_keeping_sequences_as_sequences
@@ -83,8 +104,9 @@ def test_custom_settings(make_doer):
             min_pxt_insert_size=10,
             batch_size=4,
             num_workers=2,
-            label_key="labels",
         )
+        if make_doer.func is not GoldLabelPredictor:
+            kwargs["label_key"] = "labels"
 
     doer = make_doer(**kwargs)
 
@@ -98,7 +120,7 @@ def test_custom_settings(make_doer):
         assert doer.batch_size == 4
         assert doer.num_workers == 2
         assert doer.table_path == "unit_test.doer"
-        assert doer.label_key == "labels"
+        assert doer.label_key == kwargs.get("label_key")
 
 
 class _DoerWithKeys(GoldDoerWithTable):
@@ -310,9 +332,37 @@ _IDENTITY_IDX_VECTOR = (
         pytest.param(GoldSelector, id="GoldSelector"),
         pytest.param(GoldClusterizer, id="GoldClusterizer"),
         pytest.param(GoldVectorizer, id="GoldVectorizer"),
+        pytest.param(GoldNoveltyScorer, id="GoldNoveltyScorer"),
         pytest.param(GoldDensityWeigher, id="GoldDensityWeigher"),
+        pytest.param(GoldPredictionAnalyzer, id="GoldPredictionAnalyzer"),
     ],
 )
 def test_rejects_idx_vector_label_on_each_table_doer(cls):
     with pytest.raises(ValueError, match=_IDENTITY_IDX_VECTOR):
         _table_doer(cls)(label_key="idx_vector")
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "3"])
+def test_max_batches_rejects_invalid_values(make_doer, value):
+    with pytest.raises(ValueError, match="max_batches must be a positive integer"):
+        make_doer(max_batches=value)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("min_pxt_insert_size", 0),
+        ("min_pxt_insert_size", -1),
+        ("min_pxt_insert_size", 1.5),
+        ("min_pxt_insert_size", True),
+        ("batch_size", 0),
+        ("batch_size", -1),
+        ("batch_size", True),
+        ("num_workers", -1),
+        ("num_workers", 1.5),
+        ("num_workers", True),
+    ],
+)
+def test_table_doer_rejects_invalid_numeric_arguments(name, value):
+    with pytest.raises(ValueError, match=f"{name} must be"):
+        GoldDoerWithTable("unit_test.doer", **{name: value})

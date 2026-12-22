@@ -769,7 +769,7 @@ wheels = [
 
 [[package]]
 name = "goldener"
-version = "7.1.0"
+version = "7.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "coreax", marker = "sys_platform != 'win32'" },

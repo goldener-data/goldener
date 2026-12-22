@@ -22,7 +22,7 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.random_projection import GaussianRandomProjection
 
-from goldener.utils import validate_vectorized_input
+from goldener.utils import validate_batched_tensor
 
 
 logger = logging.getLogger(__name__)
@@ -35,13 +35,18 @@ class GoldReductionTool(ABC):
 
     """
 
+    @property
+    @abstractmethod
+    def supports_transform(self) -> bool:
+        """Whether this reducer can transform new rows using a fitted mapping."""
+
     @abstractmethod
     def transform(self, x: torch.Tensor) -> torch.Tensor:
         """Transform the 2D vectors using the dimensionality reduction tool.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Returns:
             Transformed tensor with reduced dimensionality.
@@ -59,8 +64,8 @@ class GoldReductionToolWithFit(GoldReductionTool):
         """Fit the dimensionality reduction tool to the data.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
         """
 
     @abstractmethod
@@ -68,8 +73,8 @@ class GoldReductionToolWithFit(GoldReductionTool):
         """Fit the dimensionality reduction tool to the 2D vectors and transform it.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Returns:
             Transformed tensor with reduced dimensionality.
@@ -91,21 +96,32 @@ class GoldTorchModuleReductionTool(GoldReductionTool):
         """
         self.reducer = reducer
 
+    @property
+    def supports_transform(self) -> bool:
+        """Whether this reducer can transform new rows using a fitted mapping."""
+        return True
+
     def transform(self, x: torch.Tensor) -> torch.Tensor:
         """Transform the 2D vectors using the fitted dimensionality reduction model.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Returns:
             Transformed tensor with reduced dimensionality.
 
         Raises:
             ValueError: If `x` is not a finite floating 2D tensor with positive
-                feature width.
+                feature width and non-zero batch size.
         """
-        validate_vectorized_input(x, "GoldTorchModuleReductionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         return self.reducer(x)
 
 
@@ -164,6 +180,11 @@ class GoldSKLearnReductionTool(GoldReductionToolWithFit):
             return None
         return self._random_state.get_state(legacy=False)
 
+    @property
+    def supports_transform(self) -> bool:
+        """Whether the wrapped estimator has a fitted transform operation."""
+        return self._has_transform
+
     def update_random_state(self, state: dict[str, Any]) -> None:
         """Restore the reducer random state.
 
@@ -182,13 +203,20 @@ class GoldSKLearnReductionTool(GoldReductionToolWithFit):
         """Fit the dimensionality reduction model to the 2D vectors.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Raises:
-            ValueError: If input is not a finite floating 2D tensor with positive feature width.
+            ValueError: If input is not a nonempty finite floating 2D tensor
+                with positive feature width.
         """
-        validate_vectorized_input(x, "GoldSKLearnReductionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_np = x.detach().cpu().numpy()
         self._reducer.fit(x_np)
 
@@ -196,17 +224,24 @@ class GoldSKLearnReductionTool(GoldReductionToolWithFit):
         """Fit the dimensionality reduction model to the 2D vectors and transform it.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Returns:
             Transformed tensor shaped `(num_vectors, reduced_dim)`, preserving input
             row correspondence, dtype, and device.
 
         Raises:
-            ValueError: If input is not a finite floating 2D tensor with positive feature width.
+            ValueError: If input is not a nonempty finite floating 2D tensor
+                with positive feature width.
         """
-        validate_vectorized_input(x, "GoldSKLearnReductionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_np = x.detach().cpu().numpy()
         transformed = self._reducer.fit_transform(x_np)
         return torch.from_numpy(transformed).to(device=x.device, dtype=x.dtype)
@@ -218,15 +253,16 @@ class GoldSKLearnReductionTool(GoldReductionToolWithFit):
         using fit_transform.
 
         Args:
-            x: Finite floating tensor shaped `(num_vectors, feature_dim)` with
-                positive feature width. Each row represents one vector.
+            x: Nonempty finite floating tensor shaped `(num_vectors, feature_dim)`
+                with positive feature width. Each row represents one vector.
 
         Returns:
             Transformed tensor shaped `(num_vectors, reduced_dim)`, preserving input
             row correspondence, dtype, and device.
 
         Raises:
-            ValueError: If input is not a finite floating 2D tensor with positive feature width.
+            ValueError: If input is not a nonempty finite floating 2D tensor
+                with positive feature width.
         """
         if not self._has_transform:
             logger.warning(
@@ -235,7 +271,13 @@ class GoldSKLearnReductionTool(GoldReductionToolWithFit):
             )
             return self.fit_transform(x)
 
-        validate_vectorized_input(x, "GoldSKLearnReductionTool")
+        validate_batched_tensor(
+            x,
+            2,
+            None,
+            self.__class__.__name__,
+            kind="floating",
+        )
         x_np = x.detach().cpu().numpy()
         transformed = self._reducer.transform(x_np)
         return torch.from_numpy(transformed).to(device=x.device, dtype=x.dtype)

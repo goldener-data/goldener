@@ -8,7 +8,7 @@ from typing import Callable
 
 import torch
 
-from goldener.utils import validate_positive_integer
+from goldener.utils import validate_scalar
 
 from goldener.vectorize import (
     GoldTensorVectorizationTool,
@@ -43,7 +43,13 @@ def get_vit_prefix_tokens_vectorizer(
     Raises:
         ValueError: If `n_prefixes` is not a positive integer.
     """
-    validate_positive_integer(n_prefixes, "n_prefixes")
+    validate_scalar(
+        n_prefixes,
+        "n_prefixes",
+        kind="integer",
+        require_nonnegative=True,
+        allow_zero=False,
+    )
 
     return GoldTensorVectorizationTool(
         keep=Filter2DWithCount(
@@ -81,8 +87,22 @@ def get_vit_patch_tokens_vectorizer(
         ValueError: If `n_prefixes` or `n_random` is neither a positive integer
             nor `None`. Booleans are not accepted.
     """
-    validate_positive_integer(n_prefixes, "n_prefixes", allow_none=True)
-    validate_positive_integer(n_random, "n_random", allow_none=True)
+    validate_scalar(
+        n_prefixes,
+        "n_prefixes",
+        kind="integer",
+        require_nonnegative=True,
+        allow_zero=False,
+        allow_none=True,
+    )
+    validate_scalar(
+        n_random,
+        "n_random",
+        kind="integer",
+        require_nonnegative=True,
+        allow_zero=False,
+        allow_none=True,
+    )
 
     return GoldTensorVectorizationTool(
         remove=(
