@@ -116,3 +116,34 @@ class TestClusterDistanceHelpers:
         torch.testing.assert_close(dists_list[0], torch.tensor([0.0]))
         torch.testing.assert_close(dists_list[1], torch.tensor([2.0, 2.0]))
         torch.testing.assert_close(d_intra, torch.tensor([0.0, 2.0]))
+
+    @pytest.mark.parametrize(
+        ("x", "clusters", "error_match"),
+        [
+            pytest.param(
+                torch.tensor([1.0, 2.0]),
+                torch.tensor([0, 1], dtype=torch.long),
+                "2D floating tensor",
+                id="1D_x",
+            ),
+            pytest.param(
+                torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.int32),
+                torch.tensor([0], dtype=torch.long),
+                "2D floating tensor",
+                id="non_floating_x",
+            ),
+            pytest.param(
+                torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32),
+                torch.tensor([0, 1, 2], dtype=torch.long),
+                "must contain one entry per row",
+                id="mismatched_clusters_length",
+            ),
+        ],
+    )
+    def test_compute_cluster_centroids_and_intra_distances_invalid_inputs(
+        self, x: torch.Tensor, clusters: torch.Tensor, error_match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=error_match):
+            compute_cluster_centroids_and_intra_distances(
+                x, clusters, DistanceType.EUCLIDEAN.distance_function
+            )
