@@ -220,6 +220,11 @@ class GoldNearestNeighborNoveltyScoringTool(GoldNoveltyScoringTool):
 class GoldNoveltyScorer(GoldDoerFromVectors):
     """Persist novelty scores for vectorized samples.
 
+    Table rows or collated dictionaries must include nonnegative integer IDs
+    `idx` (sample, may repeat) and `idx_vector` (unique), plus one finite floating-point
+    vector per row under `vectorized_key`. Batches have shape `(B, D)`.
+    Query vectors must match the scoring tool’s feature space after reduction.
+
     The GoldNoveltyScorer processes a dataset or PixelTable table to score already
     vectorized representations using a novelty scoring tool. Results are stored in
     a local PixelTable table (specified by `table_path`) so that repeated calls reuse
@@ -237,10 +242,10 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
         reducer: Optional GoldReductionTool for dimensionality reduction.
             Applied to query vectors before scoring.
         vectorized_key: Key containing vectorized data for scoring. Defaults to "vectorized".
-        score_key: Column name for novelty scores. Defaults to "novelty".
+        result_key: Column name for novelty scores. Defaults to "novelty".
         chunk: Positive integer maximum number of query vectors scored together.
             Defaults to None, which uses `batch_size`.
-        include_vectorized_in_table: Whether original query vectors are retained;
+        include_tensors_in_table: Whether original query vectors are retained;
             Dataset inputs always retain vectors. Retained bfloat16 vectors are stored
             and scored as float32 because PixelTable does not support bfloat16 arrays.
         distribute: Whether to use distributed processing. Not implemented yet. Defaults to False.
@@ -261,15 +266,17 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
             All staged pending rows are scored, independently of this limit.
     """
 
+    _RESULT_TYPE: type = pxt.Float
+
     def __init__(
         self,
         table_path: str,
         scorer: GoldNoveltyScoringTool | dict[str, GoldNoveltyScoringTool],
         reducer: GoldReductionTool | None = None,
         vectorized_key: str = "vectorized",
-        score_key: str = "novelty",
+        result_key: str = "novelty",
         label_key: str | None = None,
-        include_vectors_in_table: bool = False,
+        include_tensors_in_table: bool = False,
         chunk: int | None = None,
         collate_fn: Callable | None = None,
         to_keep_schema: dict[str, type] | None = None,
@@ -289,13 +296,11 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
                 label to its scoring tool. A dictionary requires `label_key`.
             reducer: Optional GoldReductionTool for dimensionality reduction
                 before scoring.
-            vectorized_key: Input vector column/key. Table input also requires `idx`
-                and `idx_vector`; Dataset input preserves them when present, otherwise
-                row positions supply `idx_vector` and then `idx`.
-            score_key: Output score column.
+            vectorized_key: Input vector column/key. Both input types require `idx` and `idx_vector`.
+            result_key: Output score column.
             label_key: Optional label column for grouping query vectors. Each label
                 uses its dictionary entry, or the shared tool when one is supplied.
-            include_vectors_in_table: Retain original vectors for table input.
+            include_tensors_in_table: Retain original vectors for table input.
                 Dataset-backed score tables always retain vectors for persisted scoring.
                 Retained bfloat16 vectors are stored as float32 because PixelTable does
                 not support bfloat16 arrays. Scoring uses the stored vector dtype.
@@ -324,14 +329,6 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
                 is not a positive integer or None.
             NotImplementedError: If `distribute` is True.
         """
-        validate_scalar(
-            max_batches,
-            "max_batches",
-            kind="integer",
-            require_nonnegative=True,
-            allow_zero=False,
-            allow_none=True,
-        )
         if isinstance(scorer, dict) and label_key is None:
             raise ValueError(
                 "A label_key must be provided when using a scorer per label."
@@ -339,13 +336,13 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
         self.is_scorer_per_label = isinstance(scorer, dict)
         self.scorer = scorer if isinstance(scorer, dict) else {"all_labels": scorer}
         self.reducer = reducer
-        self.chunk = chunk
-        self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectors_in_table
-        self.score_key = score_key
         self.distribute = distribute
 
         super().__init__(
+            result_key=result_key,
+            vectorized_key=vectorized_key,
+            chunk=chunk,
+            include_tensors_in_table=include_tensors_in_table,
             table_path=table_path,
             allow_existing=allow_existing,
             drop_table=drop_table,
@@ -376,7 +373,12 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
             )
         self._distribute = False
 
-    def score_in_table(self, to_score: Dataset | Table) -> Table:
+    def score_in_table(
+        self,
+        to_score: Dataset | Table,
+        restrict_to: set[int] | None = None,
+        restriction_idx_key: str = "idx_vector",
+    ) -> Table:
         """Score vectorized samples and store results in a PixelTable table.
 
         The scoring tool processes already vectorized representations and stores
@@ -390,15 +392,16 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
         later input batches on subsequent calls.
 
         Args:
+            restrict_to: Optional IDs to stage. Previously staged rows remain available.
+            restriction_idx_key: Match IDs against `idx_vector` (default) or `idx`.
             to_score: Dataset or Table to score. Dataset items must contain a 1D
                 floating vector under `vectorized_key`; collation must produce a
-                2D tensor shaped `(batch_size, feature_dim)`. Missing
-                `idx_vector` values default to row positions, and missing `idx`
-                values default to vector IDs. Table inputs require `vectorized_key`,
+                2D tensor shaped `(batch_size, feature_dim)`. Dataset rows
+                must provide `idx` and `idx_vector`. Table inputs require `vectorized_key`,
                 `idx`, and `idx_vector` columns. Vector IDs must be unique.
 
         Returns:
-            A PixelTable Table containing scores in `score_key`, sample indices in
+            A PixelTable Table containing scores in `result_key`, sample indices in
             `idx`, vector indices in `idx_vector`, and configured retained columns.
             Unprocessed vectors have null scores.
 
@@ -417,7 +420,9 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
                     "All novelty scorers must be fitted before scoring query vectors."
                 )
 
-        scoring_table = self.setup_scoring_table(to_score)
+        scoring_table = self.stage_source(
+            to_score, restrict_to=restrict_to, restriction_idx_key=restriction_idx_key
+        )
 
         source_table = to_score if isinstance(to_score, Table) else scoring_table
 
@@ -428,7 +433,12 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
 
         return scoring_table
 
-    def score_in_dataset(self, to_score: Dataset | Table) -> GoldPxtTorchDataset:
+    def score_in_dataset(
+        self,
+        to_score: Dataset | Table,
+        restrict_to: set[int] | None = None,
+        restriction_idx_key: str = "idx_vector",
+    ) -> GoldPxtTorchDataset:
         """Score the novelty of vectorized samples and return a GoldPxtTorchDataset.
 
         The fitted scoring tool evaluates query vectors and stores the results in
@@ -443,16 +453,17 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
         to aggregate scores by sample.
 
         Args:
+            restrict_to: Optional IDs to stage. Previously staged rows remain available.
+            restriction_idx_key: Match IDs against `idx_vector` (default) or `idx`.
             to_score: Dataset or Table to score. Each Dataset item must provide a
                 1D floating tensor under `vectorized_key`, and collation must
-                produce a 2D tensor of shape `(batch_size, feature_dim)`. Missing
-                `idx_vector` values default to row positions, and missing `idx`
-                values default to vector IDs. A Table must contain the
+                produce a 2D tensor of shape `(batch_size, feature_dim)`. Dataset rows
+                must provide `idx` and `idx_vector`. A Table must contain the
                 `vectorized_key`, `idx`, and `idx_vector` columns. Vector IDs must be
                 unique, and multiple vectors may share a sample ID.
 
         Returns:
-            A `GoldPxtTorchDataset` containing novelty scores under `score_key`,
+            A `GoldPxtTorchDataset` containing novelty scores under `result_key`,
             sample IDs under `idx`, vector IDs under `idx_vector`, and any
             configured retained columns.
 
@@ -460,7 +471,9 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
             ValueError: If a scorer is unfitted or validation in
                 `score_in_table` fails.
         """
-        scored_table = self.score_in_table(to_score)
+        scored_table = self.score_in_table(
+            to_score, restrict_to=restrict_to, restriction_idx_key=restriction_idx_key
+        )
 
         dataset = GoldPxtTorchDataset(scored_table, keep_cache=True)
 
@@ -468,24 +481,6 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
             pxt.drop_table(self.table_path)
 
         return dataset
-
-    def setup_scoring_table(self, to_score: Dataset | Table) -> Table:
-        """Set up the scoring table based on the source dataset or table.
-
-        Args:
-            to_score: Dataset or Table containing already vectorized samples.
-                Missing dataset indices are generated from row positions.
-
-        Returns:
-            A PixelTable Table populated with source indices and retained columns.
-            Existing and supplied scores are preserved. Other rows have null
-            scores. This method stages rows without running the scorer.
-
-        Raises:
-            ValueError: If `allow_existing` is False and the table already exists,
-                or required columns, vectors, indices, or stored schema are invalid.
-        """
-        return self._setup_intermediary_table(to_score, self.score_key, pxt.Float)
 
     def _distributed_score(self, scoring_table: Table, to_score: Table) -> None:
         """Reject distributed scoring.
@@ -552,7 +547,7 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
         Raises:
             ValueError: If a pending vector is missing or scoring returns invalid data.
         """
-        score_col = get_expr_from_column_name(scoring_table, self.score_key)
+        score_col = get_expr_from_column_name(scoring_table, self.result_key)
 
         pending_filter = score_col == None  # noqa: E711
 
@@ -576,7 +571,7 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
             if self.is_scorer_per_label and label_value is not None
             else self.scorer["all_labels"]
         )
-        vector_table = scoring_table if self.include_vectorized_in_table else score_from
+        vector_table = scoring_table if self.include_tensors_in_table else score_from
         vector_col = get_expr_from_column_name(vector_table, self.vectorized_key)
 
         chunk_size = self.chunk if self.chunk is not None else self.batch_size
@@ -601,7 +596,7 @@ class GoldNoveltyScorer(GoldDoerFromVectors):
             scores = self._compute_scores(vectors, scorer)
             scoring_table.batch_update(
                 [
-                    {"idx_vector": idx, self.score_key: float(score.item())}
+                    {"idx_vector": idx, self.result_key: float(score.item())}
                     for idx, score in zip(vector_indices, scores, strict=True)
                 ]
             )

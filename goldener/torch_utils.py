@@ -10,8 +10,7 @@ from typing import Callable, Any, Iterator, TypeVar
 
 import numpy as np
 import torch
-from torch.utils.data import IterableDataset, Dataset, default_collate
-
+from torch.utils.data import IterableDataset, Dataset, default_collate, Subset
 
 logger = getLogger(__name__)
 T = TypeVar("T")
@@ -299,3 +298,44 @@ def shuffle_list(items: list[T], generator: torch.Generator) -> list[T]:
     return [
         items[int(i)] for i in torch.randperm(len(items), generator=generator).tolist()
     ]
+
+
+class IndexedSubset(Dataset):
+    """Pair each subset occurrence with its local position until collation.
+
+    Attributes:
+        subset: The original subset, which may contain repeated entries.
+        collate_fn: Function that batches the original samples in order.
+    """
+
+    def __init__(self, subset: Subset, collate_fn: Callable) -> None:
+        self.subset = subset
+        self.collate_fn = collate_fn
+
+    def __len__(self) -> int:
+        return len(self.subset)
+
+    def __getitem__(self, index: int) -> tuple[int, Any]:
+        return index, self.subset[index]
+
+    def collate(self, items: list[tuple[int, Any]]) -> dict[str, Any]:
+        """Collate original samples and attach their subset positions.
+
+        Args:
+            items: Position and sample pairs from this dataset.
+
+        Returns:
+            A batch dictionary with local positions in `idx`.
+
+        Raises:
+            ValueError: If the collator returns a non-dictionary or supplies `idx`.
+        """
+        positions, samples = zip(*items)
+        batch = self.collate_fn(list(samples))
+        if not isinstance(batch, dict):
+            raise ValueError("Subset collate_fn must return a dictionary.")
+        if "idx" in batch:
+            raise ValueError(
+                "Subset collate_fn must omit `idx` because the sampler supplies local positions."
+            )
+        return {**batch, "idx": torch.tensor(positions)}

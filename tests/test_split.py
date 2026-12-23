@@ -41,7 +41,12 @@ def embedder():
 
 class DummyDataset(Dataset):
     def __init__(self, samples):
-        self._samples = samples
+        self._samples = [
+            {"idx": i, **({"idx_vector": i} if "vectorized" in row else {}), **row}
+            if isinstance(row, dict)
+            else row
+            for i, row in enumerate(samples)
+        ]
 
     def __len__(self):
         return len(self._samples)
@@ -130,7 +135,7 @@ class TestGoldSplitter:
 
         splitted = basic_splitter.get_split_indices(
             split_table,
-            selection_key=basic_splitter.selector.selection_key,
+            selection_key=basic_splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -172,7 +177,7 @@ class TestGoldSplitter:
 
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -205,7 +210,7 @@ class TestGoldSplitter:
         split_table = splitter.split_in_table(to_split=dataset)
         split_indices = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
         sklearn_train, sklearn_val = train_test_split(
@@ -218,7 +223,7 @@ class TestGoldSplitter:
         repeated_table = splitter.split_in_table(to_split=dataset)
         repeated_indices = splitter.get_split_indices(
             repeated_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
         assert repeated_indices == split_indices
@@ -288,7 +293,7 @@ class TestGoldSplitter:
         )
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -335,7 +340,7 @@ class TestGoldSplitter:
 
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -407,9 +412,7 @@ class TestGoldSplitter:
             vectorizer=vectorizer,
         )
 
-        with pytest.raises(
-            ValueError, match="label_key and label_value must be set together"
-        ):
+        with pytest.raises(ValueError, match="required column nonexistent"):
             splitter.split_in_table(
                 to_split=DummyDataset(
                     [
@@ -439,7 +442,7 @@ class TestGoldSplitter:
 
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -513,7 +516,7 @@ class TestGoldSplitter:
         )
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -677,7 +680,7 @@ class TestGoldSplitter:
         split_table = basic_splitter.split_in_table(to_split=dataset)
         splitted = basic_splitter.get_split_indices(
             split_table,
-            selection_key=basic_splitter.selector.selection_key,
+            selection_key=basic_splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -774,7 +777,7 @@ class TestGoldSplitter:
         )
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -815,7 +818,7 @@ class TestGoldSplitter:
         )
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -857,7 +860,7 @@ class TestGoldSplitter:
         )
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -888,7 +891,7 @@ class TestGoldSplitter:
         )
         splitted = basic_splitter.get_split_indices(
             split_table,
-            selection_key=basic_splitter.selector.selection_key,
+            selection_key=basic_splitter.selector.result_key,
             idx_key="idx",
         )
 
@@ -909,7 +912,7 @@ class TestGoldSplitter:
             )
 
     def test_with_vectorizer_but_wrong_selection_key(self, selector, vectorizer):
-        vectorizer.vectorized_key = "wrong_key"
+        vectorizer.result_key = "wrong_key"
         with pytest.raises(
             ValueError, match="does not match selector's vectorized_key"
         ):
@@ -922,7 +925,7 @@ class TestGoldSplitter:
             )
 
     def test_with_descriptor_but_wrong_selection_key(self, selector, descriptor):
-        descriptor.description_key = "wrong_key"
+        descriptor.result_key = "wrong_key"
         with pytest.raises(
             ValueError, match="does not match selector's vectorized_key"
         ):
@@ -937,7 +940,7 @@ class TestGoldSplitter:
     def test_with_descriptor_and_vectorizer_but_wrong_key(
         self, selector, descriptor, vectorizer
     ):
-        descriptor.description_key = "wrong_key"
+        descriptor.result_key = "wrong_key"
         with pytest.raises(ValueError, match="does not match vectorizer's data_key"):
             GoldSplitter(
                 sets=[GoldSet(name="train", size=0.5), GoldSet(name="val", size=0.5)],
@@ -997,8 +1000,8 @@ class TestGoldSplitter:
         cluster_table = pxt.get_table(clusterizer.table_path)
         assert cluster_table.count() > 0
         distinct_clusters = [
-            row[clusterizer.cluster_key]
-            for row in cluster_table.select(cluster_table[clusterizer.cluster_key])
+            row[clusterizer.result_key]
+            for row in cluster_table.select(cluster_table[clusterizer.result_key])
             .distinct()
             .collect()
         ]
@@ -1009,7 +1012,7 @@ class TestGoldSplitter:
         split_table = splitter.split_in_table(to_split=to_split)
         splitted = splitter.get_split_indices(
             split_table,
-            selection_key=splitter.selector.selection_key,
+            selection_key=splitter.selector.result_key,
             idx_key="idx",
         )
         assert set(splitted.keys()) == {"train", "val"}

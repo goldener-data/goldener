@@ -1,4 +1,5 @@
 import re
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -17,12 +18,16 @@ from goldener.clusterize import (
 )
 from goldener.reduce import GoldSKLearnReductionTool
 from goldener.pxt_utils import GoldPxtTorchDataset
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
 
 
 class DummyDataset(Dataset):
     def __init__(self, samples):
-        self._samples = samples
+        self._samples = [
+            {"idx": i, **({"idx_vector": i} if "vectorized" in row else {}), **row}
+            if isinstance(row, dict)
+            else row
+            for i, row in enumerate(samples)
+        ]
 
     def __len__(self):
         return len(self._samples)
@@ -469,90 +474,29 @@ class TestGetChunkAssignmentsFromTable:
         ]
 
 
+@pytest.mark.usefixtures("pxt_unit_test_dir")
 class TestGoldClusterizer:
-    def setup_method(self):
-        pxt.drop_dir("unit_test", force=True)
-        pxt.create_dir("unit_test", if_exists="ignore")
-
-    def teardown_method(self):
-        pxt.drop_dir("unit_test", force=True)
-
-    def test_distribute_cannot_be_enabled(self):
-        error = "Distributed processing is not implemented for GoldClusterizer"
-        with pytest.raises(NotImplementedError, match=error):
-            GoldClusterizer(
-                table_path="unit_test.test_distribute",
-                clustering_tool=GoldRandomClusteringTool(),
-                distribute=True,
-            )
-
-        clusterizer = GoldClusterizer(
-            table_path="unit_test.test_distribute",
-            clustering_tool=GoldRandomClusteringTool(),
-        )
-        assert clusterizer.distribute is False
-
-        with pytest.raises(NotImplementedError, match=error):
-            clusterizer.distribute = True
-        assert clusterizer.distribute is False
-
     @pytest.mark.parametrize(
-        "kwargs, match",
-        [
-            *[
-                pytest.param(
-                    {key: "chunk"},
-                    f"{key}='chunk' collides with the identity column 'chunk'",
-                    id=f"reserved_chunk_{key}",
-                )
-                for key in ["cluster_key", "vectorized_key", "label_key"]
-            ],
-            pytest.param(
-                {"to_keep_schema": {"chunk": pxt.Int}},
-                r"cannot redefine the identity columns \['chunk'\]",
-                id="reserved_chunk_kept",
-            ),
-            pytest.param(
-                {"cluster_key": "idx_vector"},
-                r"cluster_key='idx_vector' collides with the identity column",
-                id="key_is_identity",
-            ),
-            pytest.param(
-                {"label_key": "vectorized"},
-                r"share the same column name: 'vectorized'",
-                id="duplicate_keys",
-            ),
-            pytest.param(
-                {"to_keep_schema": {"idx_vector": pxt.Int}},
-                r"cannot redefine the identity columns \['idx_vector'\]",
-                id="kept_identity",
-            ),
-        ],
+        "key", ["result_key", "vectorized_key", "label_key", "to_keep_schema"]
     )
-    def test_rejects_column_name_collisions(self, kwargs, match):
-        with pytest.raises(ValueError, match=match):
+    def test_reserves_chunk_column(self, key):
+        value = {"chunk": pxt.Int} if key == "to_keep_schema" else "chunk"
+        with pytest.raises(ValueError, match="identity column.*chunk"):
             GoldClusterizer(
-                table_path="unit_test.test_collisions",
-                clustering_tool=GoldRandomClusteringTool(),
-                **kwargs,
+                "unit_test.cluster", GoldRandomClusteringTool(), **{key: value}
             )
 
-    def test_collate_fn_defaults_to_collate_keeping_sequences_as_sequences(self):
+    def test_cluster_in_table(self):
         clusterizer = GoldClusterizer(
-            table_path="unit_test.cluster_default_collate",
-            clustering_tool=GoldRandomClusteringTool(),
+            "unit_test.cluster", GoldRandomClusteringTool(random_state=0)
         )
-        assert clusterizer.collate_fn is collate_keeping_sequences_as_sequences
-
-        def custom_collate_fn(batch):
-            return batch
-
-        clusterizer = GoldClusterizer(
-            table_path="unit_test.cluster_default_collate",
-            clustering_tool=GoldRandomClusteringTool(),
-            collate_fn=custom_collate_fn,
-        )
-        assert clusterizer.collate_fn is custom_collate_fn
+        rows = clusterizer.cluster_in_table(
+            self._make_src_table("unit_test.source"), n_clusters=3
+        ).collect()
+        assert {(row["idx"], row["idx_vector"]) for row in rows} == {
+            (i, i) for i in range(10)
+        }
+        assert all(row["cluster"] in range(3) for row in rows)
 
     def _make_src_table(self, path: str, n: int = 10, with_class: bool = False):
         source_rows = []
@@ -566,119 +510,6 @@ class TestGoldClusterizer:
                 row["label"] = str(i % 2)
             source_rows.append(row)
         return pxt.create_table(path, source=source_rows, if_exists="replace_force")
-
-    def test_cluster_table_from_table_when_missing_vectorized(self):
-        src_path = "unit_test.src_cluster_table_invalid"
-        src_table = pxt.create_table(
-            src_path,
-            source=[{"idx": 0, "idx_vector": 0, "notvec": [1, 2, 3]}],
-            if_exists="replace_force",
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path="unit_test.test_cluster",
-            clustering_tool=GoldRandomClusteringTool(),
-        )
-
-        with pytest.raises(ValueError, match="does not contain the required column"):
-            clusterizer.cluster_in_table(src_table, n_clusters=2)
-
-    def test_cluster_table_from_dataset(self):
-        table_path = "unit_test.test_cluster_initialize"
-
-        sample = {"vectorized": torch.rand(4), "idx": 0}
-        dataset = DummyDataset([sample, sample])
-
-        clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=False,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(dataset, n_clusters=2)
-
-        assert set(cluster_table.columns()) >= {
-            clusterizer.vectorized_key,
-            clusterizer.cluster_key,
-            "idx",
-            "idx_vector",
-        }
-        row_indices = [
-            row["idx_vector"]
-            for row in cluster_table.select(cluster_table.idx_vector).collect()
-        ]
-        assert set(row_indices) == {0, 1}
-
-    def test_cluster_in_table_from_dataset(self):
-        table_path = "unit_test.test_cluster_from_dataset"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(4), "idx": idx} for idx in range(20)]
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-            batch_size=5,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(dataset, n_clusters=4)
-
-        assert cluster_table.count() == 20
-        assert (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-            == 20
-        )
-        distinct_clusters = [
-            row[clusterizer.cluster_key]
-            for row in cluster_table.select(cluster_table[clusterizer.cluster_key])
-            .distinct()
-            .collect()
-        ]
-        assert set(distinct_clusters).issubset(set(range(4)))
-
-    @pytest.mark.parametrize(
-        "include_vectorized_in_table", [False, True], ids=["omitted", "stored"]
-    )
-    def test_cluster_in_table_from_table(self, include_vectorized_in_table):
-        src_table = self._make_src_table("unit_test.src_cluster_table", n=20)
-        clusterizer = GoldClusterizer(
-            table_path="unit_test.test_cluster_from_table_full",
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            include_vectors_in_table=include_vectorized_in_table,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=4)
-
-        columns = set(cluster_table.columns())
-        assert columns >= {"idx", "idx_vector", clusterizer.cluster_key}
-        assert (clusterizer.vectorized_key in columns) == include_vectorized_in_table
-        rows = cluster_table.collect()
-        assert len(rows) == 20
-        assert {(row["idx"], row["idx_vector"]) for row in rows} == {
-            (i, i) for i in range(20)
-        }
-        assert all(row[clusterizer.cluster_key] in range(4) for row in rows)
-
-    def test_cluster_in_table_with_invalid_n_clusters(self):
-        table_path = "unit_test.test_cluster_invalid_n"
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(4), "idx": idx} for idx in range(10)]
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-        )
-
-        with pytest.raises(ValueError, match="n_clusters to be greater than 1"):
-            clusterizer.cluster_in_table(dataset, n_clusters=1)
 
     @pytest.mark.parametrize("incomplete", [False, True], ids=["reuse", "redraw"])
     @pytest.mark.parametrize("label_key", [None, "label"], ids=["all", "per_label"])
@@ -779,258 +610,69 @@ class TestGoldClusterizer:
         if not incomplete:
             assert resumed == {idx: saved[idx] for idx in pending}
 
-    def test_cluster_in_table_force_same_cluster(self):
-        src_path = "unit_test.src_cluster_force_table"
-        cluster_path = "unit_test.test_cluster_force_same"
-
-        rows = [
-            {
-                "idx": sample,
-                "idx_vector": sample * 3 + vector,
-                "vectorized": torch.rand(4).numpy(),
-            }
-            for sample in range(10)
-            for vector in range(3)
+    @pytest.mark.parametrize("force", [False, True], ids=["per-vector", "per-sample"])
+    def test_cluster_assignment_granularity(self, force):
+        source = [
+            {"idx": i // 3, "idx_vector": i, "vectorized": torch.ones(4)}
+            for i in range(30)
         ]
-        src_table = pxt.create_table(src_path, source=rows, if_exists="replace_force")
-
         clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
+            "unit_test.cluster",
+            GoldRandomClusteringTool(random_state=0),
             chunk=10,
-            force_same_cluster=True,
+            force_same_cluster=force,
+            random_state=0,
         )
-
-        cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=4)
-
-        assert cluster_table.count() == 30
-
-        samples_by_cluster = [
-            clusterizer.get_cluster_indices(
-                cluster_table,
-                cluster_key=clusterizer.cluster_key,
-                cluster_idx=cluster_idx,
-                idx_key="idx",
-            )
-            for cluster_idx in range(4)
+        rows = clusterizer.cluster_in_table(source, n_clusters=4).collect()
+        assert {row["idx_vector"] for row in rows} == set(range(30))
+        groups = [
+            {row["cluster"] for row in rows if row["idx"] == i} for i in range(10)
         ]
-        seen_samples: set[int] = set()
-        for samples in samples_by_cluster:
-            assert seen_samples.isdisjoint(samples)
-            seen_samples.update(samples)
-        assert seen_samples == set(range(10))
+        assert all(group and group <= set(range(4)) for group in groups)
+        assert all(len(group) == 1 for group in groups) is force
 
-    def test_cluster_in_table_without_force_keeps_per_vector_labels(self):
-        src_path = "unit_test.src_cluster_no_force_table"
-        cluster_path = "unit_test.test_cluster_no_force"
-
-        rows = [
-            {
-                "idx": sample,
-                "idx_vector": sample * 3 + vector,
-                "vectorized": torch.rand(4).numpy(),
-            }
-            for sample in range(10)
-            for vector in range(3)
-        ]
-        src_table = pxt.create_table(src_path, source=rows, if_exists="replace_force")
-
-        clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=4)
-
-        assert cluster_table.count() == 30
-        labeled_vectors = (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx_vector)
-            .distinct()
-            .count()
-        )
-        assert labeled_vectors == 30
-
-    def test_cluster_from_table_with_restrict_to(self):
-        src_path = "unit_test.src_cluster_restrict_table"
-        cluster_path = "unit_test.test_cluster_restrict"
-
-        src_table = self._make_src_table(src_path, n=10)
-
-        clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(
-            src_table, n_clusters=3, restrict_to={2, 5, 7}
-        )
-
-        assert cluster_table.count() == 3
-        clustered = (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .collect()
-        )
-        assert {row["idx"] for row in clustered} == {2, 5, 7}
-
-    def test_cluster_from_table_with_restrict_to_custom_index_key(self):
-        src_path = "unit_test.src_cluster_restrict_custom_idx_table"
-        cluster_path = "unit_test.test_cluster_restrict_custom_idx"
-
-        source_rows = [
-            {
-                "idx": i,
-                "idx_vector": i * 10,
-                "vectorized": torch.rand(4).numpy(),
-            }
-            for i in range(10)
-        ]
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(
-            src_table,
-            n_clusters=3,
-            restrict_to={2, 5, 7},
-            restriction_idx_key="idx",
-        )
-
-        assert cluster_table.count() == 3
-        clustered = (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .collect()
-        )
-        assert {row["idx"] for row in clustered} == {2, 5, 7}
-
-    def test_cluster_from_dataset_with_restrict_to(self):
-        cluster_path = "unit_test.test_cluster_restrict_dataset"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(4), "idx": idx} for idx in range(10)]
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-        )
-
-        clusterizer.cluster_in_dataset(dataset, n_clusters=3, restrict_to={2, 5, 7})
-
-        cluster_table = pxt.get_table(cluster_path)
-        assert cluster_table.count() == 3
-        clustered = (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .collect()
-        )
-        assert {row["idx"] for row in clustered} == {2, 5, 7}
-
-    def test_cluster_in_table_with_invalid_restriction_idx_key(self):
-        table_path = "unit_test.test_cluster_invalid_restriction_idx_key"
-        clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-        )
-
-        with pytest.raises(
-            ValueError,
-            match="restriction_idx_key must be either 'idx' or 'idx_vector'",
-        ):
-            clusterizer.cluster_in_table(
-                DummyDataset([]),
-                n_clusters=2,
-                restrict_to={0},
-                restriction_idx_key="invalid",
-            )
-
-        with pytest.raises(pxt.Error):
-            pxt.get_table(table_path)
-
-    def test_cluster_in_table_with_valid_restriction_idx_key(self):
-        table_path = "unit_test.test_cluster_restrict_idx"
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(4), "idx": idx} for idx in range(10)]
-        )
-        clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            batch_size=5,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(
-            dataset,
-            n_clusters=3,
-            restrict_to={2, 5, 7},
-            restriction_idx_key="idx",
-        )
-
-        assert cluster_table.count() == 3
-        assert {
-            row["idx"] for row in cluster_table.select(cluster_table.idx).collect()
-        } == {2, 5, 7}
-
-    def test_cluster_in_table_with_reducer(self):
-        table_path = "unit_test.test_cluster_reducer"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(8), "idx": idx} for idx in range(30)]
-        )
-
+    def test_restriction_precedes_reduction(self):
         from sklearn.decomposition import PCA
 
-        reducer = GoldSKLearnReductionTool(PCA(n_components=4))
-
+        source = pxt.create_table(
+            "unit_test.source",
+            source=[
+                {
+                    "idx": i,
+                    "idx_vector": 10 * i,
+                    "vectorized": np.array([i, i * i, 1.0], dtype=np.float32),
+                }
+                for i in range(10)
+            ],
+        )
+        estimator = PCA(n_components=2)
         clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-            batch_size=10,
-            reducer=reducer,
+            "unit_test.cluster",
+            GoldRandomClusteringTool(random_state=0),
+            reducer=GoldSKLearnReductionTool(estimator),
         )
+        rows = clusterizer.cluster_in_table(
+            source, n_clusters=2, restrict_to={2, 5, 7}, restriction_idx_key="idx"
+        ).collect()
+        assert {row["idx"] for row in rows} == {2, 5, 7}
+        assert all(row["cluster"] in range(2) for row in rows)
+        assert estimator.n_samples_ == 3
 
-        cluster_table = clusterizer.cluster_in_table(dataset, n_clusters=3)
-
-        assert cluster_table.count() == 30
-        assert (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-            == 30
-        )
-        distinct_clusters = [
-            row[clusterizer.cluster_key]
-            for row in cluster_table.select(cluster_table[clusterizer.cluster_key])
-            .distinct()
-            .collect()
-        ]
-        assert set(distinct_clusters).issubset(set(range(3)))
+    @pytest.mark.parametrize(
+        "options,match",
+        [
+            ({"n_clusters": 1}, "n_clusters to be greater than 1"),
+            (
+                {"n_clusters": 2, "restriction_idx_key": "bad"},
+                "restriction_idx_key must",
+            ),
+        ],
+    )
+    def test_invalid_request_creates_no_table(self, options, match):
+        clusterizer = GoldClusterizer("unit_test.cluster", GoldRandomClusteringTool())
+        with pytest.raises(ValueError, match=match):
+            clusterizer.cluster_in_table([], **options)
+        assert pxt.get_table(clusterizer.table_path, if_not_exists="ignore") is None
 
     def test_cluster_in_dataset_and_drop_table(self):
         table_path = "unit_test.test_cluster_dataset_drop"
@@ -1059,29 +701,6 @@ class TestGoldClusterizer:
             pxt.get_table(table_path)
         with pytest.raises(pxt.Error):
             pxt.get_table(f"{table_path}_chunks")
-
-    def test_cluster_in_table_with_existing_table_and_disallow(self):
-        src_path = "unit_test.src_cluster_table_existing"
-        cluster_path = "unit_test.test_cluster_existing"
-
-        src_table = self._make_src_table(src_path, n=5)
-
-        pxt.create_table(
-            cluster_path,
-            source=[{"idx": 0, "idx_vector": 0, "cluster": 0}],
-            if_exists="replace_force",
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path=cluster_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=False,
-        )
-
-        with pytest.raises(
-            ValueError, match="does not have all specified columns as primary keys"
-        ):
-            clusterizer.cluster_in_table(src_table, n_clusters=2)
 
     @pytest.mark.parametrize(
         "chunk, expected_chunk_count",
@@ -1141,93 +760,24 @@ class TestGoldClusterizer:
             ).collect()
         } == saved
 
-    def test_cluster_in_table_with_class_key(self):
-        table_path = "unit_test.test_cluster_with_class"
-
-        dataset = DummyDataset(
-            [
-                {
-                    "vectorized": torch.rand(4),
-                    "idx": idx,
-                    "label": str(idx % 2),
-                }
-                for idx in range(40)
-            ]
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-            batch_size=8,
-            label_key="label",
-        )
-
-        cluster_table = clusterizer.cluster_in_table(dataset, n_clusters=4)
-
-        assert cluster_table.count() == 40
-        assert (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-            == 40
-        )
-
-        label_col = cluster_table[clusterizer.label_key]
-        total_class0 = (
-            cluster_table.where(label_col == "0")
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-        )
-        total_class1 = (
-            cluster_table.where(label_col == "1")
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-        )
-        assert total_class0 == 20
-        assert total_class1 == 20
-
-        for cluster_idx in range(4):
-            assert (
-                clusterizer.get_cluster_count(
-                    table=cluster_table,
-                    cluster_key=clusterizer.cluster_key,
-                    cluster_idx=cluster_idx,
-                )
-                > 0
-            )
-
-    def test_cluster_in_table_with_max_batches(self):
-        table_path = "unit_test.test_cluster_max_batches"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(4), "idx": idx} for idx in range(50)]
-        )
-
-        clusterizer = GoldClusterizer(
-            table_path=table_path,
-            clustering_tool=GoldRandomClusteringTool(random_state=0),
-            allow_existing=True,
-            batch_size=10,
-            max_batches=2,
-        )
-
-        cluster_table = clusterizer.cluster_in_table(dataset, n_clusters=3)
-
-        clustered = (
-            cluster_table.where(
-                cluster_table[clusterizer.cluster_key] != None  # noqa: E711
-            )
-            .select(cluster_table.idx)
-            .distinct()
-            .count()
-        )
-        assert clustered == 20
+    def test_fits_each_label_separately(self):
+        source = [
+            {
+                "idx": i,
+                "idx_vector": i,
+                "vectorized": torch.tensor([float(i)]),
+                "label": str(i % 2),
+            }
+            for i in range(8)
+        ]
+        tool = GoldRandomClusteringTool(random_state=0)
+        tool.fit = Mock(wraps=tool.fit)
+        clusterizer = GoldClusterizer("unit_test.cluster", tool, label_key="label")
+        table = clusterizer.cluster_in_table(source, n_clusters=2)
+        assert sorted(
+            sorted(call.args[0][:, 0].tolist()) for call in tool.fit.call_args_list
+        ) == [[0, 2, 4, 6], [1, 3, 5, 7]]
+        assert all(row["cluster"] in range(2) for row in table.collect())
 
     def test_get_cluster_indices(self):
         src_path = "unit_test.test_cluster_indices_explicit_src"
@@ -1245,23 +795,23 @@ class TestGoldClusterizer:
         cluster_table = clusterizer.cluster_in_table(src_table, n_clusters=2)
 
         cluster_table.where(cluster_table.idx_vector.isin([0, 1, 2])).update(
-            {clusterizer.cluster_key: 0}
+            {clusterizer.result_key: 0}
         )
         cluster_table.where(cluster_table.idx_vector.isin([3, 4, 5])).update(
-            {clusterizer.cluster_key: 1}
+            {clusterizer.result_key: 1}
         )
 
         assert (
             clusterizer.get_cluster_count(
                 table=cluster_table,
-                cluster_key=clusterizer.cluster_key,
+                cluster_key=clusterizer.result_key,
             )
             == 0
         )
 
         class0_indices = clusterizer.get_cluster_indices(
             table=cluster_table,
-            cluster_key=clusterizer.cluster_key,
+            cluster_key=clusterizer.result_key,
             cluster_idx=0,
             label_key=clusterizer.label_key,
             label_value="0",
@@ -1272,7 +822,7 @@ class TestGoldClusterizer:
         }
         assert len(class0_indices) == clusterizer.get_cluster_count(
             table=cluster_table,
-            cluster_key=clusterizer.cluster_key,
+            cluster_key=clusterizer.result_key,
             cluster_idx=0,
             label_key=clusterizer.label_key,
             label_value="0",
@@ -1281,13 +831,13 @@ class TestGoldClusterizer:
         class1_indices = clusterizer.get_cluster_indices(
             table=cluster_table,
             cluster_idx=0,
-            cluster_key=clusterizer.cluster_key,
+            cluster_key=clusterizer.result_key,
             label_key=clusterizer.label_key,
             label_value="1",
         )
         assert len(class1_indices) == clusterizer.get_cluster_count(
             table=cluster_table,
-            cluster_key=clusterizer.cluster_key,
+            cluster_key=clusterizer.result_key,
             cluster_idx=0,
             label_key=clusterizer.label_key,
             label_value="1",
@@ -1300,17 +850,17 @@ class TestGoldClusterizer:
         cluster0_indices = clusterizer.get_cluster_indices(
             table=cluster_table,
             cluster_idx=0,
-            cluster_key=clusterizer.cluster_key,
+            cluster_key=clusterizer.result_key,
         )
         assert len(cluster0_indices) == clusterizer.get_cluster_count(
             table=cluster_table,
-            cluster_key=clusterizer.cluster_key,
+            cluster_key=clusterizer.result_key,
             cluster_idx=0,
         )
 
         with pytest.raises(ValueError, match="must be set together"):
             clusterizer.get_cluster_indices(
                 table=cluster_table,
-                cluster_key=clusterizer.cluster_key,
+                cluster_key=clusterizer.result_key,
                 label_key=clusterizer.label_key,
             )

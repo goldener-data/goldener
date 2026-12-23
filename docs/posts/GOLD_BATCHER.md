@@ -43,7 +43,7 @@ descriptor = GoldDescriptor(
 clusterizer = GoldClusterizer(
     table_path=f"batch_clusters_{uuid4().hex}",
     clustering_tool=GoldSKLearnClusteringTool(KMeans(random_state=0)),
-    vectorized_key=descriptor.description_key,
+    vectorized_key=descriptor.result_key,
 )
 batch_sampler = GoldClusterizedBatchSampler(
     dataset=training_data,
@@ -86,6 +86,6 @@ Choose based on how much repetition you can tolerate and whether an epoch needs 
 
 ## Keep the clusters aligned with the training data
 
-Use a `GoldDescriptor` with a built-in vectorization tool, as above, or pass a separate `GoldVectorizer` to the sampler. Match the clusterizer's `vectorized_key` to the stage that produces the vectors. One vector per item and a single fit over the training population give each item one batch pool. The sampler yields positions in the dataset passed to the loader. For a PyTorch `Subset`, omit `idx` from the input samples so the descriptor assigns local positions, including a separate position for each repeated entry. [How to inspect an embedding partition](GOLD_CLUSTERIZER.md)
+Use a `GoldDescriptor` with a built-in vectorization tool, as above, or pass a separate `GoldVectorizer` to the sampler. Match the clusterizer's `vectorized_key` to the stage that produces the vectors. One vector per item and a single fit over the training population give each item one batch pool. The sampler yields positions in the dataset passed to the loader. For a PyTorch `Subset`, preserve sample order and omit `idx` from the dictionary returned by the descriptor’s `collate_fn` so the sampler supplies local positions, including a separate position for each repeated entry. [How to inspect an embedding partition](GOLD_CLUSTERIZER.md)
 
 Cluster balancing changes which examples meet in an optimizer update and, with `RESTART`, how often the smaller pools contribute. Embedding-density weights let you adjust a sample's draw frequency or loss contribution based on its local rarity. Compare the policies on the evaluation slices that matter to the model. [Weighting training samples by embedding density](GOLD_DENSITY_WEIGHING.md) · [Zhao and Zhang on stratified minibatch sampling](https://arxiv.org/abs/1405.3080)

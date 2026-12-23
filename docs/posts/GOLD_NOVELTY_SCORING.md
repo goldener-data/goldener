@@ -29,14 +29,14 @@ for label, vectors in trusted.items():
     tools[label].fit(vectors)
 
 new_batch = [
-    {"idx": 11, "vectorized": torch.tensor([0.95, 0.10]), "label": "cat"},
-    {"idx": 12, "vectorized": torch.tensor([0.10, 0.95]), "label": "cat"},
-    {"idx": 13, "vectorized": torch.tensor([0.15, 1.00]), "label": "dog"},
-    {"idx": 14, "vectorized": torch.tensor([1.00, 0.05]), "label": "dog"},
-    {"idx": 15, "vectorized": torch.tensor([0.05, 0.90]), "label": "dog"},
-    {"idx": 16, "vectorized": torch.tensor([0.45, -0.90]), "label": "cat"},
-    {"idx": 17, "vectorized": torch.tensor([0.90, 0.15]), "label": "cat"},
-    {"idx": 18, "vectorized": torch.tensor([0.20, 1.00]), "label": "dog"},
+    {"idx": 11, "idx_vector": 11, "vectorized": torch.tensor([0.95, 0.10]), "label": "cat"},
+    {"idx": 12, "idx_vector": 12, "vectorized": torch.tensor([0.10, 0.95]), "label": "cat"},
+    {"idx": 13, "idx_vector": 13, "vectorized": torch.tensor([0.15, 1.00]), "label": "dog"},
+    {"idx": 14, "idx_vector": 14, "vectorized": torch.tensor([1.00, 0.05]), "label": "dog"},
+    {"idx": 15, "idx_vector": 15, "vectorized": torch.tensor([0.05, 0.90]), "label": "dog"},
+    {"idx": 16, "idx_vector": 16, "vectorized": torch.tensor([0.45, -0.90]), "label": "cat"},
+    {"idx": 17, "idx_vector": 17, "vectorized": torch.tensor([0.90, 0.15]), "label": "cat"},
+    {"idx": 18, "idx_vector": 18, "vectorized": torch.tensor([0.20, 1.00]), "label": "dog"},
 ]
 scorer = GoldNoveltyScorer(
     table_path=f"label_check_{uuid4().hex}",
@@ -95,7 +95,7 @@ vectors = torch.cat([photos("cat", 500)[0], photos("dog", 500)[0]])
 labels = ["cat"] * 500 + ["dog"] * 500
 swapped = set(torch.randperm(1000, generator=generator)[:100].tolist())
 delivery = [
-    {"idx": idx, "vectorized": vector, "label": label}
+    {"idx": idx, "idx_vector": idx, "vectorized": vector, "label": label}
     for idx, (vector, label) in enumerate(zip(vectors, labels))
 ]
 for idx in swapped:
@@ -203,8 +203,8 @@ everything_seen = GoldNearestNeighborNoveltyScoringTool()
 everything_seen.fit(torch.cat(list(trusted.values())))
 
 production = [
-    {"idx": 21, "vectorized": torch.tensor([0.95, 0.15])},
-    {"idx": 22, "vectorized": torch.tensor([-1.00, 0.20])},
+    {"idx": 21, "idx_vector": 21, "vectorized": torch.tensor([0.95, 0.15])},
+    {"idx": 22, "idx_vector": 22, "vectorized": torch.tensor([-1.00, 0.20])},
 ]
 triage = GoldNoveltyScorer(
     table_path=f"triage_{uuid4().hex}", scorer=everything_seen, batch_size=256
@@ -233,7 +233,7 @@ triage = GoldNoveltyScorer(
     table_path=f"cat_dog_triage_{uuid4().hex}", scorer=everything_seen, batch_size=256
 )
 table = triage.score_in_table(
-    [{"idx": idx, "vectorized": vector} for idx, vector in enumerate(batch)]
+    [{"idx": idx, "idx_vector": idx, "vectorized": vector} for idx, vector in enumerate(batch)]
 )
 top = GoldNoveltyScorer.get_novelty_scores_per_idx(table, idx_key="idx", k=50)
 
@@ -257,7 +257,7 @@ When nothing in the batch is truly new, the top of the queue fills with unusual 
 The table is your review record: calling the scorer again reuses completed scores, and an interrupted run resumes where it stopped. Three rules keep that record consistent:
 
 - Refit the tools on the same reference before resuming, because they live in memory only.
-- Give each delivery and each version of the reference its own stable `table_path`, such as `novelty_delivery_042_ref_v3`, and reuse that name to resume. Stored scores are never recomputed, and rows whose `idx_vector` is already in the table are skipped silently. Vector IDs restart at 0 by default, so a second delivery written to the same table would be skipped wherever its IDs repeat. The examples add a uuid suffix only so that you can run them repeatedly.
+- Give each delivery and each version of the reference its own stable `table_path`, such as `novelty_delivery_042_ref_v3`, and reuse that name to resume. Stored scores are never recomputed, and rows whose `idx_vector` is already in the table are skipped silently. A second delivery written to the same table would be skipped wherever its vector IDs repeat. The examples add a uuid suffix only so that you can run them repeatedly.
 - Set `batch_size`. The default scores one vector at a time: in our test, 1,000 vectors took 48 s with the default and 1 s with `batch_size=256`.
 
 ## Try it on your next delivery

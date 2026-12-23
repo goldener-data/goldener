@@ -240,7 +240,10 @@ def get_array_column_shapes_from_table(table: Table) -> dict[str, tuple[int, ...
     for col_name in table.columns():
         col_expr = get_expr_from_column_name(table, col_name)
         col_expr_dict = col_expr.col_type.as_dict()
-        if col_expr_dict["_classname"] == "ArrayType":
+        if (
+            col_expr_dict["_classname"] == "ArrayType"
+            and col_expr_dict["shape"] is not None
+        ):
             shapes[col_name] = tuple(col_expr_dict["shape"])
 
     return shapes
@@ -404,7 +407,7 @@ def count_computed_elements(table: Table, col_expr: Expr, idx_col: Expr) -> int:
 
 def get_valid_table(
     table: Table | str,
-    minimal_schema: dict[str, type | None],
+    minimal_schema: dict[str, type],
     primary_key: str | None = None,
 ) -> Table:
     """Get a valid PixelTable view for a given table.

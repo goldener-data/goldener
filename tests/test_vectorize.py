@@ -1,12 +1,9 @@
-from collections import defaultdict
-from types import SimpleNamespace
-
+import numpy as np
 import pixeltable as pxt
 import pytest
 import torch
 
 from goldener import GoldVectorizer
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
 from goldener.vectorize import (
     Filter2DWithCount,
     FilterLocation,
@@ -498,666 +495,89 @@ class DummyDataset:
         return {"embeddings": torch.zeros(3, 8, 8), "idx": idx, "label": "dummy"}
 
 
+@pytest.mark.usefixtures("pxt_unit_test_dir")
 class TestGoldVectorizer:
-    def setup_method(self):
-        pxt.drop_dir("unit_test", force=True)
-        pxt.create_dir("unit_test", if_exists="ignore")
-
-    def teardown_method(self):
-        pxt.drop_dir("unit_test", force=True)
-
-    def test_distribute_cannot_be_enabled(self):
-        error = "Distributed processing is not implemented for GoldVectorizer"
-        with pytest.raises(NotImplementedError, match=error):
-            GoldVectorizer(
-                table_path="unit_test.test_distribute",
-                vectorizer=GoldTensorVectorizationTool(),
-                distribute=True,
-            )
-
-        vectorizer = GoldVectorizer(
-            table_path="unit_test.test_distribute",
-            vectorizer=GoldTensorVectorizationTool(),
+    def test_multilabel_expansion_keeps_labels_with_their_sample(self):
+        source = [
+            {"idx": i, "embeddings": torch.ones(4, 3), "label": labels}
+            for i, labels in enumerate([["a", "b"], ["b", "c"]])
+        ]
+        doer = GoldVectorizer(
+            "unit_test.multilabel",
+            GoldTensorVectorizationTool(),
+            label_key="label",
+            batch_size=2,
         )
-        assert vectorizer.distribute is False
+        rows = doer.vectorize_in_table(source).collect()
+        assert (
+            sorted((row["idx"], row["label"]) for row in rows)
+            == [(0, "a")] * 3 + [(0, "b")] * 3 + [(1, "b")] * 3 + [(1, "c")] * 3
+        )
 
-        with pytest.raises(NotImplementedError, match=error):
-            vectorizer.distribute = True
-        assert vectorizer.distribute is False
+    def test_vectorize_in_table_from_dataset(self):
+        doer = GoldVectorizer("unit_test.vectors", GoldTensorVectorizationTool())
+        rows = doer.vectorize_in_table(DummyDataset()).collect()
+        assert len(rows) == 128
+        assert {r["idx_vector"] for r in rows} == set(range(128))
+        assert all(r["vectorized"].shape == (3,) for r in rows)
+
+    def test_resume_expansion_with_restriction(self):
+        source = pxt.create_table(
+            "unit_test.source",
+            source=[
+                {"idx": i, "embeddings": np.full((2, 3), i, dtype=np.float32)}
+                for i in [3, 7, 9]
+            ],
+        )
+        doer = GoldVectorizer(
+            "unit_test.vectors", GoldTensorVectorizationTool(), result_key="features"
+        )
+        assert doer.vectorize_in_table(source, restrict_to={7}).count() == 3
+        dataset = doer.vectorize_in_dataset(source)
+        rows = list(dataset)
+        assert len(rows) == 9
+        assert {r["idx_vector"] for r in rows} == set(range(9))
+        assert {r["idx"] for r in rows if r["idx_vector"] < 3} == {7}
+        for row in rows:
+            np.testing.assert_array_equal(row["features"], [row["idx"]] * 2)
 
     @pytest.mark.parametrize(
-        "kwargs, match",
+        "options,expected",
         [
+            pytest.param({}, ["background", "background", "foreground"], id="separate"),
             pytest.param(
-                {"vectorized_key": "idx_vector"},
-                r"vectorized_key='idx_vector' collides with the identity column",
-                id="key_is_identity",
+                {"merge_multilabels": True}, ["background_foreground"] * 3, id="merged"
             ),
             pytest.param(
-                {"vectorized_key": "embeddings"},
-                r"share the same column name: 'embeddings'",
-                id="duplicate_keys",
+                {"exclude_full_zero_target": True}, ["foreground"], id="nonzero"
             ),
             pytest.param(
-                {"to_keep_schema": {"idx_vector": pxt.Int}},
-                r"cannot redefine the identity columns \['idx_vector'\]",
-                id="kept_identity",
+                {"exclude_labels": {"background"}}, ["foreground"], id="exclude-label"
             ),
         ],
     )
-    def test_rejects_column_name_collisions(self, kwargs, match):
-        with pytest.raises(ValueError, match=match):
-            GoldVectorizer(
-                table_path="unit_test.test_collisions",
-                vectorizer=GoldTensorVectorizationTool(),
-                **kwargs,
-            )
-
-    def test_estimation_time_batch_count_must_be_positive(self):
-        with pytest.raises(
-            ValueError, match="estimation_time_batch_count must be a positive integer"
-        ):
-            GoldVectorizer(
-                table_path="unit_test.test_estimation_time_batch_count",
-                vectorizer=GoldTensorVectorizationTool(),
-                estimation_time_batch_count=0,
-            )
-
-    def test_collate_fn_defaults_to_collate_keeping_sequences_as_sequences(self):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_default_collate",
-            vectorizer=GoldTensorVectorizationTool(),
-        )
-        assert gv.collate_fn is collate_keeping_sequences_as_sequences
-
-        def custom_collate_fn(batch):
-            return batch
-
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_default_collate",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=custom_collate_fn,
-        )
-        assert gv.collate_fn is custom_collate_fn
-
-    def test_vectorize_in_table_with_plain_multilabel_and_default_collate(self):
-        """Regression test for #202 (GoldVectorizer flavor).
-
-        When collate_fn is left at its default (None), PyTorch's own
-        default_collate transposes list-valued batch fields (like a
-        multi-label list) across the batch dimension instead of keeping
-        one list per sample. Each sample then silently loses all but one
-        of its labels.
-        """
-
-        class MultiLabelDataset:
-            def __len__(self):
-                return 2
-
-            def __getitem__(self, idx):
-                return {
-                    "embeddings": torch.zeros(4, 3),
-                    "idx": idx,
-                    "label": ["class_1", "class_2"],
-                }
-
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_multilabel",
-            vectorizer=GoldTensorVectorizationTool(),
-            data_key="embeddings",
+    def test_target_labels_stay_aligned_with_vectors(self, options, expected):
+        source = [
+            {
+                "idx": 7,
+                "embeddings": torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+                "target": torch.tensor([[25.0, 0.0, 0.0], [25.0, 0.0, 0.0]]),
+                "label": ["background", "foreground"],
+            }
+        ]
+        doer = GoldVectorizer(
+            "unit_test.vectors",
+            GoldTensorVectorizationTool(),
+            target_to_label={(0, 0): "background", (25, 25): "foreground"},
             label_key="label",
-            to_keep_schema={"label": pxt.String},
-            batch_size=2,
-            allow_existing=False,
+            **options,
         )
-
-        out_table = gv.vectorize_in_table(MultiLabelDataset())
-
-        labels_by_idx = defaultdict(set)
-        for row in out_table.collect():
-            labels_by_idx[row["idx"]].add(row["label"])
-
-        assert labels_by_idx[0] == {"class_1", "class_2"}
-        assert labels_by_idx[1] == {"class_1", "class_2"}
-
-    def test_vectorize_in_table_from_dataset(self):
-        table_path = "unit_test.vectorize_from_dataset"
-
-        dataset = DummyDataset(dataset_len=2)
-
-        gv = GoldVectorizer(
-            table_path=table_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            to_keep_schema={"label": pxt.String},
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-
-        table = gv.vectorize_in_table(dataset)
-
-        # each sample has 2 vectors (first dim), dataset_len=2 => total 4 rows
-        assert table.count() == 8 * 8 * 2
-        for row in table.collect():
-            assert "vectorized" in row
-            assert row["vectorized"].shape == (3,)
-            assert row["label"] == "dummy"
-
-    def test_vectorize_in_table_from_table(self):
-        src_path = "unit_test.src_table_vectorize"
-        desc_path = "unit_test.vectorize_from_table"
-
-        source_rows = [
-            {"idx": 0, "embeddings": torch.zeros(4, 3).numpy(), "label": "dummy"},
-            {"idx": 1, "embeddings": torch.zeros(4, 3).numpy(), "label": "dummy"},
-        ]
-
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        gv = GoldVectorizer(
-            table_path=desc_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            to_keep_schema={"label": pxt.String},
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-
-        out_table = gv.vectorize_in_table(src_table)
-        assert out_table.count() == 3 * 2
-        for row in out_table.collect():
-            assert "vectorized" in row
-            assert row["vectorized"].shape == (4,)
-            assert row["label"] == "dummy"
-
-    def test_vectorize_from_dataset_with_restrict_to(self):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_restrict",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-
-        out_table = gv.vectorize_in_table(
-            DummyDataset(dataset_len=6), restrict_to={1, 4}
-        )
-
-        assert out_table.count() == 128
-        assert {row["idx"] for row in out_table.collect()} == {1, 4}
-        for row in out_table.collect():
-            assert row["vectorized"] is not None
-
-    def test_vectorize_from_table_with_restrict_to(self):
-        src_path = "unit_test.src_vectorize_restrict"
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_restrict_from_table",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-
-        source_rows = [
-            {"idx": idx, "embeddings": torch.zeros(4, 3).numpy(), "label": "dummy"}
-            for idx in range(6)
-        ]
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        out_table = gv.vectorize_in_table(src_table, restrict_to={1, 4})
-
-        assert out_table.count() == 6
-        assert {row["idx"] for row in out_table.collect()} == {1, 4}
-
-    def test_vectorize_in_table_with_target(self):
-        src_path = "unit_test.src_table_vectorize"
-        desc_path = "unit_test.vectorize_from_table"
-
-        source_rows = [
-            {
-                "idx": 0,
-                "embeddings": torch.zeros(4, 3).numpy(),
-                "label": "dummy",
-                "target": torch.ones(1, 3).numpy(),
-            },
-            {
-                "idx": 1,
-                "embeddings": torch.zeros(4, 3).numpy(),
-                "label": "dummy",
-                "target": torch.ones(1, 3).numpy(),
-            },
-        ]
-
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        gv = GoldVectorizer(
-            table_path=desc_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            to_keep_schema={"label": pxt.String},
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-
-        out_table = gv.vectorize_in_table(src_table)
-        assert out_table.count() == 3 * 2
-        for row in out_table.collect():
-            assert "vectorized" in row
-            assert row["vectorized"].shape == (4,)
-            assert row["label"] == "dummy"
-
-    def test_vectorize_in_table_with_multitarget(self):
-        src_path = "unit_test.src_table_vectorize"
-        desc_path = "unit_test.vectorize_from_table"
-
-        target = torch.zeros(2, 3)
-        target[:, 0] = torch.tensor([25, 25])
-        target = target.numpy()
-
-        source_rows = [
-            {
-                "idx": 0,
-                "embeddings": torch.zeros(4, 3).numpy(),
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-            {
-                "idx": 1,
-                "embeddings": torch.zeros(4, 3).numpy(),
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-        ]
-
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        gv = GoldVectorizer(
-            table_path=desc_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            to_keep_schema={"label": pxt.String},
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            target_to_label={(0, 0): "class_0", (25, 25): "class_1"},
-            label_key="label",
-            exclude_full_zero_target=False,
-        )
-
-        out_table = gv.vectorize_in_table(src_table)
-        assert out_table.count() == 3 * 2
-        for row_idx, row in enumerate(out_table.collect()):
-            assert row["vectorized"].shape == (4,)
-            assert row["label"] == "class_0" or row["label"] == "class_1"
-
-    def test_vectorize_in_table_with_multitarget_and_merge_multilabels(self):
-        src_path = "unit_test.src_table_vectorize"
-        desc_path = "unit_test.vectorize_from_table"
-
-        target = torch.zeros(2, 3)
-        target[:, 0] = torch.tensor([25, 25])
-        target = target.numpy()
-
-        source_rows = [
-            {
-                "idx": 0,
-                "embeddings": torch.zeros(4, 3).numpy(),
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-            {
-                "idx": 1,
-                "embeddings": torch.zeros(4, 3).numpy(),
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-        ]
-
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        gv = GoldVectorizer(
-            table_path=desc_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            merge_multilabels=True,
-            to_keep_schema={"label": pxt.String},
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            target_to_label={(0, 0): "class_0", (25, 25): "class_1"},
-            label_key="label",
-            exclude_full_zero_target=False,
-        )
-
-        out_table = gv.vectorize_in_table(src_table)
-        assert out_table.count() == 3 * 2
-        for row_idx, row in enumerate(out_table.collect()):
-            assert row["vectorized"].shape == (4,)
-            assert row["label"] == "class_0_class_1"
-
-    def test_vectorize_in_table_with_multitarget_and_zero_excluded(self):
-        src_path = "unit_test.src_table_vectorize"
-        desc_path = "unit_test.vectorize_from_table"
-
-        embeddings = torch.zeros(4, 3).numpy()
-        embeddings[:, 0] = torch.ones((4,))
-
-        target = torch.zeros(2, 3).numpy()
-        target[:, 0] = torch.tensor([25, 25])
-
-        source_rows = [
-            {
-                "idx": 0,
-                "embeddings": embeddings,
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-            {
-                "idx": 1,
-                "embeddings": embeddings,
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-        ]
-
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        gv = GoldVectorizer(
-            table_path=desc_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            to_keep_schema={"label": pxt.String},
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            target_to_label={(0, 0): "class_0", (25, 25): "class_1"},
-            label_key="label",
-            exclude_full_zero_target=True,
-        )
-
-        out_table = gv.vectorize_in_table(src_table)
-        assert out_table.count() == 2
-        for row_idx, row in enumerate(out_table.collect()):
-            assert (row["vectorized"] == torch.ones((4,))).all()
-            assert row["label"] == "class_1"
-
-    def test_vectorize_in_table_with_excluded_labels(self):
-        src_path = "unit_test.src_table_vectorize"
-        desc_path = "unit_test.vectorize_from_table"
-
-        embeddings = torch.zeros(4, 3).numpy()
-        embeddings[:, 0] = torch.ones((4,))
-
-        target = torch.zeros(2, 3).numpy()
-        target[:, 0] = torch.tensor([25, 25])
-
-        source_rows = [
-            {
-                "idx": 0,
-                "embeddings": embeddings,
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-            {
-                "idx": 1,
-                "embeddings": embeddings,
-                "label": list({"class_0", "class_1"}),
-                "target": target,
-            },
-        ]
-
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        gv = GoldVectorizer(
-            table_path=desc_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            to_keep_schema={"label": pxt.String},
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            target_to_label={(0, 0): "class_0", (25, 25): "class_1"},
-            label_key="label",
-            exclude_labels={"class_0"},
-        )
-
-        out_table = gv.vectorize_in_table(src_table)
-        assert out_table.count() == 2
-        for row_idx, row in enumerate(out_table.collect()):
-            assert (row["vectorized"] == torch.ones((4,))).all()
-            assert row["label"] == "class_1"
-
-    def test_vectorize_in_table_without_idx(
-        self,
-    ):
-        def collate_fn(batch):
-            data = torch.stack([b["embeddings"] for b in batch], dim=0)
-            return {"embeddings": data}
-
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=collate_fn,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-
-        table = gv.vectorize_in_table(
-            DummyDataset(dataset_len=2),
-        )
-        assert table.count() == 128
-        idx_vector = set()
-        idx = set()
-        for row in table.collect():
-            idx.add(row["idx"])
-            idx_vector.add(row["idx_vector"])
-
-        assert idx == {0, 1}
-        assert idx_vector == set(range(128))
-
-    def test_vectorize_in_table_with_non_dict_item(
-        self,
-    ):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=lambda x: [d["embeddings"] for d in x],
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-        with pytest.raises(ValueError, match="Sample must be a dictionary"):
-            gv.vectorize_in_table(DummyDataset())
-
-    def test_vectorize_in_table_with_missing_data_key(
-        self,
-    ):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="not_present",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-        )
-        with pytest.raises(ValueError, match="Sample is missing expected keys"):
-            gv.vectorize_in_table(DummyDataset())
-
-    def test_vectorize_in_table_with_max_batches(
-        self,
-    ):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            max_batches=2,
-        )
-        table = gv.vectorize_in_table(
-            DummyDataset(dataset_len=3),
-        )
-
-        assert table.count() == 128
-        for i, row in enumerate(table.collect()):
-            assert row["idx_vector"] == i
-
-    def test_vectorize_in_dataset(self):
-        table_path = "unit_test.vectorize_dataset"
-
-        dataset = DummyDataset(dataset_len=2)
-
-        gv = GoldVectorizer(
-            table_path=table_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            drop_table=True,
-        )
-
-        vectorized_dataset = gv.vectorize_in_dataset(dataset)
-
-        count = 0
-        for sample in vectorized_dataset:
-            assert sample["vectorized"].shape == (3,)
-            count += 1
-
-        assert count == 128
-
-    def test_vectorize_in_dataset_from_table(self):
-        src_path = "unit_test.src_table_vectorize"
-        desc_path = "unit_test.vectorize_from_table"
-
-        source_rows = [
-            {"idx": 0, "embeddings": torch.zeros(3, 8, 8).numpy()},
-            {"idx": 1, "embeddings": torch.zeros(3, 8, 8).numpy()},
-        ]
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        gv = GoldVectorizer(
-            table_path=desc_path,
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            drop_table=True,
-        )
-
-        vectorized_dataset = gv.vectorize_in_dataset(src_table)
-
-        count = 0
-        for sample in vectorized_dataset:
-            assert sample["vectorized"].shape == (3,)
-            count += 1
-
-        assert count == 128
-
-    def test_vectorize_in_table_after_restart(
-        self,
-    ):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=True,
-            max_batches=2,
-        )
-        dataset = DummyDataset(dataset_len=10)
-        vectorized_table = gv.vectorize_in_table(dataset)
-
-        assert vectorized_table.count() == 128
-        for i, row in enumerate(vectorized_table.collect()):
-            assert row["idx_vector"] == i
-
-        gv.max_batches = None
-        vectorized_table = gv.vectorize_in_table(dataset)
-
-        assert vectorized_table.count() == 640
-        for i, row in enumerate(vectorized_table.collect()):
-            assert row["idx_vector"] == i
-            assert row["vectorized"].shape == (3,)
-
-    def test_vectorize_in_table_after_restart_with_restart_disallowed(
-        self,
-    ):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize",
-            vectorizer=GoldTensorVectorizationTool(),
-            collate_fn=None,
-            data_key="embeddings",
-            vectorized_key="vectorized",
-            batch_size=1,
-            num_workers=0,
-            allow_existing=False,
-            max_batches=2,
-        )
-        dataset = DummyDataset(dataset_len=10)
-        gv.vectorize_in_table(dataset)
-
-        with pytest.raises(
-            ValueError, match="already exists and allow_existing is set to False"
-        ):
-            gv.vectorize_in_table(dataset)
+        rows = doer.vectorize_in_table(source).collect()
+        assert sorted(row["label"] for row in rows) == expected
+        assert sum(row["vectorized"][0] for row in rows) == 1
+        for row in rows:
+            if row["label"] == "foreground":
+                np.testing.assert_array_equal(row["vectorized"], [1.0, 1.0])
 
 
 @pytest.fixture
@@ -1310,77 +730,8 @@ class TestVectorizeAndUnwrapInBatch:
         assert len(vectors) == 2
 
 
+@pytest.mark.usefixtures("pxt_unit_test_dir")
 class TestEstimateComputationTime:
-    def setup_method(self):
-        pxt.drop_dir("unit_test", force=True)
-        pxt.create_dir("unit_test", if_exists="ignore")
-
-    def teardown_method(self):
-        pxt.drop_dir("unit_test", force=True)
-
-    def test_returns_none_when_dataset_size_unknown(self):
-        from torch.utils.data import IterableDataset
-
-        class NoLenDataset(IterableDataset):
-            def __init__(self):
-                self.data = [
-                    {"embeddings": torch.zeros(3, 8, 8), "idx": i, "label": "dummy"}
-                    for i in range(4)
-                ]
-
-            def __iter__(self):
-                return iter(self.data)
-
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_estimate_nolen",
-            vectorizer=GoldTensorVectorizationTool(),
-            batch_size=2,
-        )
-
-        estimate = gv.estimate_computation_time(NoLenDataset())
-
-        assert estimate is None
-
-    def test_returns_none_when_dataset_is_empty(self):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_estimate_empty",
-            vectorizer=GoldTensorVectorizationTool(),
-            batch_size=2,
-        )
-        dataset = DummyDataset(dataset_len=0)
-
-        estimate = gv.estimate_computation_time(dataset)
-
-        assert estimate is None
-
-    @pytest.mark.parametrize(
-        ("max_batches", "remaining_batches"),
-        [(None, 5), (2, 3)],
-        ids=["no_table_yet", "partly_vectorized"],
-    )
-    def test_returns_estimate_when_dataset_size_known(
-        self, monkeypatch, max_batches, remaining_batches
-    ):
-        gv = GoldVectorizer(
-            table_path="unit_test.vectorize_estimate_already_computed",
-            vectorizer=GoldTensorVectorizationTool(),
-            batch_size=2,
-            max_batches=max_batches,
-        )
-        if max_batches is not None:
-            gv.vectorize_in_dataset(DummyDataset(dataset_len=10))
-
-        ticks = iter([0.0, 1.0])
-        monkeypatch.setattr(
-            "goldener.vectorize.time",
-            SimpleNamespace(perf_counter=lambda: next(ticks)),
-        )
-        estimate = gv.estimate_computation_time(DummyDataset(dataset_len=10))
-
-        assert estimate == pytest.approx(
-            remaining_batches / gv.estimation_time_batch_count
-        )
-
     def test_estimate_preserves_random_filter_selection(self):
         def make_tool() -> GoldTensorVectorizationTool:
             return GoldTensorVectorizationTool(

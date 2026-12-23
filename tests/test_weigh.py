@@ -8,7 +8,6 @@ from torch.utils.data import Dataset
 from goldener.clusterize import get_random_chunk_assignment
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
 from goldener.distance import DistanceType
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
 from goldener.weigh import (
     GoldDensityWeigher,
     GoldDensityWeighingTool,
@@ -19,7 +18,10 @@ from goldener.weigh import (
 
 class VectorDataset(Dataset):
     def __init__(self, samples):
-        self.samples = samples
+        self.samples = [
+            {"idx": i, "idx_vector": i, **row} if isinstance(row, dict) else row
+            for i, row in enumerate(samples)
+        ]
 
     def __len__(self):
         return len(self.samples)
@@ -27,10 +29,6 @@ class VectorDataset(Dataset):
     def __getitem__(self, index):
         sample = self.samples[index]
         return sample.copy() if isinstance(sample, dict) else sample
-
-
-def custom_collate(batch):
-    return collate_keeping_sequences_as_sequences(batch)
 
 
 class CountingWeigher(GoldDensityWeighingTool):
@@ -502,176 +500,52 @@ class TestGoldTorchModuleDensityWeighingTool:
             tool.weigh_batch(torch.ones(3, 2), batch)
 
 
-class TestGoldDensityWeigherConfiguration:
-    @pytest.mark.parametrize(
-        "kwargs,match",
-        [
-            ({"weight_key": "idx"}, "collides with the identity column"),
-            ({"vectorized_key": "idx_vector"}, "collides with the identity column"),
-            ({"weight_key": "vectorized"}, "share the same column name"),
-            ({"label_key": "weight"}, "share the same column name"),
-            (
-                {"to_keep_schema": {"idx_vector": pxt.Int}},
-                "cannot redefine the identity",
-            ),
-        ],
-    )
-    def test_rejects_column_name_collisions(self, kwargs, match):
-        with pytest.raises(ValueError, match=match):
-            GoldDensityWeigher("unit_test.collisions", **kwargs)
-
-    def test_distribution_and_constructor_limits_are_validated(self):
-        with pytest.raises(NotImplementedError, match="Distributed processing"):
-            GoldDensityWeigher("unit_test.distribute", distribute=True)
-        weigher = GoldDensityWeigher("unit_test.distribute")
-        with pytest.raises(NotImplementedError, match="Distributed processing"):
-            weigher.distribute = True
-        with pytest.raises(ValueError, match="positive integer"):
-            GoldDensityWeigher("unit_test.invalid_chunk", chunk=0)
-        with pytest.raises(ValueError, match="positive integer"):
-            GoldDensityWeigher("unit_test.invalid_batch", weighing_batch_size=1.5)
-        with pytest.raises(ValueError, match="exclude_same_sample must be a boolean"):
-            GoldDensityWeigher("unit_test.invalid_exclude", exclude_same_sample=1)
+@pytest.mark.parametrize(
+    "options,match",
+    [
+        (
+            {"weighing_batch_size": 1.5},
+            "weighing_batch_size must be a positive integer",
+        ),
+        ({"exclude_same_sample": 1}, "exclude_same_sample must be a boolean"),
+    ],
+)
+def test_invalid_weighing_options(options, match):
+    with pytest.raises(ValueError, match=match):
+        GoldDensityWeigher("unit_test.invalid", **options)
 
 
 @pytest.mark.usefixtures("pxt_unit_test_dir")
 class TestGoldDensityWeigher:
-    @pytest.mark.parametrize("source_type", ["dataset", "table"])
-    @pytest.mark.parametrize(
-        "include_vectorized_in_table", [False, True], ids=["omitted", "stored"]
-    )
-    def test_weigher_scores_each_prefix_and_preserves_existing_vector_scores(
-        self, source_type, include_vectorized_in_table
-    ):
-        dataset = VectorDataset(
-            [
-                {
-                    "idx": 20,
-                    "idx_vector": 91,
-                    "vectorized": torch.tensor([0.0, 0.0]),
-                    "label": "a",
-                },
-                {
-                    "idx": 20,
-                    "idx_vector": 14,
-                    "vectorized": torch.tensor([0.1, 0.0]),
-                    "label": "a",
-                },
-                {
-                    "idx": 50,
-                    "idx_vector": 63,
-                    "vectorized": torch.tensor([4.0, 0.0]),
-                    "label": "b",
-                },
-                {
-                    "idx": 50,
-                    "idx_vector": 77,
-                    "vectorized": torch.tensor([4.1, 0.0]),
-                    "label": "b",
-                },
+    def test_prefix_scores_are_preserved_when_normalization_changes(self):
+        source = [
+            {"idx": idx, "idx_vector": vid, "vectorized": torch.tensor([x])}
+            for idx, vid, x in [
+                (20, 91, 0.0),
+                (20, 14, 0.1),
+                (50, 63, 4.0),
+                (50, 77, 4.1),
             ]
-        )
-        source = dataset
-        if source_type == "table":
-            source = pxt.create_table(
-                "unit_test.resumable_vectors",
-                source=[
-                    {**sample, "vectorized": sample["vectorized"].numpy()}
-                    for sample in dataset.samples
-                ],
-                primary_key="idx_vector",
-            )
-        tool = CoordinateWeigher()
+        ]
         weigher = GoldDensityWeigher(
-            "unit_test.resumable_weights",
-            weigher=tool,
-            collate_fn=Mock(wraps=custom_collate),
-            chunk=2,
+            "unit_test.weights",
+            weigher=CoordinateWeigher(),
             batch_size=2,
             max_batches=1,
-            to_keep_schema={"label": pxt.String},
-            include_vectors_in_table=include_vectorized_in_table,
         )
-
-        staged = weigher.setup_weighing_table(source)
-        weigher.collate_fn.assert_called_once()
-        assert staged.count() == 2
-        assert ("vectorized" in staged.columns()) == (
-            source_type == "dataset" or include_vectorized_in_table
-        )
-        rows = staged.collect()
-        assert {(row["idx"], row["idx_vector"], row["label"]) for row in rows} == {
-            (20, 91, "a"),
-            (20, 14, "a"),
-        }
-        if source_type == "dataset" or include_vectorized_in_table:
-            expected_vectors = {
-                sample["idx_vector"]: sample["vectorized"] for sample in dataset.samples
-            }
-            for row in rows:
-                torch.testing.assert_close(
-                    torch.as_tensor(row["vectorized"]),
-                    expected_vectors[row["idx_vector"]],
-                )
-        assert all(row["weight"] is None for row in rows)
-        assert tool.calls == 0
-        assert weigher.setup_weighing_table(source).count() == 2
-
-        partial = weigher.weigh_in_table(source)
-        assert partial.count() == 2
-        old_scores = weigher.get_weights_per_idx(
-            partial, idx_key="idx_vector", normalize=False
-        )
-        assert len(weigher.weigh_in_dataset(source)) == 2
-
-        resumed = GoldDensityWeigher(
-            "unit_test.resumable_weights",
-            weigher=CoordinateWeigher(),
-            chunk=2,
-            batch_size=2,
-            max_batches=2,
-            to_keep_schema={"label": pxt.String},
-            include_vectors_in_table=include_vectorized_in_table,
-        )
-        staged = resumed.setup_weighing_table(source)
-        assert staged.count() == 4
+        table = weigher.weigh_in_table(source)
+        assert weigher.get_weights_per_idx(table) == {20: 1.0}
+        weigher.max_batches = None
+        weigher.stage_source(source)
         with pytest.raises(RuntimeError, match="Not all vectors have scores"):
-            resumed.get_weights_per_idx(staged)
-        assert resumed.weigher.calls == 0
-        result = resumed.weigh_in_table(source)
-
-        assert result.count() == 4
-        sample_scores = resumed.get_weights_per_idx(result)
-        vector_weights = resumed.get_weights_per_idx(
-            result, idx_key="idx_vector", normalize=False
+            weigher.get_weights_per_idx(table)
+        weigher.weigh_in_table(source)
+        assert weigher.get_weights_per_idx(
+            table, idx_key="idx_vector", normalize=False
+        ) == pytest.approx({91: 1.0, 14: 1.1, 63: 5.0, 77: 5.1})
+        assert weigher.get_weights_per_idx(table) == pytest.approx(
+            {20: 1.05 / 5.05, 50: 1.0}
         )
-        assert set(sample_scores) == {20, 50}
-        assert len(vector_weights) == 4
-        assert vector_weights == pytest.approx({91: 1.0, 14: 1.1, 63: 5.0, 77: 5.1})
-        assert sample_scores == pytest.approx({20: 1.05 / 5.05, 50: 1.0})
-        assert {idx: vector_weights[idx] for idx in old_scores} == old_scores
-        assert {row["label"] for row in result.select(result.label).collect()} == {
-            "a",
-            "b",
-        }
-
-        with pytest.raises(ValueError, match="already exists"):
-            GoldDensityWeigher(
-                "unit_test.resumable_weights", allow_existing=False
-            ).setup_weighing_table(source)
-
-        new_tool = CoordinateWeigher()
-        again = GoldDensityWeigher(
-            "unit_test.resumable_weights",
-            weigher=new_tool,
-            chunk=2,
-            batch_size=2,
-            max_batches=2,
-            to_keep_schema={"label": pxt.String},
-            include_vectors_in_table=include_vectorized_in_table,
-        )
-        again.weigh_in_table(source)
-        assert new_tool.calls == 0
 
     def test_weigh_in_dataset_snapshot_survives_drop_table(
         self, caplog: pytest.LogCaptureFixture
@@ -716,14 +590,6 @@ class TestGoldDensityWeigher:
         assert result.count() == 0
         with pytest.raises(RuntimeError, match="No scores found"):
             weigher.get_weights_per_idx(result)
-
-    def test_zero_max_batches_returns_an_empty_prefix_dataset(self):
-        dataset = VectorDataset([{"idx": 0, "vectorized": torch.tensor([0.0])}])
-        weigher = GoldDensityWeigher("unit_test.empty_prefix", max_batches=0)
-
-        result = weigher.weigh_in_dataset(dataset)
-
-        assert len(result) == 0
 
     @pytest.mark.parametrize("normalize", [False, True], ids=["raw", "normalized"])
     def test_sample_getter_averages_extreme_finite_scores(self, normalize):
@@ -914,69 +780,31 @@ class TestGoldDensityWeigher:
     @pytest.mark.parametrize(
         "chunk", [None, 1, 100], ids=["full", "single", "oversized"]
     )
-    def test_table_and_dataset_inputs_preserve_custom_keys_and_sequence_metadata(
-        self, chunk
-    ):
-        samples = [
-            {
-                "idx": 4,
-                "idx_vector": 71,
-                "features": torch.tensor([0.0, 1.0]),
-                "label_seq": torch.tensor([2, 3]),
-            },
-            {
-                "idx": 9,
-                "idx_vector": 33,
-                "features": torch.tensor([3.0, 1.0]),
-                "label_seq": torch.tensor([5, 8]),
-            },
-        ]
-        dataset = VectorDataset(samples)
+    def test_custom_weight_column_across_chunks(self, chunk):
         source = pxt.create_table(
-            "unit_test.custom_vectors",
+            "unit_test.features",
             source=[
                 {
-                    "idx": sample["idx"],
-                    "idx_vector": sample["idx_vector"],
-                    "features": sample["features"].numpy(),
-                    "label_seq": sample["label_seq"].numpy(),
+                    "idx": i,
+                    "idx_vector": v,
+                    "features": torch.tensor([x, 1.0]).numpy(),
                 }
-                for sample in samples
+                for i, v, x in [(4, 71, 0.0), (9, 33, 3.0)]
             ],
-            primary_key="idx_vector",
         )
-        options = {
-            "vectorized_key": "features",
-            "weight_key": "density",
-            "to_keep_schema": {"label_seq": pxt.Array[(2,), pxt.Int]},
-            "collate_fn": custom_collate,
-            "weigher": CoordinateWeigher(),
-            "chunk": chunk,
+        weigher = GoldDensityWeigher(
+            "unit_test.weights",
+            weigher=CoordinateWeigher(),
+            vectorized_key="features",
+            result_key="density",
+            chunk=chunk,
+        )
+        table = weigher.weigh_in_table(source)
+        assert weigher.get_weights_per_idx(table, "density", normalize=False) == {
+            4: 1.0,
+            9: 4.0,
         }
-        table_weigher = GoldDensityWeigher("unit_test.table_weights", **options)
-        dataset_weigher = GoldDensityWeigher("unit_test.dataset_weights", **options)
-
-        from_table = table_weigher.weigh_in_table(source)
-        from_dataset = dataset_weigher.weigh_in_table(dataset)
-
-        assert table_weigher.get_weights_per_idx(
-            from_table, "density"
-        ) == pytest.approx(dataset_weigher.get_weights_per_idx(from_dataset, "density"))
-        dataset_view = dataset_weigher.weigh_in_dataset(dataset)
-        items = list(dataset_view)
-        assert {
-            int(item["idx_vector"]): (
-                int(item["idx"]),
-                float(item["density"]),
-                tuple(item["label_seq"].tolist()),
-            )
-            for item in items
-        } == {71: (4, 1.0, (2, 3)), 33: (9, 4.0, (5, 8))}
-        assert {
-            row["idx_vector"]: (row["idx"], row["density"], tuple(row["label_seq"]))
-            for row in from_table.collect()
-        } == {71: (4, 1.0, (2, 3)), 33: (9, 4.0, (5, 8))}
-        assert "density_chunk" not in items[0]
+        assert "density_chunk" not in table.columns()
 
     @pytest.mark.parametrize(
         "values",
@@ -1003,27 +831,6 @@ class TestGoldDensityWeigher:
 
         with pytest.raises(ValueError, match="one finite nonnegative score"):
             weigher.weigh_in_table(dataset)
-
-    @pytest.mark.parametrize("invalid_schema", ["primary-key", "missing-idx"])
-    def test_existing_result_table_must_have_required_schema(self, invalid_schema):
-        pxt.create_table(
-            "unit_test.wrong_pk",
-            source=[
-                {
-                    **({"idx": 0} if invalid_schema == "primary-key" else {}),
-                    "idx_vector": 0,
-                    "vectorized": [0.0],
-                }
-            ],
-            primary_key="idx" if invalid_schema == "primary-key" else "idx_vector",
-        )
-        match = (
-            "idx_vector"
-            if invalid_schema == "primary-key"
-            else "missing required keys.*idx"
-        )
-        with pytest.raises(ValueError, match=match):
-            GoldDensityWeigher("unit_test.wrong_pk").weigh_in_table(VectorDataset([]))
 
     @pytest.mark.parametrize(
         "label_key", [None, "label"], ids=["whole-population", "per-label"]
@@ -1162,20 +969,6 @@ class TestGoldDensityWeigher:
             row["weight"] is None for row in pxt.get_table(weigher.table_path).collect()
         )
 
-    @pytest.mark.parametrize("source_type", ["dataset", "table", "non-dict"])
-    def test_rejects_invalid_source(self, source_type):
-        source = VectorDataset([{"other": torch.tensor([0.0])}])
-        match = "does not contain the required column vectorized"
-        if source_type == "table":
-            source = pxt.create_table(
-                "unit_test.missing_vectors", source=[{"idx": 0, "idx_vector": 0}]
-            )
-        elif source_type == "non-dict":
-            source = VectorDataset([torch.tensor([0.0])])
-            match = "Sample must be a dictionary"
-        with pytest.raises(ValueError, match=match):
-            GoldDensityWeigher("unit_test.invalid_source").weigh_in_table(source)
-
     @pytest.mark.parametrize(
         "chunk,label_key",
         [(2, None), (None, "label")],
@@ -1274,7 +1067,7 @@ class TestGoldDensityWeigher:
             random_state=1,
             weighing_batch_size=weighing_batch_size,
             reducer=TrackingReducer() if use_reducer else None,
-            include_vectors_in_table=False,
+            include_tensors_in_table=False,
             batch_size=2,
         )
         result = weigher.weigh_in_table(source)

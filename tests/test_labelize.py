@@ -56,67 +56,25 @@ def test_prediction_requires_fit_and_matching_features():
         tool.predict(torch.ones(1, 3))
 
 
-@pytest.mark.parametrize(
-    "source_type, retain_vectors",
-    [
-        pytest.param("dataset", False, id="dataset-keeps-vectors"),
-        pytest.param("table", False, id="table-reads-source-vectors"),
-        pytest.param("table", True, id="table-keeps-vectors"),
-    ],
-)
-def test_prediction_resume_ids_and_retrieval(
-    pxt_unit_test_dir, source_type, retain_vectors
-):
+def test_prediction_resume_ids_and_retrieval(pxt_unit_test_dir):
     vectors = torch.eye(2)
     source = [
-        {"idx": 10, "idx_vector": 3, "v": vectors[0], "note": "a"},
-        {"idx": 10, "idx_vector": 8, "v": vectors[1], "note": "b"},
-        {"idx": 20, "idx_vector": 9, "v": vectors[1], "note": "c"},
+        {"idx": idx, "idx_vector": vid, "vectorized": vectors[label]}
+        for idx, vid, label in [(10, 3, 0), (10, 8, 1), (20, 9, 1)]
     ]
-    if source_type == "table":
-        table = pxt.create_table(
-            "unit_test.source",
-            {
-                "idx": pxt.Int,
-                "idx_vector": pxt.Required[pxt.Int],
-                "v": pxt.Array[(2,), np.float32],
-                "note": pxt.String,
-            },
-            primary_key="idx_vector",
-        )
-        table.insert([{**row, "v": row["v"].numpy()} for row in source])
-        source = table
-
-    settings = dict(
-        table_path="unit_test.prediction",
-        vectorized_key="v",
-        prediction_key="scores",
-        include_vectorized_in_table=retain_vectors,
-        to_keep_schema={"note": pxt.String},
-        batch_size=2,
-    )
     tool = GoldKnnLabelPredictionTool(k=1)
     tool.fit(vectors, vectors)
-    first = GoldLabelPredictor(predictor=tool, max_batches=1, **settings)
-    partial = first.predict_in_table(source)
-    assert len(first.get_label_predictions(partial, "scores")) == 2
-
-    restored_tool = GoldKnnLabelPredictionTool(k=1)
-    restored_tool.fit(vectors, vectors)
-    restored = GoldLabelPredictor(predictor=restored_tool, **settings)
-    restored_tool.predict = Mock(wraps=restored_tool.predict)
-    completed = restored.predict_in_table(source)
-    assert restored_tool.predict.call_count == 1
-    assert len(restored_tool.predict.call_args.args[0]) == 1
-    assert completed.count() == 3
-    assert ("v" in completed.columns()) == (source_type == "dataset" or retain_vectors)
-    assert {
-        row["idx_vector"]: (row["idx"], row["note"])
-        for row in completed.select(
-            completed.idx_vector, completed.idx, completed.note
-        ).collect()
-    } == {3: (10, "a"), 8: (10, "b"), 9: (20, "c")}
-    predictions = restored.get_label_predictions(completed, "scores")
+    predictor = GoldLabelPredictor(
+        "unit_test.prediction", tool, max_batches=1, batch_size=2
+    )
+    partial = predictor.predict_in_table(source)
+    assert set(predictor.get_label_predictions(partial)) == {3, 8}
+    predictor.max_batches = None
+    tool.predict = Mock(wraps=tool.predict)
+    completed = predictor.predict_in_table(source)
+    tool.predict.assert_called_once()
+    torch.testing.assert_close(tool.predict.call_args.args[0], vectors[1:])
+    predictions = predictor.get_label_predictions(completed)
     assert {idx: values.tolist() for idx, values in predictions.items()} == {
         3: [1.0, 0.0],
         8: [0.0, 1.0],

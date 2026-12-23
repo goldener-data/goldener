@@ -49,8 +49,8 @@ route_shapes = [
     ("R08", 0.22, 0.38),
 ]
 training_data = [
-    {"route": route, "data": make_track(northward, southward)}
-    for route, northward, southward in route_shapes
+    {"idx": pos, "route": route, "data": make_track(northward, southward)}
+    for pos, (route, northward, southward) in enumerate(route_shapes)
 ]
 
 
@@ -79,7 +79,7 @@ descriptor = GoldDescriptor(
 weigher = GoldDensityWeigher(
     table_path=f"bike_density_{run_id}",
     weigher=GoldKnnDensityWeighingTool(k=2, power=1.0),
-    vectorized_key=descriptor.description_key,
+    vectorized_key=descriptor.result_key,
     exclude_same_sample=True,
 )
 sampler = GoldDensityWeightsCurriculumBatchSampler(
@@ -100,6 +100,8 @@ for epoch in (0, 2, 4):
     print([batch["route"] for batch in loader])
 ```
 
+For a PyTorch `Subset`, both batch samplers pass the original samples to the descriptor’s `collate_fn`. Return a dictionary in sample order without `idx`. The sampler adds a local position for each occurrence, including repeated entries.
+
 ![Three panels show the same eight route embeddings. At epoch 0, four points in the dense neighborhood are admitted. At epoch 2, six nearby points are admitted. At epoch 4, both distant points are also admitted.](figures/bike-density-curriculum.png)
 
 | Epoch | Routes admitted | Batches | Detours admitted |
@@ -114,7 +116,7 @@ The sampler advances automatically when iteration begins, so the example calls `
 
 ## Try a curriculum on your own training set
 
-Use a descriptor with an encoder whose notion of similarity fits your task. The sampler computes its ranking once at construction. With multiple vectors per sample, it ranks by their mean raw score. Give the sampler and loader the same indexable training dataset. Keep external ride IDs in their own field so the descriptor can assign `idx` from dataset position. Reuse Pixeltable results only with the same ordered data and scoring setup.
+Use a descriptor with an encoder whose notion of similarity fits your task. The sampler computes its ranking once at construction. With multiple vectors per sample, it ranks by their mean raw score. Give the sampler and loader the same indexable training dataset. Use dataset positions for `idx` and keep external ride IDs in their own field. Reuse Pixeltable results only with the same ordered data and scoring setup.
 
 Start with `LINEAR`, set `start_ratio` to give your early epochs enough examples and `full_data_epoch` to leave time to train on the full set. `ROOT` expands the pool faster early on, `EXPONENTIAL` expands it more slowly, and `STEP` holds the starting pool until the full-data epoch. Check batch counts before configuring a learning-rate schedule that steps per batch. With `drop_last=True`, a pool smaller than the batch size yields no batches.
 

@@ -245,6 +245,11 @@ class GoldKnnLabelPredictionTool(GoldLabelPredictionTool):
 class GoldLabelPredictor(GoldDoerFromVectors):
     """Persist label predictions for vectorized samples.
 
+    Table rows or collated dictionaries must include nonnegative integer IDs
+    `idx` (sample, may repeat) and `idx_vector` (unique), plus one finite floating-point
+    vector per row under `vectorized_key`. Batches have shape `(B, D)`.
+    The fitted predictor must accept the input feature width.
+
     The GoldLabelPredictor processes a dataset or PixelTable table to predict
     class confidences for already vectorized representations using a fitted label
     prediction tool. Results are stored in a local PixelTable table (specified
@@ -259,9 +264,9 @@ class GoldLabelPredictor(GoldDoerFromVectors):
         table_path: Path to the local PixelTable table for prediction results.
         predictor: Label prediction tool. Fit it before predicting query vectors.
         vectorized_key: Key containing vectorized data. Defaults to "vectorized".
-        prediction_key: Column name for class confidences. Defaults to "prediction".
+        result_key: Column name for class confidences. Defaults to "prediction".
         chunk: Optional chunk setting. Use to distribute prediction across multiple machines. Defaults to None for single-machine processing.
-        include_vectorized_in_table: Whether to retain query vectors from Table
+        include_tensors_in_table: Whether to retain query vectors from Table
             inputs. Defaults to False. Dataset inputs always retain vectors.
             Retained bfloat16 tensors are converted to float32 for storage.
         distribute: Whether to use distributed processing. Must be False.
@@ -281,13 +286,15 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             all staged rows with null predictions.
     """
 
+    _RESULT_TYPE: type = pxt.Array
+
     def __init__(
         self,
         table_path: str,
         predictor: GoldLabelPredictionTool,
         vectorized_key: str = "vectorized",
-        prediction_key: str = "prediction",
-        include_vectors_in_table: bool = False,
+        result_key: str = "prediction",
+        include_tensors_in_table: bool = False,
         to_keep_schema: dict[str, type] | None = None,
         min_pxt_insert_size: int = 100,
         chunk: int | None = None,
@@ -305,8 +312,8 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             table_path: Path to store the PixelTable table.
             predictor: Label prediction tool to fit before predicting.
             vectorized_key: Input vector column or dataset item key.
-            prediction_key: Output column for per-vector class confidences.
-            include_vectors_in_table: Retain original vectors for Table input.
+            result_key: Output column for per-vector class confidences.
+            include_tensors_in_table: Retain original vectors for Table input.
                 Dataset-backed prediction tables always retain vectors.
             to_keep_schema: Optional schema for additional columns to preserve.
             min_pxt_insert_size: Minimum number of source rows to accumulate
@@ -328,12 +335,12 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             NotImplementedError: If distributed processing is requested.
         """
         self.predictor = predictor
-        self.vectorized_key = vectorized_key
-        self.prediction_key = prediction_key
-        self.include_vectorized_in_table = include_vectors_in_table
-        self.chunk = chunk
         self.distribute = distribute
         super().__init__(
+            result_key=result_key,
+            vectorized_key=vectorized_key,
+            chunk=chunk,
+            include_tensors_in_table=include_tensors_in_table,
             table_path=table_path,
             allow_existing=allow_existing,
             drop_table=drop_table,
@@ -365,6 +372,8 @@ class GoldLabelPredictor(GoldDoerFromVectors):
     def predict_in_dataset(
         self,
         to_label: Dataset | Table,
+        restrict_to: set[int] | None = None,
+        restriction_idx_key: str = "idx_vector",
     ) -> GoldPxtTorchDataset:
         """Predict labels for vectorized samples and return a GoldPxtTorchDataset.
 
@@ -375,11 +384,13 @@ class GoldLabelPredictor(GoldDoerFromVectors):
         `get_label_predictions(..., idx_key="idx")`.
 
         Args:
+            restrict_to: Optional IDs to stage. Previously staged rows remain available.
+            restriction_idx_key: Match IDs against `idx_vector` (default) or `idx`.
             to_label: Dataset or Table containing query vectors, as accepted by
                 `predict_in_table`.
 
         Returns:
-            A `GoldPxtTorchDataset` with class confidences under `prediction_key`,
+            A `GoldPxtTorchDataset` with class confidences under `result_key`,
             sample IDs under `idx`, vector IDs under `idx_vector`, and configured
             retained columns.
 
@@ -387,7 +398,9 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             ValueError: If the predictor is unfitted or input validation in
                 `predict_in_table` fails.
         """
-        table = self.predict_in_table(to_label)
+        table = self.predict_in_table(
+            to_label, restrict_to=restrict_to, restriction_idx_key=restriction_idx_key
+        )
         dataset = GoldPxtTorchDataset(table, keep_cache=True)
 
         if self.drop_table:
@@ -398,6 +411,8 @@ class GoldLabelPredictor(GoldDoerFromVectors):
     def predict_in_table(
         self,
         to_label: Dataset | Table,
+        restrict_to: set[int] | None = None,
+        restriction_idx_key: str = "idx_vector",
     ) -> Table:
         """Predict labels for vectorized samples and store results in a PixelTable table.
 
@@ -411,16 +426,17 @@ class GoldLabelPredictor(GoldDoerFromVectors):
         remove the limit to stage later input batches on subsequent calls.
 
         Args:
+            restrict_to: Optional IDs to stage. Previously staged rows remain available.
+            restriction_idx_key: Match IDs against `idx_vector` (default) or `idx`.
             to_label: Dataset or Table to predict. Dataset items provide a 1D
                 floating vector under `vectorized_key`; collation produces a 2D
-                tensor of vectors shaped `(batch_size, feature_dim)`. Missing
-                dataset `idx_vector` values default to row positions, and missing
-                `idx` values default to vector IDs. Table inputs require
+                tensor of vectors shaped `(batch_size, feature_dim)`. Dataset rows
+                must provide `idx` and `idx_vector`. Table inputs require
                 `vectorized_key`, `idx`, and unique `idx_vector` values.
 
         Returns:
             A PixelTable Table with one class-confidence array per completed vector
-            under `prediction_key`, sample IDs under `idx`, vector IDs under
+            under `result_key`, sample IDs under `idx`, vector IDs under
             `idx_vector`, and configured retained columns.
 
         Raises:
@@ -430,7 +446,9 @@ class GoldLabelPredictor(GoldDoerFromVectors):
         if not self.predictor.fitted:
             raise ValueError("Fit the predictor with a reference before predicting.")
 
-        prediction_table = self.setup_prediction_table(to_label)
+        prediction_table = self.stage_source(
+            to_label, restrict_to=restrict_to, restriction_idx_key=restriction_idx_key
+        )
 
         source_table = to_label if isinstance(to_label, Table) else prediction_table
 
@@ -444,24 +462,6 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             )
 
         return prediction_table
-
-    def setup_prediction_table(self, to_label: Dataset | Table) -> Table:
-        """Set up the prediction table based on the source dataset or table.
-
-        Args:
-            to_label: Dataset or Table containing already vectorized samples.
-                Missing dataset vector IDs are generated from row positions.
-
-        Returns:
-            A PixelTable Table populated with source rows and retained columns.
-            Existing and supplied predictions are preserved. Other new rows have
-            null predictions. This method stages rows without running the predictor.
-
-        Raises:
-            ValueError: If `allow_existing` is False and the table already exists,
-                or required columns, vectors, indices, or stored schema are invalid.
-        """
-        return self._setup_intermediary_table(to_label, self.prediction_key, pxt.Array)
 
     def _distributed_predict(self, prediction_table: Table, to_label: Table) -> None:
         """Reject distributed label prediction.
@@ -485,9 +485,7 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             prediction_table: The table in which to store predictions.
             to_label: The source table containing query vectors.
         """
-        prediction_col = get_expr_from_column_name(
-            prediction_table, self.prediction_key
-        )
+        prediction_col = get_expr_from_column_name(prediction_table, self.result_key)
 
         pending_vector_indices = [
             int(row["idx_vector"])
@@ -496,9 +494,7 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             .collect()
         ]
 
-        vector_table = (
-            prediction_table if self.include_vectorized_in_table else to_label
-        )
+        vector_table = prediction_table if self.include_tensors_in_table else to_label
         vector_col = get_expr_from_column_name(vector_table, self.vectorized_key)
 
         for batch_idx, start in enumerate(
@@ -521,7 +517,7 @@ class GoldLabelPredictor(GoldDoerFromVectors):
             prediction_table.batch_update(
                 {
                     "idx_vector": int(idx_vector),
-                    self.prediction_key: prediction.detach().cpu().numpy(),
+                    self.result_key: prediction.detach().cpu().numpy(),
                 }
                 for idx_vector, prediction in zip(vector_indices, predictions)
             )

@@ -76,6 +76,8 @@ They are stored and available whenever a new request is made.
 
 # Example of features
 
+Supply a stable, nonnegative integer `idx` for every sample. Each precomputed vector must be a finite floating-point array of shape `(D,)`, giving batches of shape `(B, D)`. When you pass precomputed vectors, also supply a unique `idx_vector` for each vector. Vectors from the same sample share its `idx`. A custom collate function must preserve these IDs. When Goldener creates vectors, it assigns their `idx_vector` values. Use `result_key` to name a stage's output column. When a stage processes precomputed vectors from a table, set `include_tensors_in_table=True` to copy its input tensors into the result table. Dataset inputs always retain those tensors.
+
 ## Sampling among not annotated data
 
 Goldener can find the most representative data subset to annotate. It can extract and store semantic knowledge of the data
@@ -103,10 +105,10 @@ gd = GoldDescriptor(
     vectorizer=GoldTensorVectorizationTool(),
 )
 
-# Descriptor stores vectors under description_key (default "embeddings").
+# Descriptor stores vectors under result_key (default "embeddings").
 gs = GoldSelector(
     table_path="my_table_for_selection",
-    vectorized_key=gd.description_key,
+    vectorized_key=gd.result_key,
 )
 
 description = gd.describe_in_table(dataset)
@@ -126,7 +128,7 @@ from goldener import GoldGreedyKCenterSelectionTool
 
 gs = GoldSelector(
     table_path="my_table_for_selection",
-    vectorized_key=gd.description_key,
+    vectorized_key=gd.result_key,
     selection_tool=GoldGreedyKCenterSelectionTool(device="cpu"),
 )
 ```
@@ -206,7 +208,7 @@ from goldener import (
 gd = GoldDescriptor(...)
 gselector = GoldSelector(
     table_path="my_table_for_selection",
-    vectorized_key=gd.description_key,
+    vectorized_key=gd.result_key,
 )
 gs = GoldSplitter(
     sets=[GoldSet("train", 0.7), GoldSet("val", 0.3)],
@@ -244,8 +246,8 @@ n_clusters = 10
 gcluster = GoldClusterizer(
     table_path="my_table_for_clusterization",
     clustering_tool=GoldSKLearnClusteringTool(KMeans(n_clusters=n_clusters)),
-    cluster_key="cluster",
-    vectorized_key=gd.description_key,
+    result_key="cluster",
+    vectorized_key=gd.result_key,
 )
 
 description = gd.describe_in_table(dataset)
@@ -308,6 +310,8 @@ batch_sampler = GoldClusterizedBatchSampler(
 )
 ```
 
+For a PyTorch `Subset`, both batch samplers pass the original samples to the descriptor’s `collate_fn`. Return a dictionary in sample order without `idx`. The sampler adds a local position for each occurrence, including repeated entries.
+
 ## Introduce atypical samples gradually
 
 When a model is new to a dataset, less common examples can be harder to learn from at the start of training. A curriculum sampler can begin with the most typical embedding neighborhoods and admit more atypical samples over later epochs. Density provides an embedding-space estimate of how typical a sample is. It can differ from task difficulty.
@@ -322,7 +326,7 @@ descriptor = GoldDescriptor(
     embedder=embedder,
     vectorizer=GoldTensorVectorizationTool(),
 )
-weigher = GoldDensityWeigher(table_path="training_density", vectorized_key=descriptor.description_key)
+weigher = GoldDensityWeigher(table_path="training_density", vectorized_key=descriptor.result_key)
 sampler = GoldDensityWeightsCurriculumBatchSampler(
     training_data,
     batch_size=32,

@@ -1233,6 +1233,11 @@ class GoldClusterComplexitySelectionTool(GoldSelectionTool):
 class GoldSelector(GoldDoerFromVectors):
     """Select a subset of data points from vectorized samples.
 
+    Table rows or collated dictionaries must include nonnegative integer IDs
+    `idx` (sample, may repeat) and `idx_vector` (unique), plus one finite floating-point
+    vector per row under `vectorized_key`. Batches have shape `(B, D)`.
+    Selection counts distinct samples, even when a sample has multiple vectors.
+
     The GoldSelector processes a dataset or PixelTable table to perform coresubset selection using a
     selection algorithm on already vectorized representations. The selection results are stored
     in a local PixelTable table (specified by `table_path`) so that the selection process is idempotent:
@@ -1258,10 +1263,10 @@ class GoldSelector(GoldDoerFromVectors):
             If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
             fields as one sequence per sample.
         vectorized_key: Key in the batch dictionary that contains the vectorized data for selection. Default is "vectorized".
-        include_vectorized_in_table: Whether to copy vectors from Table inputs. Defaults to False.
+        include_tensors_in_table: Whether to copy vectors from Table inputs. Defaults to False.
             Dataset inputs always retain vectors. Resuming fills missing vectors
             without changing existing selections or metadata.
-        selection_key: Column name to store the selection value in the PixelTable table. Default is "selected".
+        result_key: Column name to store the selection value in the PixelTable table. Default is "selected".
         label_key: Optional key for label-based stratified selection.
         exclude_labels: Optional set of label strings to exclude from selection. Default is None.
         to_keep_schema: Optional dictionary defining additional columns to keep from the original dataset/table
@@ -1277,7 +1282,7 @@ class GoldSelector(GoldDoerFromVectors):
         random_state: Optional random state for reproducibility during chunk assignment. Default is None.
     """
 
-    _ALLOW_SINGLETON_VECTOR_AXIS = True
+    _RESULT_TYPE: type = pxt.String
 
     def __init__(
         self,
@@ -1287,8 +1292,8 @@ class GoldSelector(GoldDoerFromVectors):
         chunk: int | None = None,
         collate_fn: Callable | None = None,
         vectorized_key: str = "vectorized",
-        include_vectors_in_table: bool = False,
-        selection_key: str = "selected",
+        include_tensors_in_table: bool = False,
+        result_key: str = "selected",
         label_key: str | None = None,
         exclude_labels: set[str] | None = None,
         to_keep_schema: dict[str, type] | None = None,
@@ -1313,10 +1318,10 @@ class GoldSelector(GoldDoerFromVectors):
             collate_fn: Optional collate function for the DataLoader.
                 If None, `collate_keeping_sequences_as_sequences` is used.
             vectorized_key: Key pointing to the vector for selection. Defaults to "vectorized".
-            include_vectors_in_table: Whether to copy vectors from Table inputs. Defaults to False.
+            include_tensors_in_table: Whether to copy vectors from Table inputs. Defaults to False.
                 Dataset inputs always retain vectors. Resuming fills missing vectors
                 without changing existing selections or metadata.
-            selection_key: Key for storing selection values. Defaults to "selected".
+            result_key: Key for storing selection values. Defaults to "selected".
             label_key: Optional key for label stratification.
             exclude_labels: Optional set of label strings to exclude from selection. Default is None.
             to_keep_schema: Optional schema for additional columns to preserve.
@@ -1349,10 +1354,6 @@ class GoldSelector(GoldDoerFromVectors):
             )
         self.selection_tool = selection_tool
         self.reducer = reducer
-        self.chunk = chunk
-        self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectors_in_table
-        self.selection_key = selection_key
         if exclude_labels is not None and label_key is None:
             raise ValueError(
                 "If exclude_labels is provided, label_key must also be provided."
@@ -1363,8 +1364,12 @@ class GoldSelector(GoldDoerFromVectors):
                 "Distributed processing is not implemented for GoldSelector."
             )
         self._distribute = distribute
-        self.random_state = random_state
         super().__init__(
+            result_key=result_key,
+            vectorized_key=vectorized_key,
+            chunk=chunk,
+            random_state=random_state,
+            include_tensors_in_table=include_tensors_in_table,
             allow_existing=allow_existing,
             drop_table=drop_table,
             max_batches=max_batches,
@@ -1395,28 +1400,24 @@ class GoldSelector(GoldDoerFromVectors):
             )
         self._distribute = value
 
-    def setup_selection_table(self, select_from: Dataset | Table) -> Table:
-        """Set up the selection table based on the source dataset or table.
+    def _compute_from_batch(
+        self, batch: dict[str, Any], start_idx: int
+    ) -> tuple[dict[str, Any], int]:
+        """Exclude labels before staging so sample counts use eligible rows."""
+        if not self.exclude_labels or self.label_key is None:
+            return batch, start_idx
+        keep = [
+            i
+            for i, label in enumerate(batch[self.label_key])
+            if label not in self.exclude_labels
+        ]
+        if not keep:
+            return {}, start_idx
 
-        Args:
-            select_from: A Dataset whose collated dictionaries contain `vectorized_key`,
-                or a Table with that column, `idx` and `idx_vector`. For datasets,
-                missing vector IDs default to row positions and missing sample IDs
-                default to vector IDs.
-
-        Returns: A PixelTable Table with the appropriate schema for selection,
-            populated with rows corresponding to the source dataset or table.
-
-        Raises:
-            ValueError: If `allow_existing` is False and the table at `table_path` already exists, or
-                if an existing selection table is missing the expected primary key `idx_vector`.
-        """
-        return self._setup_intermediary_table(
-            select_from,
-            self.selection_key,
-            pxt.String,
-            exclude_labels=self.exclude_labels,
-        )
+        return {
+            key: [batch[key][i] for i in keep]
+            for key in self.required_intermediary_keys
+        }, start_idx
 
     def select_in_dataset(
         self,
@@ -1439,18 +1440,16 @@ class GoldSelector(GoldDoerFromVectors):
         the table will be removed after the dataset is created.
 
         Args:
-            select_from: A Dataset whose collated dictionaries contain `vectorized_key`,
-                or a Table with that column, `idx` and `idx_vector`. For datasets,
-                missing vector IDs default to row positions and missing sample IDs
-                default to vector IDs.
+            select_from: Dataset or Table with `vectorized_key`, sample IDs in `idx`
+                and unique vector IDs in `idx_vector` after collation.
             select_size: Number or ratio (between 0 and 1) of data points to select
-            value: Value to set in the `selection_key` column for selected samples.
+            value: Value to set in the `result_key` column for selected samples.
             restrict_to: Optional set of indices to restrict the search to.
                 If provided, only the selected indices in `restriction_idx_key` will be used for the selection.
             restriction_idx_key: Column name used to get sample indices for restriction.
 
         Returns:
-            A GoldPxtTorchDataset containing at least the selection information in the `selection_key` key
+            A GoldPxtTorchDataset containing at least the selection information in the `result_key` key
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) keys as well.
         """
 
@@ -1489,19 +1488,17 @@ class GoldSelector(GoldDoerFromVectors):
         based on the vectors already present in the PixelTable table.
 
         Args:
-            select_from: A Dataset whose collated dictionaries contain `vectorized_key`,
-                or a Table with that column, `idx` and `idx_vector`. For datasets,
-                missing vector IDs default to row positions and missing sample IDs
-                default to vector IDs.
+            select_from: Dataset or Table with `vectorized_key`, sample IDs in `idx`
+                and unique vector IDs in `idx_vector` after collation.
             select_size: Positive integer count or floating ratio in `(0, 1]` of
                 data points to select. Booleans are not accepted.
-            value: Value to set in the `selection_key` column for selected samples.
+            value: Value to set in the `result_key` column for selected samples.
             restrict_to: Optional set of indices to restrict the search to.
                 If provided, only the selected indices in `restriction_idx_key` will be used for the selection.
             restriction_idx_key: Column name used to get sample indices for restriction.
 
         Returns:
-            A PixelTable Table containing at least the selection information in the `selection_key` column
+            A PixelTable Table containing at least the selection information in the `result_key` column
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) columns as well.
 
         Raises:
@@ -1533,11 +1530,9 @@ class GoldSelector(GoldDoerFromVectors):
                 allow_zero=False,
             )
 
-        selection_table = self.setup_selection_table(select_from)
-        if isinstance(select_from, Dataset):
+        selection_table = self.stage_source(select_from)
+        if not isinstance(select_from, Table):
             select_from = selection_table
-
-        assert isinstance(select_from, Table)
 
         # define the number of element to sample
         total_query = (
@@ -1570,7 +1565,7 @@ class GoldSelector(GoldDoerFromVectors):
         selection_indices = self.get_selection_indices(
             selection_table,
             value,
-            self.selection_key,
+            self.result_key,
             restrict_to=restrict_to,
             restriction_idx_key=restriction_idx_key,
         )
@@ -1580,7 +1575,7 @@ class GoldSelector(GoldDoerFromVectors):
             # make sure already selected samples are already flagged out
             set_value_to_idx_rows(
                 table=selection_table,
-                col_expr=get_expr_from_column_name(selection_table, self.selection_key),
+                col_expr=get_expr_from_column_name(selection_table, self.result_key),
                 idx_expr=selection_table.idx,
                 indices=selection_indices,
                 value=value,
@@ -1619,7 +1614,7 @@ class GoldSelector(GoldDoerFromVectors):
             )
 
         selected_count = len(
-            self.get_selection_indices(selection_table, value, self.selection_key)
+            self.get_selection_indices(selection_table, value, self.result_key)
         )
         logger.info(
             f"Selection table populated {selected_count} rows with value {value} at {self.table_path}"
@@ -1793,7 +1788,7 @@ class GoldSelector(GoldDoerFromVectors):
             already_selected_count = self.get_selection_count(
                 table=selection_table,
                 value=value,
-                selection_key=self.selection_key,
+                selection_key=self.result_key,
                 restrict_to=restrict_to,
                 restriction_idx_key=restriction_idx_key,
             )
@@ -1838,7 +1833,7 @@ class GoldSelector(GoldDoerFromVectors):
                         label: self.get_selection_count(
                             selection_table,
                             value,
-                            self.selection_key,
+                            self.result_key,
                             self.label_key,
                             label,
                             restrict_to=restrict_to,
@@ -1886,7 +1881,7 @@ class GoldSelector(GoldDoerFromVectors):
                         self.get_selection_count(
                             table=selection_table,
                             value=value,
-                            selection_key=self.selection_key,
+                            selection_key=self.result_key,
                             label_key=self.label_key,
                             label_value=label_value,
                             restrict_to=restrict_to,
@@ -1925,7 +1920,7 @@ class GoldSelector(GoldDoerFromVectors):
                 # after the first loop, labels with lower population might are allowed to be sampled again.
                 force_all_labels = False
                 already_selected_count = self.get_selection_count(
-                    selection_table, value=value, selection_key=self.selection_key
+                    selection_table, value=value, selection_key=self.result_key
                 )
 
         else:
@@ -1974,7 +1969,7 @@ class GoldSelector(GoldDoerFromVectors):
             ValueError: If `select_count` exceeds the number of available unique data points in the dataset.
             ValueError: If no more samples are available for selection but the selection is not complete.
         """
-        selection_col = get_expr_from_column_name(selection_table, self.selection_key)
+        selection_col = get_expr_from_column_name(selection_table, self.result_key)
         vectorized_col = get_expr_from_column_name(select_from, self.vectorized_key)
 
         # define the number of samples to select from the already sampled ones for the label
@@ -1984,7 +1979,7 @@ class GoldSelector(GoldDoerFromVectors):
         already_selected_count = self.get_selection_count(
             table=selection_table,
             value=value,
-            selection_key=self.selection_key,
+            selection_key=self.result_key,
             label_key=self.label_key,
             label_value=label_value,
             restrict_to=restrict_to,
@@ -1996,7 +1991,7 @@ class GoldSelector(GoldDoerFromVectors):
         available_samples_for_selection_count = self.get_selection_count(
             table=selection_table,
             value=None,
-            selection_key=self.selection_key,
+            selection_key=self.result_key,
             label_key=self.label_key,
             label_value=label_value,
             restrict_to=restrict_to,
@@ -2148,7 +2143,7 @@ class GoldSelector(GoldDoerFromVectors):
                     already_selected_vector_indices = self.get_selection_indices(
                         selection_table,
                         value=value,
-                        selection_key=self.selection_key,
+                        selection_key=self.result_key,
                         label_key=self.label_key,
                         label_value=label_value,
                         idx_key="idx_vector",
@@ -2207,7 +2202,7 @@ class GoldSelector(GoldDoerFromVectors):
                 current_selected_count = self.get_selection_count(
                     table=selection_table,
                     value=value,
-                    selection_key=self.selection_key,
+                    selection_key=self.result_key,
                     label_key=self.label_key,
                     label_value=label_value,
                     restrict_to=restrict_to,
@@ -2300,7 +2295,7 @@ class GoldSelector(GoldDoerFromVectors):
             count = self.get_selection_count(
                 table=selection_table,
                 value=None,
-                selection_key=self.selection_key,
+                selection_key=self.result_key,
                 label_key=self.label_key,
                 label_value=label,
                 restrict_to=restrict_to,
@@ -2342,7 +2337,7 @@ class GoldSelector(GoldDoerFromVectors):
             label: self.get_selection_count(
                 table=selection_table,
                 value=value,
-                selection_key=self.selection_key,
+                selection_key=self.result_key,
                 label_key=self.label_key,
                 label_value=label,
                 restrict_to=restrict_to,
@@ -2351,7 +2346,7 @@ class GoldSelector(GoldDoerFromVectors):
             + self.get_selection_count(
                 table=selection_table,
                 value=None,
-                selection_key=self.selection_key,
+                selection_key=self.result_key,
                 label_key=self.label_key,
                 label_value=label,
                 restrict_to=restrict_to,

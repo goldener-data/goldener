@@ -7,6 +7,7 @@ or splitting multilabel samples into independent labels).
 
 import math
 from collections import defaultdict
+from dataclasses import dataclass
 from numbers import Real
 from typing import Any, Iterable, Literal, TypeVar
 
@@ -92,6 +93,18 @@ _INTEGER_DTYPES = (
 )
 
 
+@dataclass
+class ValidateBatchedTensorOptions:
+    """Options for validating a batched tensor."""
+
+    dim: int | None = None
+    batch_size: int | None = None
+    kind: Literal["integer", "floating"] = "floating"
+    allow_none: bool = False
+    require_nonnegative: bool = False
+    allow_zero: bool = True
+
+
 def validate_batched_tensor(
     tensor: torch.Tensor | None,
     dim: int | None,
@@ -174,6 +187,7 @@ def validate_batched_tensor(
         raise ValueError(f"{name} must contain only {requirement} values.")
 
     return tensor
+
 
 def check_x_and_y_shapes(x_shape: tuple[int, ...], y_shape: tuple[int, ...]) -> None:
     """Check compatibility of shapes of x and y tensors.

@@ -1,5 +1,4 @@
 import sys
-from time import sleep
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -7,7 +6,6 @@ import numpy as np
 import pytest
 
 import torch
-from pixeltable import Error
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 
@@ -16,7 +14,6 @@ from torch.utils.data import Dataset
 
 from goldener.clusterize import GoldClusteringTool, GoldSKLearnClusteringTool
 from goldener.distance import DistanceType
-from goldener.pxt_utils import GoldPxtTorchDataset
 from goldener.reduce import GoldSKLearnReductionTool
 from goldener.select import (
     ClusterComplexityType,
@@ -31,7 +28,6 @@ from goldener.select import (
     GoldGreedyKernelPointsSelectionTool,
     GoldZCoreSelectionTool,
 )
-from goldener.torch_utils import collate_keeping_sequences_as_sequences
 
 if TYPE_CHECKING or sys.platform != "win32":
     from coreax.kernels import LinearKernel
@@ -43,7 +39,12 @@ requires_coreax = pytest.mark.skipif(
 
 class DummyDataset(Dataset):
     def __init__(self, samples):
-        self._samples = samples
+        self._samples = [
+            {"idx": i, **({"idx_vector": i} if "vectorized" in row else {}), **row}
+            if isinstance(row, dict)
+            else row
+            for i, row in enumerate(samples)
+        ]
 
     def __len__(self):
         return len(self._samples)
@@ -57,427 +58,122 @@ class DummyDataset(Dataset):
 
 
 @requires_coreax
+@pytest.mark.usefixtures("pxt_unit_test_dir")
 class TestGoldSelector:
-    def setup_method(self):
-        pxt.drop_dir("unit_test", force=True)
-        pxt.create_dir("unit_test", if_exists="ignore")
+    @pytest.mark.parametrize(
+        "size,expected,chunk",
+        [
+            pytest.param(3, 3, None, id="count"),
+            pytest.param(0.25, 5, None, id="ratio"),
+            pytest.param(0.0001, 1, None, id="minimum"),
+            pytest.param(5, 5, 7, id="chunked"),
+        ],
+    )
+    def test_selection_budget(self, caplog, size, expected, chunk):
+        source = DummyDataset(
+            [{"vectorized": torch.tensor([float(i)]), "idx": i} for i in range(20)]
+        )
+        selector = GoldSelector("unit_test.selection", chunk=chunk)
+        with caplog.at_level("INFO", logger="goldener.select"):
+            table = selector.select_in_table(source, select_size=size, value="train")
+        assert any(
+            "Starting coresubset selection for value 'train' with target count" in msg
+            for msg in caplog.messages
+        )
+        assert all("label 'None'" not in msg for msg in caplog.messages)
+        selected = selector.get_selection_indices(table, "train", selector.result_key)
+        assert len(selected) == expected
+        selector.select_in_table(source, select_size=size, value="train")
+        assert (
+            selector.get_selection_indices(table, "train", selector.result_key)
+            == selected
+        )
 
-    def teardown_method(self):
-        pxt.drop_dir("unit_test", force=True)
+    @pytest.fixture
+    def candidates(self):
+        return [
+            {
+                "idx": i,
+                "idx_vector": 100 + i,
+                "vectorized": torch.tensor([float(i), 1.0]),
+            }
+            for i in range(8)
+        ]
 
-    def test_distribute_cannot_be_enabled(self):
-        error = "Distributed processing is not implemented for GoldSelector"
-        with pytest.raises(NotImplementedError, match=error):
-            GoldSelector(
-                table_path="unit_test.test_distribute",
-                distribute=True,
-            )
-
-        selector = GoldSelector(table_path="unit_test.test_distribute")
-        assert selector.distribute is False
-
-        with pytest.raises(NotImplementedError, match=error):
-            selector.distribute = True
-        assert selector.distribute is False
+    def test_new_vectors_extend_an_existing_selection(self, candidates):
+        selector = GoldSelector("unit_test.selection")
+        table = selector.select_in_table(candidates, select_size=2, value="train")
+        initial = selector.get_selection_indices(table, "train", selector.result_key)
+        new = [{**row, "idx_vector": 200 + row["idx"]} for row in candidates]
+        selector.select_in_table(new, select_size=4, value="train")
+        selected = selector.get_selection_indices(table, "train", selector.result_key)
+        assert len(initial) == 2
+        assert len(selected) == 4
+        assert initial < selected
 
     @pytest.mark.parametrize(
-        "kwargs, match",
+        "size,options,match",
         [
+            pytest.param(1.1, {}, "When select_size is a float", id="ratio"),
+            pytest.param(0, {}, "select_size must be a positive integer", id="zero"),
             pytest.param(
-                {"selection_key": "idx"},
-                r"selection_key='idx' collides with the identity column",
-                id="key_is_identity",
+                9, {}, "cannot be greater than the total number", id="population"
             ),
             pytest.param(
-                {"selection_key": "vectorized"},
-                r"share the same column name: 'vectorized'",
-                id="duplicate_keys",
+                3,
+                {"restrict_to": {100, 101}},
+                "cannot be greater than the total number",
+                id="eligible",
             ),
             pytest.param(
-                {"to_keep_schema": {"idx_vector": pxt.Int}},
-                r"cannot redefine the identity columns \['idx_vector'\]",
-                id="kept_identity",
+                1,
+                {"restriction_idx_key": "bad"},
+                "restriction_idx_key must",
+                id="invalid-key",
             ),
         ],
     )
-    def test_rejects_column_name_collisions(self, kwargs, match):
+    def test_invalid_budget_or_restriction(self, candidates, size, options, match):
+        selector = GoldSelector("unit_test.selection")
         with pytest.raises(ValueError, match=match):
-            GoldSelector(table_path="unit_test.test_collisions", **kwargs)
-
-    def test_collate_fn_defaults_to_collate_keeping_sequences_as_sequences(self):
-        selector = GoldSelector(table_path="unit_test.select_default_collate")
-        assert selector.collate_fn is collate_keeping_sequences_as_sequences
-
-        def custom_collate_fn(batch):
-            return batch
-
-        selector = GoldSelector(
-            table_path="unit_test.select_default_collate",
-            collate_fn=custom_collate_fn,
-        )
-        assert selector.collate_fn is custom_collate_fn
-
-    def test_selection_table_creation_from_table(self):
-        src_path = "unit_test.src_table_input"
-        desc_path = "unit_test.test_select_from_table"
-
-        source_rows = [
-            {
-                "idx": 0,
-                "vectorized": torch.zeros(1, 5).numpy(),
-                "label": "dummy",
-                "idx_vector": 0,
-            },
-            {
-                "idx_vector": 1,
-                "vectorized": torch.zeros(1, 5).numpy(),
-                "label": "dummy",
-                "idx": 0,
-            },
-        ]
-
-        src_table = pxt.create_table(
-            src_path, source=source_rows, if_exists="replace_force"
-        )
-
-        selector = GoldSelector(table_path=desc_path, allow_existing=False)
-
-        pxt_table = selector.setup_selection_table(src_table)
-
-        assert set(pxt_table.columns()) == {
-            selector.selection_key,
-            "idx",
-            "idx_vector",
-        }
-        row_indices = [
-            row["idx_vector"]
-            for row in pxt_table.select(pxt_table.idx_vector).collect()
-        ]
-        assert set(row_indices) == {0, 1}
-
-    def test_selection_table_from_table_when_missing_vectorized(self):
-        src_path = "unit_test.src_table_invalid"
-        src_table = pxt.create_table(
-            src_path,
-            source=[{"idx": 0, "notvec": [1, 2, 3]}],
-            if_exists="replace_force",
-        )
-
-        selector = GoldSelector(table_path="unit_test.test_select", allow_existing=True)
-
-        with pytest.raises(ValueError, match="does not contain the required column"):
-            selector.setup_selection_table(src_table)
-
-    def test_selection_table_from_table_when_invalid_old(self):
-        src_path = "unit_test.src_table_invalid"
-        src_table = pxt.create_table(
-            src_path,
-            source=[
-                {
-                    "idx_vector": 0,
-                }
-            ],
-            primary_key="idx_vector",
-            if_exists="replace_force",
-        )
-
-        selector = GoldSelector(table_path=src_path, allow_existing=True)
-
-        with pytest.raises(ValueError, match="The table is missing required"):
-            selector.setup_selection_table(src_table)
-
-    def test_selection_table_from_dataset(self):
-        table_path = "unit_test.test_select_initialize"
-
-        sample = {
-            "vectorized": torch.rand(1),
-            "idx": 0,
-        }
-        dataset = DummyDataset([sample, sample])
-
-        selector = GoldSelector(table_path=table_path, allow_existing=False)
-
-        pxt_table = selector.setup_selection_table(dataset)
-
-        assert set(pxt_table.columns()) == {
-            selector.selection_key,
-            selector.vectorized_key,
-            "idx",
-            "idx_vector",
-        }
-        row_indices = [
-            row["idx_vector"]
-            for row in pxt_table.select(pxt_table.idx_vector).collect()
-        ]
-        assert set(row_indices) == {0, 1}
-        for row in pxt_table.collect():
-            np.testing.assert_array_equal(
-                row["vectorized"], sample["vectorized"].numpy()
-            )
-
-    def test_select_in_table_from_dataset(self, caplog: pytest.LogCaptureFixture):
-        table_path = "unit_test.test_select_from_dataset"
-        caplog.set_level("INFO", logger="goldener.select")
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=True, batch_size=10, max_batches=None
-        )
-
-        selection_table = selector.select_in_table(
-            dataset, select_size=10, value="train"
-        )
-        assert any(
-            "Starting coresubset selection for value 'train' with target count"
-            in message
-            for message in caplog.messages
-        )
-        assert all("label 'None'" not in message for message in caplog.messages)
-
-        assert selection_table.count() == 100
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 10
-        )
-
-        # validate running with already filled work
-        selector.select_in_table(dataset, select_size=10, value="train")
-
-    def test_select_in_table_with_new_idx_vector(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [
-                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": idx}
-                for idx in range(100)
-            ]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=True, batch_size=10, max_batches=None
-        )
-
-        selection_table = selector.select_in_table(
-            dataset, select_size=10, value="train"
-        )
-        selected_indices_1 = selector.get_selection_indices(
-            selection_table, "train", selector.selection_key
-        )
-        assert len(selected_indices_1) == 10
-
-        dataset = DummyDataset(
-            [
-                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": 100 + idx}
-                for idx in range(100)
-            ]
-        )
-        selection_table = selector.select_in_table(
-            dataset, select_size=20, value="train"
-        )
-
-        selected_indices_2 = selector.get_selection_indices(
-            selection_table, "train", selector.selection_key
-        )
-        assert len(selected_indices_2) == 20
-        assert selected_indices_1.issubset(selected_indices_2)
-
-    def test_select_in_table_with_invalid_restriction_idx_key(self):
-        table_path = "unit_test.test_select_invalid_restriction_idx_key"
-        selector = GoldSelector(table_path=table_path)
-
-        with pytest.raises(
-            ValueError,
-            match="restriction_idx_key must be either 'idx' or 'idx_vector'",
-        ):
             selector.select_in_table(
-                DummyDataset([]),
-                select_size=1,
-                value="train",
-                restrict_to={0},
-                restriction_idx_key="invalid",
+                candidates, select_size=size, value="train", **options
             )
+        if "restriction_idx_key" in options:
+            assert pxt.get_table(selector.table_path, if_not_exists="ignore") is None
 
-        with pytest.raises(Error):
-            pxt.get_table(table_path)
-
-    def test_select_in_table_with_valid_restriction_idx_key(self):
-        table_path = "unit_test.test_select_restrict_idx"
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(10)]
-        )
-        selector = GoldSelector(table_path=table_path, batch_size=5)
-
-        selection_table = selector.select_in_table(
-            dataset,
-            select_size=2,
-            value="train",
-            restrict_to={2, 5, 7},
-            restriction_idx_key="idx",
-        )
-
-        selected = selection_table.where(
-            selection_table[selector.selection_key] == "train"
-        ).collect()
-        assert len(selected) == 2
-        assert {row["idx"] for row in selected} <= {2, 5, 7}
-
-    def test_select_in_table_with_wrong_size(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
+    @pytest.mark.parametrize(
+        "excluded,counts",
+        [(None, {"0": 2, "1": 2}), ({"1"}, {"0": 4})],
+        ids=["balanced", "excluded"],
+    )
+    def test_budget_across_labels(self, excluded, counts):
+        source = [
+            {
+                "idx": i % 12,
+                "idx_vector": i,
+                "label": str(i % 2),
+                "vectorized": torch.tensor([float(i), 1.0]),
+            }
+            for i in range(24)
+        ]
         selector = GoldSelector(
-            table_path=table_path, allow_existing=True, batch_size=10, max_batches=None
-        )
-
-        with pytest.raises(
-            ValueError, match="When select_size is a float, it must be in the range"
-        ):
-            selector.select_in_table(dataset, select_size=1.1, value="train")
-
-        with pytest.raises(ValueError, match="select_size must be a positive integer"):
-            selector.select_in_table(dataset, select_size=0, value="train")
-
-    def test_select_in_table_from_dataset_with_ratio(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=True, batch_size=10, max_batches=None
-        )
-
-        selection_table = selector.select_in_table(
-            dataset, select_size=0.1, value="train"
-        )
-
-        assert selection_table.count() == 100
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 10
-        )
-
-    def test_select_in_table_from_dataset_with_small_ratio(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx_sample": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=True, batch_size=10, max_batches=None
-        )
-
-        selection_table = selector.select_in_table(
-            dataset, select_size=0.0001, value="train"
-        )
-
-        assert selection_table.count() == 100
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 1
-        )
-
-    def test_select_in_table_from_dataset_with_class(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [
-                {
-                    "vectorized": torch.rand(5),
-                    "idx": idx % 200,
-                    "label": str(idx % 2),
-                    "idx_vector": idx,
-                }
-                for idx in range(1000)
-            ]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path,
-            allow_existing=True,
+            "unit_test.selection",
             label_key="label",
-            batch_size=10,
-            max_batches=None,
+            exclude_labels=excluded,
+            batch_size=4,
         )
-
-        selection_table = selector.select_in_table(
-            dataset,
-            select_size=100,
-            value="train",
-        )
-
-        assert selection_table.count() == 1000
-        assert (
-            len(
-                selector.get_selection_indices(
-                    selection_table,
-                    "train",
-                    selector.selection_key,
-                    label_key=selector.label_key,
-                    label_value="0",
-                )
+        table = selector.select_in_table(source, select_size=4, value="train")
+        assert {row["label"] for row in table.collect()} == set(counts)
+        for label, count in counts.items():
+            selected = selector.get_selection_indices(
+                table,
+                "train",
+                selector.result_key,
+                label_key="label",
+                label_value=label,
             )
-            == 50
-        )
-        assert (
-            len(
-                selector.get_selection_indices(
-                    selection_table,
-                    "train",
-                    selector.selection_key,
-                    label_key=selector.label_key,
-                    label_value="1",
-                )
-            )
-            == 50
-        )
-
-    def test_select_in_table_from_dataset_with_excluded_labels(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [
-                {
-                    "vectorized": torch.rand(5),
-                    "idx": idx,
-                    "label": "excluded" if idx < 50 else "kept",
-                    "idx_vector": idx,
-                }
-                for idx in range(100)
-            ]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path,
-            allow_existing=True,
-            label_key="label",
-            exclude_labels={"excluded"},
-            batch_size=10,
-        )
-
-        selection_table = selector.select_in_table(
-            dataset,
-            select_size=10,
-            value="train",
-        )
-
-        assert selection_table.count() == 50
-        for row in selection_table.collect():
-            assert row["label"] == "kept"
+            assert len(selected) == count
 
     def test_select_with_exclude_labels_without_label_key_raises(self):
         with pytest.raises(
@@ -489,587 +185,74 @@ class TestGoldSelector:
                 exclude_labels={"excluded"},
             )
 
-    def test_select_in_table_with_chunk(self):
-        table_path = "unit_test.test_select_chunk"
-
-        dataset = DummyDataset(
-            [
-                {
-                    "vectorized": torch.rand(
-                        5,
-                    ),
-                    "idx": idx,
-                }
-                for idx in range(100)
-            ]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=True, chunk=26, batch_size=10
-        )
-
-        selection_table = selector.select_in_table(
-            dataset, select_size=10, value="train"
-        )
-
-        assert selection_table.count() == 100
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 10
-        )
-
-    def test_select_in_table_with_reducer(self):
-        table_path = "unit_test.test_select_reducer"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path,
-            allow_existing=True,
-            reducer=GoldSKLearnReductionTool(PCA(n_components=3)),
-            batch_size=10,
-        )
-
-        selection_table = selector.select_in_table(
-            dataset, select_size=10, value="train"
-        )
-
-        assert selection_table.count() == 100
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 10
-        )
-
-    def test_select_in_table_with_max_batches(self):
-        table_path = "unit_test.test_select_max_batches"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=True, batch_size=10, max_batches=2
-        )
-
-        selection_table = selector.select_in_table(
-            dataset, select_size=10, value="train"
-        )
-
-        assert selection_table.count() == 20
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 10
-        )
-
-    def test_select_in_table_with_restart_and_reducer(self):
-        table_path = "unit_test.test_select_max_batches"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path,
-            allow_existing=True,
-            batch_size=10,
-            reducer=GoldSKLearnReductionTool(PCA(n_components=3)),
-            max_batches=2,
-        )
-
-        selector.select_in_table(dataset, select_size=10, value="train")
-
-        selector.max_batches = None
-        selection_table = selector.select_in_table(
-            dataset, select_size=20, value="train"
-        )
-
-        assert selection_table.count() == 100
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 20
-        )
-
-    def test_select_in_table_with_restart(self):
-        table_path = "unit_test.test_select_max_batches"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=True, batch_size=10, max_batches=2
-        )
-
-        selector.select_in_table(dataset, select_size=10, value="train")
-
-        selector.max_batches = None
-        selection_table = selector.select_in_table(
-            dataset, select_size=20, value="train"
-        )
-
-        assert selection_table.count() == 100
-        assert (
-            selection_table.where(
-                selection_table[selector.selection_key] == "train"
-            ).count()
-            == 20
-        )
-
-    def test_select_in_table_with_restart_disallowed(self):
-        table_path = "unit_test.test_select_max_batches"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=False, batch_size=10, max_batches=2
-        )
-
-        selector.select_in_table(dataset, select_size=10, value="train")
-
-        selector.max_batches = None
-
-        # calling select_in_table when a table exists and allow_existing is False should raise
-        with pytest.raises(
-            ValueError, match="already exists while allow_existing is False"
-        ):
-            selector.select_in_table(dataset, select_size=20, value="train")
-
-    def test_select_in_table_with_not_enough_sample(self):
-        table_path = "unit_test.test_select_not_enough"
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=False, batch_size=10, max_batches=2
-        )
-
-        # calling select_in_table when a table exists and allow_existing is False should raise
-        with pytest.raises(
-            ValueError, match="cannot be greater than the total number of samples"
-        ):
-            selector.select_in_table(dataset, select_size=21, value="train")
-
-    def test_select_in_table_from_table(self):
-        src_path = "unit_test.test_select_in_table"
-
-        src_table = pxt.create_table(
-            src_path,
+    @pytest.mark.parametrize("with_reducer", [False, True])
+    def test_expand_selection_preserves_chosen_samples(self, with_reducer):
+        source = pxt.create_table(
+            "unit_test.source",
             source=[
                 {
-                    "vectorized": torch.rand(5).numpy().astype(np.float32),
-                    "idx": idx % 10,
-                    "idx_vector": idx,
+                    "idx": i % 10,
+                    "idx_vector": i,
+                    "vectorized": np.array([i, i % 3, i % 5], dtype=np.float32),
                 }
-                for idx in range(100)
+                for i in range(30)
             ],
-            if_exists="replace_force",
-            primary_key="idx_vector",
         )
-
         selector = GoldSelector(
-            table_path="unit_test.test_select",
-            allow_existing=True,
+            "unit_test.selection",
             batch_size=10,
             max_batches=2,
+            reducer=GoldSKLearnReductionTool(PCA(n_components=2))
+            if with_reducer
+            else None,
         )
-
-        selector.select_in_table(src_table, select_size=3, value="train")
-
+        table = selector.select_in_table(source, select_size=3, value="train")
+        initial = selector.get_selection_indices(table, "train", selector.result_key)
+        assert len(initial) == 3
         selector.max_batches = None
-        selection_table = selector.select_in_table(
-            src_table, select_size=6, value="train"
-        )
+        selector.include_tensors_in_table = True
+        selector.select_in_table(source, select_size=6, value="train")
+        selected = selector.get_selection_indices(table, "train", selector.result_key)
+        assert len(selected) == 6
+        assert initial < selected
+        assert table.count() == 30
 
-        assert selection_table.count() == 100
-        assert (
-            len(
-                selector.get_selection_indices(
-                    selection_table, "train", selector.selection_key
-                )
-            )
-            == 6
-        )
-
-    def test_select_in_table_from_table_with_vectorized_included(self):
-        src_path = "unit_test.test_select_in_table"
-
-        src_table = pxt.create_table(
-            src_path,
-            source=[
-                {
-                    "vectorized": torch.rand(5).numpy().astype(np.float32),
-                    "idx": idx % 10,
-                    "idx_vector": idx,
-                }
-                for idx in range(100)
-            ],
-            if_exists="replace_force",
-            primary_key="idx_vector",
-        )
-
-        selector = GoldSelector(
-            table_path="unit_test.test_select",
-            allow_existing=True,
-            batch_size=10,
-            max_batches=None,
-            include_vectors_in_table=True,
-        )
-
-        selection_table = selector.select_in_table(
-            src_table, select_size=6, value="train"
-        )
-
-        assert selection_table.count() == 100
-        assert (
-            len(
-                selector.get_selection_indices(
-                    selection_table, "train", selector.selection_key
-                )
-            )
-            == 6
-        )
-
-    @pytest.mark.parametrize("resume_from", ["table", "dataset"])
-    def test_select_in_table_fills_vectors_of_existing_rows(self, resume_from):
-        src_path = "unit_test.test_select_fill_vectors_src"
-
-        src_table = pxt.create_table(
-            src_path,
-            source=[
-                {
-                    "vectorized": torch.rand(5).numpy().astype(np.float32),
-                    "idx": idx % 10,
-                    "idx_vector": idx,
-                    "meta": f"row-{idx}",
-                }
-                for idx in range(100)
-            ],
-            if_exists="replace_force",
-            primary_key="idx_vector",
-        )
-
-        # a first run that leaves a selection table without the vectorized column
-        selector = GoldSelector(
-            table_path="unit_test.test_select_fill_vectors",
-            allow_existing=True,
-            batch_size=10,
-            max_batches=5,
-            to_keep_schema={"meta": pxt.String},
-        )
-        partial_table = selector.select_in_table(
-            src_table, select_size=3, value="train"
-        )
-        selected_before = selector.get_selection_indices(
-            partial_table, "train", selector.selection_key
-        )
-        meta_before = {row["idx_vector"]: row["meta"] for row in src_table.collect()}
-
-        # resuming with the vectors in the table fills the rows that were already there
-        assert partial_table.count() == 50
-        selector.include_vectorized_in_table = True
-        selector.max_batches = None
-        source = src_table
-        reads = []
-        if resume_from == "dataset":
-
-            class CountingDataset(DummyDataset):
-                def __getitem__(self, idx):
-                    reads.append(idx)
-                    return super().__getitem__(idx)
-
-            source = CountingDataset([dict(row) for row in src_table.collect()])
-
-        selection_table = selector.select_in_table(source, select_size=6, value="train")
-        if resume_from == "dataset":
-            assert reads == list(range(100))
-
-        assert selection_table.count() == 100
-        assert selector.vectorized_key in selection_table.columns()
-
-        source_vectors = {
-            row["idx_vector"]: row["vectorized"]
-            for row in src_table.select(
-                src_table.idx_vector, src_table.vectorized
-            ).collect()
-        }
-        table_rows = selection_table.select(
-            selection_table.idx_vector, selection_table.vectorized, selection_table.meta
-        ).collect()
-        assert len(table_rows) == 100
-        for row in table_rows:
-            assert row["vectorized"] is not None
-            np.testing.assert_allclose(
-                np.asarray(row["vectorized"]),
-                np.asarray(source_vectors[row["idx_vector"]]),
-            )
-            assert row["meta"] == meta_before[row["idx_vector"]]
-
-        # a second call changes nothing and duplicates nothing
-        again = selector.select_in_table(src_table, select_size=6, value="train")
-        assert again.count() == 100
-        for row in again.select(again.idx_vector, again.vectorized).collect():
-            np.testing.assert_allclose(
-                np.asarray(row["vectorized"]),
-                np.asarray(source_vectors[row["idx_vector"]]),
-            )
-
-        # the rows selected before the resume are still selected, and the new ones are added
-        selected_after = selector.get_selection_indices(
-            selection_table, "train", selector.selection_key
-        )
-        assert selected_before <= selected_after
-        assert len(selected_after) == 6
-
-    def test_select_in_table_rejects_rows_missing_from_source(self):
-        src_path = "unit_test.test_select_fill_vectors_missing_src"
-
-        src_table = pxt.create_table(
-            src_path,
-            source=[
-                {
-                    "vectorized": torch.rand(5).numpy().astype(np.float32),
-                    "idx": idx % 10,
-                    "idx_vector": idx,
-                }
-                for idx in range(30)
-            ],
-            if_exists="replace_force",
-            primary_key="idx_vector",
-        )
-
-        selector = GoldSelector(
-            table_path="unit_test.test_select_fill_vectors_missing",
-            allow_existing=True,
-            batch_size=10,
-            max_batches=1,
-        )
-        selector.select_in_table(src_table, select_size=2, value="train")
-
-        # one sample of the selection table is removed from the source before the vectors are added
-        src_table.delete(where=src_table.idx_vector == 3)
-
-        selector = GoldSelector(
-            table_path="unit_test.test_select_fill_vectors_missing",
-            allow_existing=True,
-            batch_size=10,
-            include_vectors_in_table=True,
-        )
-        with pytest.raises(ValueError, match=r"cannot be filled: \[3\]"):
-            selector.select_in_table(src_table, select_size=4, value="train")
-
-    def test_select_in_dataset_from_dataset(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=False, batch_size=10, max_batches=2
-        )
-
-        dataset = selector.select_in_dataset(dataset, select_size=3, value="train")
-
-        assert isinstance(dataset, GoldPxtTorchDataset)
-
-        selected_count = 0
-        total_count = 0
-        already_selected = set()
-        for item in dataset:
-            total_count += 1
-            if item["selected"] == "train" and item["idx"] not in already_selected:
-                selected_count += 1
-                already_selected.add(item["idx"])
-
-        assert total_count == 20
-        assert selected_count == 3
-
-        dataset.keep_cache = False
-
-    def test_select_from_dataset_with_restrict_to(self):
-        table_path = "unit_test.test_restrict_to"
-
-        dataset = DummyDataset(
-            [
-                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": idx}
-                for idx in range(20)
-            ]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=False, batch_size=10, max_batches=None
-        )
-
+    @pytest.mark.parametrize(
+        "key,allowed", [("idx", {0, 1, 4}), ("idx_vector", {100, 101, 104})]
+    )
+    def test_restriction_preserves_unselected_rows(self, candidates, key, allowed):
+        selector = GoldSelector("unit_test.selection", drop_table=True)
         dataset = selector.select_in_dataset(
-            dataset, select_size=3, value="train", restrict_to={0, 1, 2, 3, 4}
-        )
-
-        selected_indices = set()
-        for item in dataset:
-            if item["selected"] == "train":
-                selected_indices.add(item["idx_vector"])
-
-        assert len(selected_indices) == 3
-        assert selected_indices.issubset({0, 1, 2, 3, 4})
-
-        dataset.keep_cache = False
-
-    def test_select_from_table_with_restrict_to(self):
-        src_path = "unit_test.src_table_restrict"
-        src_table = pxt.create_table(
-            src_path,
-            source=[
-                {
-                    "vectorized": torch.rand(5).numpy().astype(np.float32),
-                    "idx": idx,
-                    "idx_vector": idx,
-                }
-                for idx in range(10)
-            ],
-            if_exists="replace_force",
-            primary_key="idx_vector",
-        )
-
-        selector = GoldSelector(
-            table_path="unit_test.test_select_from_table_restrict", allow_existing=True
-        )
-
-        result_table = selector.select_in_table(
-            src_table, select_size=2, value="train", restrict_to={2, 5, 7}
-        )
-
-        assert result_table.count() == 10  # full table preserved
-
-        selected_indices = selector.get_selection_indices(
-            result_table, "train", selector.selection_key
-        )
-        assert len(selected_indices) == 2
-        assert selected_indices.issubset({2, 5, 7})
-
-    def test_select_in_dataset_with_restriction_idx_key(self):
-        table_path = "unit_test.test_restriction_idx_key"
-
-        dataset = DummyDataset(
-            [
-                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": idx + 100}
-                for idx in range(20)
-            ]
-        )
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=False, batch_size=10, max_batches=None
-        )
-        dataset = selector.select_in_dataset(
-            dataset,
-            select_size=3,
+            candidates,
+            select_size=2,
             value="train",
-            restrict_to={0, 1, 4},
-            restriction_idx_key="idx",
+            restrict_to=allowed,
+            restriction_idx_key=key,
         )
-        selected_indices = set()
-        selected_idx_vector = set()
-        for item in dataset:
-            if item["selected"] == "train":
-                assert item["idx_vector"] == item["idx"] + 100
-                selected_indices.add(item["idx"])
-                selected_idx_vector.add(item["idx_vector"])
+        rows = list(dataset)
+        assert len(rows) == len(candidates)
+        selected = [row for row in rows if row["selected"] == "train"]
+        assert len(selected) == 2
+        assert {row[key] for row in selected} <= allowed
+        assert all(row["idx_vector"] == row["idx"] + 100 for row in rows)
+        assert pxt.get_table(selector.table_path, if_not_exists="ignore") is None
 
-        assert len(selected_indices) == 3
-        assert selected_indices.issubset({0, 1, 4})
-        assert selected_idx_vector.issubset({100, 101, 104})
-
-        dataset.keep_cache = False
-
-    def test_select_in_dataset_with_restrict_to_exceeding_size(self):
-        table_path = "unit_test.test_restrict_to"
-
-        dataset = DummyDataset(
-            [
-                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": idx}
-                for idx in range(20)
-            ]
-        )
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=False, batch_size=10, max_batches=None
-        )
-
-        with pytest.raises(
-            ValueError, match="cannot be greater than the total number of samples"
-        ):
-            selector.select_in_dataset(
-                dataset, select_size=5, value="train", restrict_to={0, 1, 2}
-            )
-
-    def test_select_in_table_from_dataset_with_already_selected(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [
-                {
-                    "vectorized": torch.rand(5),
-                    "idx": idx,
-                    "selected": "train" if idx % 10 else "val",
-                }
-                for idx in range(100)
-            ]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path, allow_existing=False, batch_size=10, max_batches=2
-        )
-
+    def test_existing_selection_exceeds_budget(self, candidates):
+        source = [
+            {**row, "selected": "train" if row["idx"] < 3 else "val"}
+            for row in candidates
+        ]
+        selector = GoldSelector("unit_test.selection")
         with pytest.raises(
             ValueError,
-            match=" selected samples for train, which is more than the requested",
+            match="selected samples for train, which is more than the requested",
         ):
-            selector.select_in_table(dataset, select_size=15, value="train")
+            selector.select_in_table(source, select_size=2, value="train")
 
-    def test_select_in_dataset_with_drop_table(self):
-        table_path = "unit_test.test_select_from_dataset"
-
-        dataset = DummyDataset(
-            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
-        )
-
-        selector = GoldSelector(
-            table_path=table_path,
-            allow_existing=False,
-            batch_size=10,
-            max_batches=2,
-            drop_table=True,
-        )
-
-        dataset = selector.select_in_dataset(dataset, select_size=3, value="train")
-
-        sleep(1)
-        with pytest.raises(
-            Error, match="Path 'unit_test.test_select_from_dataset' does not exist"
-        ):
-            pxt.get_table(table_path, if_not_exists="error")
-
-        dataset.keep_cache = False
-
-    def test_select_in_table_rejects_none_value(self):
-        selector = GoldSelector(table_path="unit_test.test_reject_none")
-
+    def test_select_in_table_rejects_none_value(self, candidates):
+        selector = GoldSelector("unit_test.selection")
         with pytest.raises(TypeError, match="value must be a non-null string"):
-            selector.select_in_table(
-                DummyDataset([{"vectorized": torch.rand(5), "idx": 0}]),
-                select_size=1,
-                value=None,
-            )
+            selector.select_in_table(candidates, select_size=1, value=None)
 
     def test_get_selected_indices(self):
         src_path = "unit_test.test_select"

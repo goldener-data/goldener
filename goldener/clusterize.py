@@ -478,6 +478,11 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
 class GoldClusterizer(GoldDoerFromVectors):
     """Cluster data points from vectorized samples.
 
+    Table rows or collated dictionaries must include nonnegative integer IDs
+    `idx` (sample, may repeat) and `idx_vector` (unique), plus one finite floating-point
+    vector per row under `vectorized_key`. Batches have shape `(B, D)`.
+    Each fit must have enough vectors for the chosen clustering algorithm.
+
     The GoldClusterizer processes a dataset or PixelTable table to perform clustering using a
     clustering algorithm on already vectorized representations. The clustering results are stored
     in a local PixelTable table (specified by `table_path`) so that the clustering process is idempotent:
@@ -508,9 +513,9 @@ class GoldClusterizer(GoldDoerFromVectors):
             If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
             fields as one sequence per sample.
         vectorized_key: Key in the batch dictionary that contains the vectorized data for the clustering. Default is "vectorized".
-        include_vectorized_in_table: Whether to keep the vectorized data in the cluster table.
+        include_tensors_in_table: Whether to keep the vectorized data in the cluster table.
             It is only applied if the cluster table is created from a Table (it is forced anyway for Dataset). Default is False.
-        cluster_key: Column name to store the clustering value in the PixelTable table. Default is "cluster".
+        result_key: Column name to store the clustering value in the PixelTable table. Default is "cluster".
         label_key: Optional key for label-based stratified clustering.
         to_keep_schema: Optional dictionary defining additional columns to keep from the original dataset/table
             into the cluster table. The keys are the column names and the values are the PixelTable types.
@@ -530,7 +535,7 @@ class GoldClusterizer(GoldDoerFromVectors):
 
     _GOLD_INDEX_KEYS: frozenset[str] = frozenset({"idx", "idx_vector", "chunk"})
 
-    _ALLOW_SINGLETON_VECTOR_AXIS = True
+    _RESULT_TYPE: type = pxt.Int
 
     def __init__(
         self,
@@ -540,8 +545,8 @@ class GoldClusterizer(GoldDoerFromVectors):
         chunk: int | None = None,
         collate_fn: Callable | None = None,
         vectorized_key: str = "vectorized",
-        include_vectors_in_table: bool = False,
-        cluster_key: str = "cluster",
+        include_tensors_in_table: bool = False,
+        result_key: str = "cluster",
         label_key: str | None = None,
         to_keep_schema: dict[str, type] | None = None,
         min_pxt_insert_size: int = 100,
@@ -566,9 +571,9 @@ class GoldClusterizer(GoldDoerFromVectors):
                 If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
                 fields as one sequence per sample.
             vectorized_key: Key in the batch dictionary that contains the vectorized data for the clustering. Default is "vectorized".
-            include_vectors_in_table: Whether to keep the vectorized data in the cluster table. Defaults to False.
+            include_tensors_in_table: Whether to keep the vectorized data in the cluster table. Defaults to False.
                     It is only applied if the cluster table is created from a Table (it is forced anyway for Dataset).
-            cluster_key: Column name to store the clustering value in the PixelTable table. Default is "cluster".
+            result_key: Column name to store the clustering value in the PixelTable table. Default is "cluster".
             label_key: Optional key for label-based stratified clustering.
             to_keep_schema: Optional dictionary defining additional columns to keep from the original dataset/table
                 into the cluster table. The keys are the column names and the values are the PixelTable types.
@@ -595,26 +600,18 @@ class GoldClusterizer(GoldDoerFromVectors):
         """
         self.clustering_tool = clustering_tool
         self.reducer = reducer
-        validate_scalar(
-            chunk,
-            "chunk",
-            kind="integer",
-            require_nonnegative=True,
-            allow_zero=False,
-            allow_none=True,
-        )
-        self.chunk = chunk
-        self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectors_in_table
-        self.cluster_key = cluster_key
         if distribute:
             raise NotImplementedError(
                 "Distributed processing is not implemented for GoldClusterizer."
             )
         self._distribute = distribute
-        self.random_state = random_state
         self.force_same_cluster = force_same_cluster
         super().__init__(
+            result_key=result_key,
+            vectorized_key=vectorized_key,
+            chunk=chunk,
+            random_state=random_state,
+            include_tensors_in_table=include_tensors_in_table,
             allow_existing=allow_existing,
             drop_table=drop_table,
             max_batches=max_batches,
@@ -665,16 +662,14 @@ class GoldClusterizer(GoldDoerFromVectors):
         the table will be removed after the dataset is created.
 
         Args:
-            cluster_from: A Dataset whose collated dictionaries contain `vectorized_key`,
-                or a Table with that column, `idx` and `idx_vector`. For datasets,
-                missing vector IDs default to row positions and missing sample IDs
-                default to vector IDs.
+            cluster_from: Dataset or Table with `vectorized_key`, sample IDs in `idx`
+                and unique vector IDs in `idx_vector` after collation.
             n_clusters: Number of clusters to create.
             restrict_to: Optional set of indices to restrict the clustering to.
                 If provided, only the selected indices in `restriction_idx_key` will be used for the clustering.
             restriction_idx_key: Column name used to get sample indices for restriction.
         Returns:
-            A GoldPxtTorchDataset containing at least the clustering information in the `cluster_key` key
+            A GoldPxtTorchDataset containing at least the clustering information in the `result_key` key
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) keys as well.
         """
 
@@ -712,17 +707,15 @@ class GoldClusterizer(GoldDoerFromVectors):
         based on the vectors already present in the PixelTable table.
 
         Args:
-            cluster_from: A Dataset whose collated dictionaries contain `vectorized_key`,
-                or a Table with that column, `idx` and `idx_vector`. For datasets,
-                missing vector IDs default to row positions and missing sample IDs
-                default to vector IDs.
+            cluster_from: Dataset or Table with `vectorized_key`, sample IDs in `idx`
+                and unique vector IDs in `idx_vector` after collation.
             n_clusters: Number of clusters to create.
             restrict_to: Optional set of indices to restrict the clustering to.
                 If provided, only the selected indices in `restriction_idx_key` will be used for the clustering.
             restriction_idx_key: Column name used to get sample indices for restriction.
 
         Returns:
-            A PixelTable Table containing at least the clustering information in the `cluster_key` column
+            A PixelTable Table containing at least the clustering information in the `result_key` column
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) columns as well.
 
         Raises:
@@ -739,10 +732,8 @@ class GoldClusterizer(GoldDoerFromVectors):
                 "cluster_in_table requires n_clusters to be greater than 1."
             )
 
-        cluster_table = self._setup_intermediary_table(
+        cluster_table = self.stage_source(
             cluster_from,
-            self.cluster_key,
-            pxt.Int,
             restrict_to=restrict_to,
             restriction_idx_key=restriction_idx_key,
         )
@@ -753,7 +744,7 @@ class GoldClusterizer(GoldDoerFromVectors):
 
         still_to_cluster_count = self.get_cluster_count(
             cluster_table,
-            self.cluster_key,
+            self.result_key,
             restrict_to=restrict_to,
             restriction_idx_key=restriction_idx_key,
         )
@@ -947,7 +938,7 @@ class GoldClusterizer(GoldDoerFromVectors):
             for label_idx, label_value in enumerate(label_values):
                 label_still_to_cluster_count = GoldClusterizer.get_cluster_count(
                     table=cluster_table,
-                    cluster_key=self.cluster_key,
+                    cluster_key=self.result_key,
                     label_key=self.label_key,
                     label_value=label_value,
                     restrict_to=restrict_to,
@@ -971,7 +962,7 @@ class GoldClusterizer(GoldDoerFromVectors):
         else:
             still_to_cluster_count = GoldClusterizer.get_cluster_count(
                 table=cluster_table,
-                cluster_key=self.cluster_key,
+                cluster_key=self.result_key,
                 restrict_to=restrict_to,
                 restriction_idx_key=restriction_idx_key,
             )
@@ -1012,7 +1003,7 @@ class GoldClusterizer(GoldDoerFromVectors):
         Raises:
             ValueError: If an unexpected empty chunk is encountered during clustering.
         """
-        cluster_col = get_expr_from_column_name(cluster_table, self.cluster_key)
+        cluster_col = get_expr_from_column_name(cluster_table, self.result_key)
         vectorized_col = get_expr_from_column_name(cluster_from, self.vectorized_key)
         idx_key = "idx" if self.force_same_cluster else "idx_vector"
         source_idx_col = get_expr_from_column_name(cluster_from, idx_key)
