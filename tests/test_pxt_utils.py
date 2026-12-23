@@ -418,6 +418,11 @@ class TestMakeBatchReadyForTable:
                 index_key="idx",
             )
 
+    @pytest.mark.parametrize("value", [True, 1.0, "1", torch.tensor(1.0)])
+    def test_rejects_invalid_index(self, value):
+        with pytest.raises(ValueError, match="idx must be an integer"):
+            make_batch_ready_for_table({"idx": [value]}, to_insert=[])
+
 
 class TestGetPxtTablePrimaryKeys:
     def test_with_primary_key(self):

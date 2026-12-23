@@ -14,6 +14,7 @@ from goldener.utils import (
     get_sampling_count_from_size,
     get_size_and_sampling_count_per_chunk,
     split_sampling_among_chunks,
+    to_index,
     transform_batch_from_multilabel_to_independent_labels,
     transform_batch_from_multiple_to_binarized_targets,
     validate_batched_tensor,
@@ -141,6 +142,48 @@ def test_validate_scalar_can_exclude_zero_without_excluding_negatives(kind):
     validate_scalar(-1, "value", kind=kind, allow_zero=False)
     with pytest.raises(ValueError, match="nonzero"):
         validate_scalar(0, "value", kind=kind, allow_zero=False)
+
+
+@pytest.mark.parametrize("expected", [-1, 0, 3])
+@pytest.mark.parametrize(
+    "convert",
+    [
+        int,
+        np.int32,
+        np.int64,
+        torch.tensor,
+        lambda value: torch.tensor(value, dtype=torch.int32),
+        lambda value: torch.tensor([value]),
+    ],
+    ids=["int", "np.int32", "np.int64", "tensor", "int32 tensor", "1-element tensor"],
+)
+def test_to_index_returns_python_int(convert, expected):
+    result = to_index(convert(expected), "idx")
+    assert type(result) is int
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "1",
+        True,
+        np.bool_(True),
+        torch.tensor(True),
+        1.0,
+        1.5,
+        float("nan"),
+        np.float64(1.0),
+        torch.tensor(1.0),
+        torch.tensor([], dtype=torch.int64),
+        torch.tensor([1, 2]),
+    ],
+    ids=repr,
+)
+def test_to_index_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="idx_vector must be an integer"):
+        to_index(value, "idx_vector")
 
 
 class TestCheckXAndYShapes:
@@ -495,6 +538,12 @@ class TestFilterBatchFromIndices:
         result = filter_batch_from_indices(batch, to_remove)
         assert result == {}
 
+    @pytest.mark.parametrize("value", [True, 1.0, torch.tensor(1.0)])
+    def test_rejects_invalid_index_equal_to_removed_one(self, value):
+        batch = {"idx_vector": [value], "data": ["a"]}
+        with pytest.raises(ValueError, match="idx_vector must be an integer"):
+            filter_batch_from_indices(batch, {1}, index_key="idx_vector")
+
 
 class TestGetIndicesWithExcludedLabels:
     def test_returns_indices_for_excluded_labels(self):
@@ -544,6 +593,12 @@ class TestGetIndicesWithExcludedLabels:
         }
         result = get_indices_with_labels(batch, "label", {"cat", "dog"})
         assert result == {0, 1, 3}
+
+    @pytest.mark.parametrize("value", ["1", 1.5, torch.tensor(1.5)])
+    def test_rejects_invalid_index(self, value):
+        batch = {"idx_vector": [value], "label": ["cat"]}
+        with pytest.raises(ValueError, match="idx_vector must be an integer"):
+            get_indices_with_labels(batch, "label", {"cat"}, index_key="idx_vector")
 
 
 class TestSplitSamplingAmongChunks:

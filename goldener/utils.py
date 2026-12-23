@@ -7,7 +7,7 @@ or splitting multilabel samples into independent labels).
 
 import math
 from collections import defaultdict
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any, Iterable, Literal, TypeVar
 
 import torch
@@ -90,6 +90,33 @@ _INTEGER_DTYPES = (
     torch.int64,
     *_UNSIGNED_INTEGER_DTYPES,
 )
+
+
+def to_index(value: object, name: str) -> int:
+    """Convert a sample or vector identifier to a Python integer.
+
+    Negative identifiers are valid. Values are never truncated or parsed, so
+    that two different identifiers cannot end up designating the same element.
+
+    Args:
+        value: Identifier to convert. It can be a Python or NumPy integer, or an
+            integer tensor with exactly one element. Booleans, floats (even
+            integer-valued), and strings are not accepted.
+        name: Identifier name included in the error message.
+
+    Returns:
+        The identifier as a Python integer.
+
+    Raises:
+        ValueError: If the value is not a single integer.
+    """
+    if isinstance(value, torch.Tensor):
+        if value.dtype in _INTEGER_DTYPES and value.numel() == 1:
+            return int(value.item())
+    elif not isinstance(value, bool) and isinstance(value, Integral):
+        return int(value)
+
+    raise ValueError(f"{name} must be an integer; got {value!r}.")
 
 
 def validate_batched_tensor(
@@ -326,8 +353,7 @@ def filter_batch_from_indices(
     keep_in_batch = [
         idx_position
         for idx_position, idx_value in enumerate(batch[index_key])
-        if (idx_value.item() if isinstance(idx_value, torch.Tensor) else idx_value)
-        not in to_remove
+        if to_index(idx_value, index_key) not in to_remove
     ]
     if not keep_in_batch:
         return {}  # all samples already described
@@ -380,11 +406,7 @@ def get_indices_with_labels(
             else label_value
         )
         if exclude_labels.intersection(labels):
-            indices.add(
-                int(idx_value.item())
-                if isinstance(idx_value, torch.Tensor)
-                else idx_value
-            )
+            indices.add(to_index(idx_value, index_key))
 
     return indices
 

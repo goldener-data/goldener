@@ -40,6 +40,7 @@ from goldener.reduce import GoldReductionTool
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
     filter_batch_from_indices,
+    to_index,
     validate_batched_tensor,
     validate_scalar,
 )
@@ -785,10 +786,7 @@ class GoldNoveltyScorer(GoldDoerWithTable):
 
             # add newly added vectors to the exclusion set to avoid duplicates in the next batches
             to_exclude_from_batch.update(
-                [
-                    int(idx.item() if isinstance(idx, torch.Tensor) else idx)
-                    for idx in batch["idx_vector"]
-                ]
+                [to_index(idx, "idx_vector") for idx in batch["idx_vector"]]
             )
             to_insert_keys = ["idx", self.score_key]
             if self.to_keep_schema is not None:
