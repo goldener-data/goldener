@@ -349,6 +349,9 @@ def filter_batch_from_indices(
 
     Returns:
         A filtered batch dictionary without the specified indices.
+
+    Raises:
+        ValueError: If an index is not a single integer.
     """
     keep_in_batch = [
         idx_position
@@ -395,6 +398,9 @@ def get_indices_with_labels(
 
     Returns:
         A set of index values corresponding to items with excluded labels.
+
+    Raises:
+        ValueError: If the index of an item with an excluded label is not a single integer.
     """
     indices = set()
     for idx_value, label_value in zip(batch[index_key], batch[label_key]):

@@ -118,6 +118,25 @@ class TestGoldSplitter:
 
         assert splitted == {"train": {0}, "val": {1}}
 
+    def test_get_split_indices_from_dataset_with_text_identifiers(self):
+        splitted = GoldSplitter.get_split_indices(
+            DummyDataset(
+                [
+                    {"image_id": "cat.jpg", "selected": "train"},
+                    {"image_id": "dog.jpg", "selected": "val"},
+                ]
+            ),
+            idx_key="image_id",
+        )
+
+        assert splitted == {"train": {"cat.jpg"}, "val": {"dog.jpg"}}
+
+    def test_get_split_indices_from_dataset_rejects_float_idx(self):
+        with pytest.raises(ValueError, match="idx must be an integer"):
+            GoldSplitter.get_split_indices(
+                DummyDataset([{"idx": 1.5, "selected": "train"}])
+            )
+
     def test_split_in_table_from_dataset(self, basic_splitter):
         split_table = basic_splitter.split_in_table(
             to_split=DummyDataset(

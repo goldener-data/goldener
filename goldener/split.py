@@ -14,6 +14,7 @@ from logging import getLogger
 from typing import Callable
 
 import pixeltable as pxt
+import torch
 from pixeltable.catalog import Table
 from torch.utils.data import Dataset, DataLoader
 
@@ -343,7 +344,11 @@ class GoldSplitter(GoldDoer):
                 for idx_value, set_name in zip(batch_indices, batch_selections):
                     if set_name is None:
                         continue
-                    set_indices[set_name].add(to_index(idx_value, idx_key))
+                    set_indices[set_name].add(
+                        to_index(idx_value, idx_key)
+                        if isinstance(idx_value, torch.Tensor)
+                        else idx_value
+                    )
         else:
             selection_col = get_expr_from_column_name(split_data, selection_key)
             for row in split_data.select(selection_col).distinct().collect():

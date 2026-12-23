@@ -450,15 +450,16 @@ def make_batch_ready_for_table(
     """Unwrap a batch of data into a list of data ready to be included in the table.
 
     Args:
-        table: The PixelTable table to include the batch into.
         batch: A dictionary representing a batch of data (each key corresponds to stacked information).
         to_insert: A list of keys from the batch to insert or update in the table.
         index_key: The key in the batch that represents the index for matching rows in the table.
 
     Returns:
         A list of dictionaries, each representing a row to be inserted or updated in the table.
+
     Raises:
-        ValueError: If the index key is not found in the batch or if it is included in the to_insert list.
+        KeyError: If the index key or a key to insert is not found in the batch.
+        ValueError: If an index is not a single integer.
     """
     to_insert_list = []
     for batch_idx, idx_value in enumerate(batch[index_key]):
