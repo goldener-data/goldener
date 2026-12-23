@@ -131,10 +131,19 @@ class TestGoldSplitter:
 
         assert splitted == {"train": {"cat.jpg"}, "val": {"dog.jpg"}}
 
-    def test_get_split_indices_from_dataset_rejects_float_idx(self):
+    @pytest.mark.parametrize("invalid_idx", [True, 1.0, 1.5])
+    @pytest.mark.parametrize(
+        "collate_fn",
+        [None, lambda batch: {key: [s[key] for s in batch] for key in batch[0]}],
+        ids=["default collate", "list collate"],
+    )
+    def test_get_split_indices_from_dataset_rejects_invalid_idx(
+        self, collate_fn, invalid_idx
+    ):
         with pytest.raises(ValueError, match="idx must be an integer"):
             GoldSplitter.get_split_indices(
-                DummyDataset([{"idx": 1.5, "selected": "train"}])
+                DummyDataset([{"idx": invalid_idx, "selected": "train"}]),
+                collate_fn=collate_fn,
             )
 
     def test_split_in_table_from_dataset(self, basic_splitter):

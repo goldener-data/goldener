@@ -11,10 +11,9 @@ whole pipeline: description (`goldener.describe`), vectorization (`goldener.vect
 from collections import defaultdict
 from dataclasses import dataclass
 from logging import getLogger
-from typing import Callable
+from typing import Any, Callable
 
 import pixeltable as pxt
-import torch
 from pixeltable.catalog import Table
 from torch.utils.data import Dataset, DataLoader
 
@@ -324,7 +323,7 @@ class GoldSplitter(GoldDoer):
             A dictionary mapping each set name to a set of sample indices.
         """
 
-        set_indices: dict[str, set[int]] = defaultdict(set)
+        set_indices: dict[str, set[Any]] = defaultdict(set)
 
         if isinstance(split_data, Dataset):
             dataloader = DataLoader(
@@ -345,9 +344,9 @@ class GoldSplitter(GoldDoer):
                     if set_name is None:
                         continue
                     set_indices[set_name].add(
-                        to_index(idx_value, idx_key)
-                        if isinstance(idx_value, torch.Tensor)
-                        else idx_value
+                        idx_value
+                        if isinstance(idx_value, str)
+                        else to_index(idx_value, idx_key)
                     )
         else:
             selection_col = get_expr_from_column_name(split_data, selection_key)
