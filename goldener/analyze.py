@@ -43,7 +43,7 @@ from goldener.pxt_utils import (
     make_batch_ready_for_table,
     validate_vector_column,
 )
-from goldener.utils import validate_batched_tensor, validate_scalar
+from goldener.utils import to_index, validate_batched_tensor, validate_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -1058,10 +1058,7 @@ class GoldPredictionAnalyzer(GoldDoerWithTable):
 
             # add newly added vectors to the exclusion set to avoid duplicates in the next batches
             to_exclude_from_batch.update(
-                [
-                    int(idx.item() if isinstance(idx, torch.Tensor) else idx)
-                    for idx in batch["idx_vector"]
-                ]
+                [to_index(idx, "idx_vector") for idx in batch["idx_vector"]]
             )
             to_insert_keys = ["idx", self.analysis_key]
             if self.to_keep_schema is not None:

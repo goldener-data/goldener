@@ -43,6 +43,7 @@ from goldener.pxt_utils import (
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
+    to_index,
     validate_scalar,
     validate_batched_tensor,
     filter_batch_from_indices,
@@ -1076,7 +1077,7 @@ class GoldClusterizer(GoldDoerWithTable):
 
             if restrict_to is not None:
                 to_remove = {
-                    int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
+                    to_index(idx, restriction_idx_key)
                     for idx in batch[restriction_idx_key]
                 } - restrict_to
                 if to_remove:
@@ -1105,10 +1106,7 @@ class GoldClusterizer(GoldDoerWithTable):
                 ]
 
             already_in_clustering.update(
-                [
-                    idx.item() if isinstance(idx, torch.Tensor) else idx
-                    for idx in batch["idx_vector"]
-                ]
+                [to_index(idx, "idx_vector") for idx in batch["idx_vector"]]
             )
             to_insert_keys = ["idx", self.cluster_key]
             if self.to_keep_schema is not None:

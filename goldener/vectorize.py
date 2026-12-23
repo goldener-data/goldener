@@ -51,6 +51,7 @@ from goldener.torch_utils import (
     make_2d_tensor,
 )
 from goldener.utils import (
+    to_index,
     validate_scalar,
     check_x_and_y_shapes,
     filter_batch_from_indices,
@@ -956,10 +957,7 @@ class GoldVectorizer(GoldDoerWithTable):
             batch["idx"] = [starts + idx for idx in range(len(batch[self.data_key]))]
 
         if restrict_to is not None:
-            to_remove = {
-                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
-                for idx in batch["idx"]
-            } - restrict_to
+            to_remove = {to_index(idx, "idx") for idx in batch["idx"]} - restrict_to
             if to_remove:
                 batch = filter_batch_from_indices(batch, to_remove)
 
@@ -971,12 +969,7 @@ class GoldVectorizer(GoldDoerWithTable):
             if not batch:
                 return [], start_idx
 
-        already_vectorized.update(
-            [
-                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
-                for idx in batch["idx"]
-            ]
-        )
+        already_vectorized.update([to_index(idx, "idx") for idx in batch["idx"]])
 
         to_keep_keys = (
             list(self.to_keep_schema.keys()) if self.to_keep_schema is not None else []
@@ -1210,10 +1203,7 @@ def unwrap_vectors_in_batch(
         for key in to_keep:
             new_batch[key] = []
 
-    sample_indices = [
-        (idx_value.item() if isinstance(idx_value, torch.Tensor) else idx_value)
-        for batch_idx, idx_value in enumerate(batch["idx"])
-    ]
+    sample_indices = [to_index(idx_value, "idx") for idx_value in batch["idx"]]
 
     check_label = label_key is not None and exclude_labels is not None
     vectorized_idx = vectorized.batch_indices

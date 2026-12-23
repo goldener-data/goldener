@@ -54,6 +54,7 @@ from goldener.pxt_utils import (
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
+    to_index,
     validate_scalar,
     validate_batched_tensor,
     filter_batch_from_indices,
@@ -1898,11 +1899,7 @@ class GoldSelector(GoldDoerWithTable):
 
             batch_rows: list[dict[str, Any]] = []
             for position, idx_value in enumerate(batch["idx_vector"]):
-                idx_vector = (
-                    int(idx_value.item())
-                    if isinstance(idx_value, torch.Tensor)
-                    else int(idx_value)
-                )
+                idx_vector = to_index(idx_value, "idx_vector")
                 if idx_vector not in missing_idx:
                     continue
 
@@ -2026,10 +2023,7 @@ class GoldSelector(GoldDoerWithTable):
 
             # add newly added vectors to the exclusion set to avoid duplicates in the next batches
             to_exclude_from_batch.update(
-                [
-                    idx.item() if isinstance(idx, torch.Tensor) else idx
-                    for idx in batch["idx_vector"]
-                ]
+                [to_index(idx, "idx_vector") for idx in batch["idx_vector"]]
             )
             to_insert_keys = ["idx", self.selection_key]
             if self.to_keep_schema is not None:
