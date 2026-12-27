@@ -48,6 +48,8 @@ from goldener.pxt_utils import (
 )
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
 from goldener.utils import (
+    filter_batch_from_indices,
+    get_indices_with_labels,
     validate_scalar,
     validate_batched_tensor,
     split_sampling_among_chunks,
@@ -1268,7 +1270,8 @@ class GoldSelector(GoldDoerFromVectors):
             without changing existing selections or metadata.
         result_key: Column name to store the selection value in the PixelTable table. Default is "selected".
         label_key: Optional key for label-based stratified selection.
-        exclude_labels: Optional set of label strings to exclude from selection. Default is None.
+        exclude_labels: Skip a vector if its label or any of its labels is in
+            this set. Defaults to None.
         to_keep_schema: Optional dictionary defining additional columns to keep from the original dataset/table
             into the selection table. The keys are the column names and the values are the PixelTable types.
         min_pxt_insert_size: Minimum number of rows to accumulate before inserting into PixelTable. Default is 100.
@@ -1406,18 +1409,12 @@ class GoldSelector(GoldDoerFromVectors):
         """Exclude labels before staging so sample counts use eligible rows."""
         if not self.exclude_labels or self.label_key is None:
             return batch, start_idx
-        keep = [
-            i
-            for i, label in enumerate(batch[self.label_key])
-            if label not in self.exclude_labels
-        ]
-        if not keep:
-            return {}, start_idx
-
-        return {
-            key: [batch[key][i] for i in keep]
-            for key in self.required_intermediary_keys
-        }, start_idx
+        excluded = get_indices_with_labels(
+            batch, self.label_key, self.exclude_labels, index_key="idx_vector"
+        )
+        if excluded:
+            batch = filter_batch_from_indices(batch, excluded, "idx_vector")
+        return batch, start_idx
 
     def select_in_dataset(
         self,

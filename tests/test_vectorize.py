@@ -516,7 +516,12 @@ class TestGoldVectorizer:
 
     def test_vectorize_in_table_from_dataset(self):
         doer = GoldVectorizer("unit_test.vectors", GoldTensorVectorizationTool())
-        rows = doer.vectorize_in_table(DummyDataset()).collect()
+        source = DummyDataset()
+        empty = doer.vectorize_in_table(source, restrict_to=set())
+        assert empty.count() == 0
+        assert set(empty.columns()) == {"idx", "idx_vector", "vectorized"}
+        assert list(doer.vectorize_in_dataset(source, restrict_to={99})) == []
+        rows = list(doer.vectorize_in_dataset(source))
         assert len(rows) == 128
         assert {r["idx_vector"] for r in rows} == set(range(128))
         assert all(r["vectorized"].shape == (3,) for r in rows)
@@ -525,21 +530,38 @@ class TestGoldVectorizer:
         source = pxt.create_table(
             "unit_test.source",
             source=[
-                {"idx": i, "embeddings": np.full((2, 3), i, dtype=np.float32)}
+                {
+                    "idx": i,
+                    "embeddings": np.arange(6, dtype=np.float32).reshape(2, 3) + i,
+                }
                 for i in [3, 7, 9]
             ],
         )
         doer = GoldVectorizer(
             "unit_test.vectors", GoldTensorVectorizationTool(), result_key="features"
         )
-        assert doer.vectorize_in_table(source, restrict_to={7}).count() == 3
+        table = doer.vectorize_in_table(source, restrict_to={7})
+        assert table.count() == 3
+        table.where(table.idx_vector == 1).update({"features": None})
+        table.where(table.idx_vector == 2).update(
+            {"features": np.zeros(2, dtype=np.float32)}
+        )
+        doer.vectorize_in_table(source, restrict_to={99})
+        assert table.where(table.idx_vector == 1).collect()[0]["features"] is None
+        doer.batch_size = 3
         dataset = doer.vectorize_in_dataset(source)
         rows = list(dataset)
         assert len(rows) == 9
         assert {r["idx_vector"] for r in rows} == set(range(9))
         assert {r["idx"] for r in rows if r["idx_vector"] < 3} == {7}
         for row in rows:
-            np.testing.assert_array_equal(row["features"], [row["idx"]] * 2)
+            if row["idx_vector"] == 2:
+                np.testing.assert_array_equal(row["features"], [0, 0])
+                continue
+            offset = row["idx_vector"] % 3
+            np.testing.assert_array_equal(
+                row["features"], np.array([offset, offset + 3]) + row["idx"]
+            )
 
     @pytest.mark.parametrize(
         "options,expected",
@@ -559,22 +581,25 @@ class TestGoldVectorizer:
     def test_target_labels_stay_aligned_with_vectors(self, options, expected):
         source = [
             {
-                "idx": 7,
+                "idx": idx,
                 "embeddings": torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
                 "target": torch.tensor([[25.0, 0.0, 0.0], [25.0, 0.0, 0.0]]),
-                "label": ["background", "foreground"],
             }
+            for idx in (7, 9)
         ]
         doer = GoldVectorizer(
             "unit_test.vectors",
             GoldTensorVectorizationTool(),
             target_to_label={(0, 0): "background", (25, 25): "foreground"},
             label_key="label",
+            to_keep_schema={"label": pxt.String},
+            batch_size=2,
             **options,
         )
         rows = doer.vectorize_in_table(source).collect()
-        assert sorted(row["label"] for row in rows) == expected
-        assert sum(row["vectorized"][0] for row in rows) == 1
+        for idx in (7, 9):
+            assert sorted(row["label"] for row in rows if row["idx"] == idx) == expected
+        assert sum(row["vectorized"][0] for row in rows) == 2
         for row in rows:
             if row["label"] == "foreground":
                 np.testing.assert_array_equal(row["vectorized"], [1.0, 1.0])

@@ -157,6 +157,8 @@ class TestGoldSelector:
             }
             for i in range(24)
         ]
+        if excluded:
+            source[1]["label"] = ["0", "1"]
         selector = GoldSelector(
             "unit_test.selection",
             label_key="label",

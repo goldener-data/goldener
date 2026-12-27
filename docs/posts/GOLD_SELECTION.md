@@ -53,6 +53,8 @@ The tool sees a 2D tensor with one vector per row and returns row positions. `Go
 
 Use an integer `select_size` for a fixed budget or a float for a fraction of distinct samples, rounded up. Set `label_key` if you already have labels and want selection to account for them. A small budget can be insufficient to cover every label. Earlier assignments in the table count toward a repeated request for the same value and reserve those samples from later values. Reuse the table for the same run. Choose a fresh table for a different representation or selection recipe.
 
+Use `exclude_labels` to remove vector rows before Goldener calculates the budget. A row labeled `["cat", "dog"]` is excluded when either label appears in the exclusion set. Other vectors from the same sample remain eligible if their labels pass the filter.
+
 Greedy K-center emphasizes coverage. `GoldGreedyKernelPointsSelectionTool` aims to approximate a distribution in its chosen kernel space. For a large pool, chunking limits the per-chunk computation and makes coverage decisions within smaller pools. Reducing vector width also saves work, with the risk of erasing distinctions you need. [Coreset selection survey](https://arxiv.org/abs/2505.17799) · [Reducing the dimensionality of embeddings](GOLD_REDUCTION.md)
 
 For monitoring, review the selected IDs to discover failure modes and collect examples for follow-up. Coverage selection changes the mixture you inspect, so draw a separate random audit sample from the deployment population when estimating deployment error rates. If the samples are already labeled and you need disjoint training and evaluation sets, use the same selection stage inside `GoldSplitter`. [Splitting labeled data with Goldener](GOLD_SPLIT.md)

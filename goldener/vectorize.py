@@ -27,7 +27,7 @@ from torch import Generator
 import pixeltable as pxt
 from pixeltable.catalog import Table
 
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerFromSamples
 from goldener.embed import EmbeddingFusionStrategy, GoldEmbeddingFusionTool
 from goldener.select import GoldSelectionTool
 from goldener.pxt_utils import (
@@ -37,7 +37,6 @@ from goldener.torch_utils import (
     make_2d_tensor,
 )
 from goldener.utils import (
-    ValidateBatchedTensorOptions,
     check_x_and_y_shapes,
     transform_batch_from_multiple_to_binarized_targets,
     transform_batch_from_multilabel_to_independent_labels,
@@ -497,26 +496,21 @@ class GoldTensorVectorizationTool:
         return x[y.bool().squeeze(-1)]
 
 
-class GoldVectorizer(GoldDoerWithTable):
+class GoldVectorizer(GoldDoerFromSamples):
     """Extract and flatten vectors from dataset samples and store results in a PixelTable table.
 
     Table rows or collated dictionaries must include a unique nonnegative integer
     `idx` per sample and finite floating-point embeddings under `data_key`. Batches
     need at least three axes including batch and channel. Targets are optional.
 
-    The GoldVectorizer processes a dataset or PixelTable table to extract and flatten vectors using a
-    `GoldTensorVectorizationTool`. The computed vectors are stored in a local PixelTable table
-    (specified by `table_path`) so that the vectorization process is idempotent: calling the
-    same operation multiple times will not duplicate or recompute vectors that are already
-    present in the table.
+    A `GoldTensorVectorizationTool` processes batches from a dataset or PixelTable
+    table. Vectors are converted to NumPy arrays and saved locally at `table_path`.
+    Each vector retains its sample's `idx` and gets a unique `idx_vector`.
+    Processing runs sequentially. Distribution is unsupported.
 
-    Assuming all the data will not fit in memory, the dataset is processed in batches.
-    All torch tensors will be converted to numpy arrays before saving.
-
-    The vectorization can operate in a sequential (single-process) mode or a
-    distributed mode (not implemented). The table schema is created/validated automatically and will include
-    minimal indexing columns (`idx`, `idx_vector`) required to link vectors back to
-    their originating samples.
+    On resume, complete samples are skipped. To fill a missing result, the tool
+    must reproduce the same number and order of vectors for the affected sample.
+    Only missing cells are updated, preserving stored vectors and their IDs.
 
     Attributes:
         table_path: Path to the PixelTable table where vectorized outputs will be stored locally.
@@ -529,7 +523,8 @@ class GoldVectorizer(GoldDoerWithTable):
         target_key: Optional key in the batch dictionary containing the target used to filter vectors. Default is "target".
         result_key: Column name to store the resulting vectors in the PixelTable table. Default is "vectorized".
         label_key: Optional key for labels in the batch dictionary. Default is None.
-        target_to_label: Optional mapping from target values to label strings. Default is None.
+        target_to_label: Optional mapping from target values to label strings.
+            When vectorizing with a target, the source may omit `label_key`. Defaults to None.
         merge_multilabels: Whether to merge multiple labels into a single label. Default is False.
         exclude_full_zero_target: Whether to exclude samples with a target tensor containing
             only zeros (in case of multi target). Default is False.
@@ -544,10 +539,11 @@ class GoldVectorizer(GoldDoerWithTable):
         drop_table: Whether to drop the vectorized table after creating the dataset with vectorized outputs. It is only applied
             when using `vectorize_in_dataset`. Default is False.
         max_batches: Optional maximum number of batches to process. Useful for testing on a small subset of the dataset.
+        estimation_time_batch_count: Initial batches timed for estimation. Defaults to 2.
     """
 
     _PRIMARY_INDEX_KEY = "idx_vector"
-    _RESULT_TYPE: type = pxt.Array
+    vectorizer: GoldTensorVectorizationTool
 
     def __init__(
         self,
@@ -632,11 +628,6 @@ class GoldVectorizer(GoldDoerWithTable):
             table_path=table_path,
             label_key=label_key,
         )
-
-    @property
-    def tensors_specification(self) -> dict[str, ValidateBatchedTensorOptions]:
-        """Require embeddings of variable rank. Targets are optional."""
-        return {self.data_key: ValidateBatchedTensorOptions()}
 
     @property
     def minimal_gold_schema(self) -> dict[str, type]:
@@ -742,9 +733,9 @@ class GoldVectorizer(GoldDoerWithTable):
         using the `GoldTensorVectorizationTool` instance and stores them in a PixelTable table specified by `table_path`.
         The resulting vectors are stored in the column specified by `result_key`.
 
-        This method is idempotent (i.e., failure proof), meaning that if it is called
-        multiple times on the same dataset or table, it will not duplicate or recompute the vectorization
-        already present in the PixelTable table.
+        Repeated calls reuse completed samples and repair missing results.
+        If no samples match the restriction, a fresh table is empty and an
+        existing table retains its rows.
 
         Args:
             to_vectorize: Dataset or Table to be vectorized. If a Dataset is provided, each item should be a
@@ -759,8 +750,8 @@ class GoldVectorizer(GoldDoerWithTable):
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) columns as well.
 
         Raises:
-            ValueError: If `allow_existing` is False and the table at `table_path` already exists,
-                or if an existing vectorized table is missing the required `idx_vector` primary key.
+            ValueError: If the input or existing table is invalid, reuse is
+                disabled, or a repair produces a different vector count.
         """
 
         return self.stage_source(
@@ -772,7 +763,7 @@ class GoldVectorizer(GoldDoerWithTable):
 
         Times `self.estimation_time_batch_count` initial batches — including data loading,
         preprocessing, and vectorization — then extrapolates if the dataset's size is
-        known. Samples already stored at `self.table_path` are excluded from the estimate.
+        known. Samples with complete results at `self.table_path` are excluded from the estimate.
 
         When the vectorizer includes a random filter, its generator state is restored
         afterwards so the timed batches do not change later vector selection.

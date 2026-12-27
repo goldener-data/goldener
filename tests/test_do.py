@@ -314,6 +314,9 @@ class TestGoldDoerWithTable:
     def test_resume_only_computes_new_ids(
         self, pxt_unit_test_dir, samples, as_table, insert_size
     ):
+        if as_table:
+            for i, sample in enumerate(samples):
+                sample["unused"] = i if i % 2 == 0 else None
         source = _source(samples, as_table)
         doer = _DoerWithKeys(
             batch_size=2, min_pxt_insert_size=insert_size, max_batches=2

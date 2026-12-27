@@ -2,6 +2,7 @@
 
 - `GoldDoer` holds lifecycle options shared by composed and persisted operations.
 - `GoldDoerWithTable` validates source batches, tracks identities and persists results.
+- `GoldDoerFromSamples` handles model inputs and labels derived during vectorization.
 - `GoldDoerFromVectors` stages existing vectors for downstream computation.
 """
 
@@ -12,11 +13,13 @@ from collections import defaultdict
 from dataclasses import asdict
 from itertools import islice
 from logging import getLogger
-from typing import Callable, Any
+from typing import TYPE_CHECKING, Callable, Any
 
 import pixeltable as pxt
 import torch
 from pixeltable import Table
+from pixeltable.exprs import Expr
+from pixeltable.type_system import ArrayType
 from torch.utils.data import Dataset, DataLoader
 
 from goldener.pxt_utils import (
@@ -40,7 +43,13 @@ from goldener.utils import (
     ValidateBatchedTensorOptions,
 )
 
+if TYPE_CHECKING:
+    from goldener.vectorize import GoldTensorVectorizationTool
+
 logger = getLogger(__name__)
+
+# Source ID -> stored primary ID -> columns to fill.
+_Repairs = dict[int, dict[int, set[str]]]
 
 
 class GoldDoer(ABC):
@@ -90,12 +99,14 @@ class GoldDoerWithTable(GoldDoer, ABC):
     """Shared initialization for data-orchestration features that populate intermediate tables.
 
     Each batch needs one nonnegative integer `idx` per row, unique for sample
-    inputs. Include any configured `label_key` and `to_keep_schema` columns.
-    Tensor dimensions must be positive and floating-point values finite.
+    inputs. Include configured labels and retained columns unless generated
+    by the operation. Table inputs are projected to the columns used by the
+    stage before collation. Tensor dimensions must be positive and
+    floating-point values finite.
 
     The column names of the table are validated at initialization.
-    `_GOLD_INDEX_KEYS` holds `idx` and `idx_vector`, keys used to find back the samples after computation.
-    Those names are merged with the keys of `_MINIMAL_GOLD_SCHEMA`, and that merged set is what collision
+    `_GOLD_INDEX_KEYS` reserves `idx` and `idx_vector` to identify samples and vectors.
+    Those names are merged with the keys of `_MINIMAL_SOURCE_GOLD_SCHEMA`, and that merged set is what collision
     checks treat as identity columns. A customizable key cannot use a name in
     the merged set. Customizable keys also cannot share one value across two
     attributes. `to_keep_schema` cannot redefine a name in the merged set.
@@ -134,6 +145,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
     }
     force_fixed_result_shape: bool = True
     _RESULT_TYPE: type = pxt.Float
+    _COMPUTES_RESULT_DURING_STAGING = True
     _PRIMARY_INDEX_KEY: str = "idx"
 
     def __init__(
@@ -286,7 +298,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
 
         Raises:
             ValueError: If a customizable key equals a name in
-                `_GOLD_INDEX_KEYS` merged with the keys of `_MINIMAL_GOLD_SCHEMA`.
+                `_GOLD_INDEX_KEYS` merged with the keys of `_MINIMAL_SOURCE_GOLD_SCHEMA`.
         """
         identity_columns = self.identity_column_names
         for name, value in self.key_attributes.items():
@@ -299,7 +311,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
         """Check merged identity names, duplicate keys, and kept columns.
 
         Customizable keys are checked by `_validate_key_attributes`. The
-        identity set is the keys of `_MINIMAL_GOLD_SCHEMA` merged with
+        identity set is the keys of `_MINIMAL_SOURCE_GOLD_SCHEMA` merged with
         `_GOLD_INDEX_KEYS`, so `idx` and `idx_vector` raise the identity-column
         error even when the schema lists only `idx`. If that check passes,
         duplicate customizable keys are reported together. `to_keep_schema`
@@ -359,12 +371,21 @@ class GoldDoerWithTable(GoldDoer, ABC):
                 **asdict(validation_options),
             )
 
-    def _validate_source_keys(self, keys: set[str]) -> None:
-        missing = self.required_source_keys - keys
+    def _source_keys(self, available: set[str]) -> set[str]:
+        """Include preexisting results for stages that process pending rows later."""
+        keys = self.required_source_keys
+        if not self._COMPUTES_RESULT_DURING_STAGING and self.result_key in available:
+            keys.add(self.result_key)
+        return keys
+
+    def _validate_source_keys(self, keys: set[str]) -> set[str]:
+        requested = self._source_keys(keys)
+        missing = requested - keys
         if missing:
             raise ValueError(
                 f"Source does not contain the required column {min(missing)}."
             )
+        return requested
 
     def _validate_batch(self, batch: dict[str, Any]) -> set[int]:
         """Validate all source IDs before applying restrictions or resume filters."""
@@ -410,30 +431,29 @@ class GoldDoerWithTable(GoldDoer, ABC):
         if self.include_tensors_in_table:
             for key in self.tensors_specification:
                 value = torch.as_tensor(batch[key])
-                dtype = pxt.Float if value.is_floating_point() else pxt.Int
-                shape = tuple(
-                    value.shape[1:]
-                )  # empty tuple is inferred as scalar by PixelTable
-                schema[key] = pxt.Array[shape, dtype] if shape else dtype  # type: ignore[misc]
+                shape = tuple(value.shape[1:])
+                if shape:
+                    dtype = (
+                        torch.float32 if value.dtype == torch.bfloat16 else value.dtype
+                    )
+                    array_type = (
+                        torch.empty((), device="cpu", dtype=dtype).numpy().dtype.type
+                    )
+                    schema[key] = pxt.Array[shape, array_type]  # type: ignore[misc]
+                else:
+                    schema[key] = pxt.Float if value.is_floating_point() else pxt.Int
 
         schema[self.result_key] = self._RESULT_TYPE
         return schema
 
     def _define_state_to_resume_from(
         self, gold_table: Table, restrict_to: set[int] | None, restriction_idx_key: str
-    ) -> tuple[set[int], dict[int, set[str]], set[str], int]:
-        """Read stored IDs and locate missing tensor cells without collecting arrays.
+    ) -> tuple[set[int], _Repairs, set[str], int]:
+        """Find completed IDs, missing cells, missing columns and the next free ID.
 
-        The table is expected to contain all the required keys except the tensors one that can be added later if needed.
-        It is expected that the primary index key is set in the table, and
-        that it is either the same as the source index key or
-        that all required keys are present in the table.
-
-        Returns:
-            completed: IDs of rows completely in the table.
-            repairs: Source IDs in the requested scope mapped to missing tensor keys.
-            missing: Columns missing from the table.
-            next_id: Next free ID for new rows in the table."""
+        A null result needs repair only if the stage computes that result while
+        reading the source. Downstream operations populate their own pending rows.
+        """
         if not self.allow_existing:
             raise ValueError(
                 f"Table at path {self.table_path} already exists and allow_existing is set to False."
@@ -459,72 +479,75 @@ class GoldDoerWithTable(GoldDoer, ABC):
 
         id_col = get_expr_from_column_name(gold_table, self.source_index_key)
 
-        # row is considered completed if it is present in the table from the source index key
         completed = {
             row[self.source_index_key]
             for row in gold_table.select(id_col).distinct().collect()
         }
 
-        repairs: dict[int, set[str]] = defaultdict(set)
-        if self.primary_index_key != self.source_index_key:
-            # when the primary index key is different from the source index key,
-            # it expects all the columns to be present in the table, otherwise the computation cannot
-            # be resumed because the primary index key is used to identify rows in the table
-            if missing:
-                raise ValueError(f"The table is missing required keys: {missing}")
-            primary_id_col = get_expr_from_column_name(
-                gold_table, self.primary_index_key
+        expanded = self.primary_index_key != self.source_index_key
+        primary_col = get_expr_from_column_name(gold_table, self.primary_index_key)
+        next_id = max(completed, default=-1) + 1
+        if expanded and completed:
+            next_id = get_max_value_in_column(gold_table, primary_col) + 1
+
+        repairs: _Repairs = {}
+        if not completed or (restrict_to is not None and not restrict_to):
+            return completed, repairs, missing, next_id
+
+        scope: Expr | None = None
+        if restrict_to is not None:
+            scope = get_expr_from_column_name(gold_table, restriction_idx_key).isin(
+                restrict_to
             )
-            next_id = (
-                get_max_value_in_column(gold_table, primary_id_col) + 1
-                if completed
-                else 0
-            )
-        else:
-            # when the primary index key is the same as the source index key, incomplete rows can be repaired
-            # by adding missing columns, so the next ID is computed from the completed rows
-            next_id = max(completed, default=-1) + 1
-            if restrict_to is not None and not restrict_to:
-                return completed, repairs, missing, next_id
 
-            scope = None
-            if restrict_to is not None:
-                restriction_col = get_expr_from_column_name(
-                    gold_table, restriction_idx_key
-                )
-                scope = restriction_col.isin(restrict_to)
+        identity = [id_col, primary_col] if expanded else [id_col]
+        repairable = tensors_columns.copy()
+        if self._COMPUTES_RESULT_DURING_STAGING:
+            repairable.add(self.result_key)
 
-            if missing:
-                repair_ids = completed
-                if scope is not None:
-                    repair_ids = {
-                        row[self.source_index_key]
-                        for row in gold_table.where(scope).select(id_col).collect()
-                    }
-                for idx in repair_ids:
-                    repairs[idx].update(missing)
-
-            for key in tensors_columns - missing:
+        for key in repairable:
+            condition = scope
+            if key not in missing:
                 column = get_expr_from_column_name(gold_table, key)
                 absent = column == None  # noqa: E711
-                if scope is not None:
-                    absent = absent & scope
-                for row in gold_table.where(absent).select(id_col).collect():
-                    repairs[row[self.source_index_key]].add(key)
+                condition = absent if scope is None else absent & scope
+            query = gold_table.select(*identity)
+            if condition is not None:
+                query = query.where(condition)
+            for row in query.collect():
+                by_primary = repairs.setdefault(row[self.source_index_key], {})
+                by_primary.setdefault(row[self.primary_index_key], set()).add(key)
 
-            completed.difference_update(repairs)
+        if expanded and repairs:
+            # Include complete siblings to match each regenerated vector to its original ID.
+            for row in (
+                gold_table.where(id_col.isin(list(repairs))).select(*identity).collect()
+            ):
+                repairs[row[self.source_index_key]].setdefault(
+                    row[self.primary_index_key], set()
+                )
+
+        completed.difference_update(repairs)
 
         return completed, repairs, missing, next_id
 
+    def _source_query(self, source: Table) -> pxt.Query:
+        """Project the operation's inputs before exporting the table for collation."""
+        columns = source.columns()
+        keys = self._validate_source_keys(set(columns))
+        return source.select(
+            *(get_expr_from_column_name(source, key) for key in columns if key in keys)
+        )
+
     def _table_source_as_dataset(
-        self, source: Table, completed: set[int], repairs: dict[int, set[str]]
+        self, source: Table, completed: set[int], repairs: _Repairs
     ) -> Dataset | None:
         """Filter completed IDs after applying the original input prefix limit."""
-        self._validate_source_keys(set(source.columns()))
+        query = self._source_query(source)
 
         # the gold table does not contain any completed or repairable rows, use the source as is
         if not completed and not repairs:
-            return GoldPxtTorchDataset(source)
+            return GoldPxtTorchDataset(query)
 
         # check that the source does not contain duplicate IDs, otherwise the computation cannot be resumed
         source_id = get_expr_from_column_name(source, self.source_index_key)
@@ -544,10 +567,10 @@ class GoldDoerWithTable(GoldDoer, ABC):
             return None
 
         # if there are IDs to complete, filter the source to only include those IDs
-        return GoldPxtTorchDataset(source.where(source_id.isin(still_to_complete)))
+        return GoldPxtTorchDataset(query.where(source_id.isin(still_to_complete)))
 
     def _prepare_rows(
-        self, batch: dict[str, Any], table: Table, repairs: dict[int, set[str]]
+        self, batch: dict[str, Any], table: Table, repairs: _Repairs
     ) -> list[dict[str, Any]]:
         """Fill only absent cells in existing rows and return the new rows."""
 
@@ -570,14 +593,29 @@ class GoldDoerWithTable(GoldDoer, ABC):
         rows = make_batch_ready_for_table(
             batch, list(self.required_intermediary_keys), self.primary_index_key
         )
-        updates: dict[frozenset[str], list[dict[str, Any]]] = defaultdict(list)
+        if not repairs:
+            return rows
+        to_repair: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for row in rows:
             idx = row[self.source_index_key]
             if idx in repairs:
-                keys = frozenset(repairs.pop(idx) | {self.primary_index_key})
-                updates[keys].append({k: row[k] for k in keys})
+                to_repair[idx].append(row)
             else:
                 pending.append(row)
+        updates: dict[frozenset[str], list[dict[str, Any]]] = defaultdict(list)
+        for idx, computed in to_repair.items():
+            stored = repairs.pop(idx)
+            if len(computed) != len(stored):
+                raise ValueError(
+                    f"Cannot repair {self.source_index_key}={idx}: expected "
+                    f"{len(stored)} rows, got {len(computed)}."
+                )
+            for primary_id, row in zip(sorted(stored), computed, strict=True):
+                keys = stored[primary_id]
+                if keys:
+                    updates[frozenset(keys)].append(
+                        {self.primary_index_key: primary_id} | {k: row[k] for k in keys}
+                    )
         for group in updates.values():
             table.batch_update(group)
         return pending
@@ -589,7 +627,12 @@ class GoldDoerWithTable(GoldDoer, ABC):
         restrict_to: set[int] | None = None,
         restriction_idx_key: str = "idx_vector",
     ) -> Table:
-        """Populate the intermediate table, reusing completed rows and repairing missing inputs.
+        """Stage source rows, reusing completed rows and filling missing cells.
+
+        For operations that compute results during staging, a missing result
+        also triggers repair. Regenerated vectors must have the same count
+        and order as the original vectors for that sample. Only missing cells
+        are updated, preserving stored IDs and completed results.
 
         Args:
             source: Dataset or PixelTable table to process up to `max_batches` batches.
@@ -599,8 +642,9 @@ class GoldDoerWithTable(GoldDoer, ABC):
                 to `idx_vector`. Pass `idx` for sample-only sources.
 
         Returns:
-            The intermediate table at `table_path`. Further processing may be
-            required to populate the result column.
+            The intermediate table at `table_path`. When no rows match a
+            restriction, a new table is empty and existing rows are preserved.
+            Operations on precomputed vectors populate their results later.
 
         Raises:
             ValueError: If the restriction key, source data, or existing table is invalid.
@@ -614,9 +658,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
 
         # The table exists, but it may be missing some columns or rows.
         completed: set[int] = set()  # IDs of rows completely in the table
-        repairs: dict[int, set[str]] = defaultdict(
-            set
-        )  # IDs of rows with missing columns
+        repairs: _Repairs = {}
         missing_columns: set[str] = set()  # Columns missing from the table
         next_id = 0  # Next free ID for new rows in the table
         if gold_table is not None:
@@ -625,6 +667,17 @@ class GoldDoerWithTable(GoldDoer, ABC):
                     gold_table, restrict_to, restriction_idx_key
                 )
             )
+
+        infer_result_shape = (
+            self._RESULT_TYPE is pxt.Array
+            and self.force_fixed_result_shape
+            and not completed
+            and not repairs
+            and (
+                gold_table is None
+                or gold_table.select().schema[self.result_key].matches(ArrayType())
+            )
+        )
 
         # get the dataset from the source
         # source as dataset is used directly, source as table is filtered to only include missing rows
@@ -688,39 +741,46 @@ class GoldDoerWithTable(GoldDoer, ABC):
                 continue
 
             batch.setdefault(self.result_key, [None] * len(batch["idx"]))
-            batch, next_id = self._compute_from_batch(batch, next_id)
+            start_id = next_id
+            batch, next_id = self._compute_from_batch(batch, start_id)
 
             if not batch:
                 continue
 
-            # if the gold table does not exist yet, create it with the schema inferred from the first batch
-            if gold_table is None:
-                if (
-                    self._RESULT_TYPE is pxt.Array
-                    and batch[self.result_key][0] is not None
-                    and self.force_fixed_result_shape
-                ):
-                    shape = tuple(batch[self.result_key][0].shape)
-                    schema[self.result_key] = pxt.Array[shape, pxt.Float]  # type: ignore[misc]
+            if infer_result_shape and batch[self.result_key][0] is not None:
+                shape = tuple(batch[self.result_key][0].shape)
+                schema[self.result_key] = pxt.Array[shape, pxt.Float]  # type: ignore[misc]
+                if gold_table is not None:
+                    # A previous empty restriction left the result shape unknown.
+                    gold_table.add_columns(
+                        {self.result_key: schema[self.result_key]}, if_exists="replace"
+                    )
+            infer_result_shape = False
 
+            if gold_table is None:
                 gold_table = get_valid_table(
                     self.table_path, schema, primary_key=self.primary_index_key
                 )
 
             # add rows to the gold table
-            pending.extend(self._prepare_rows(batch, gold_table, repairs))
+            new_rows = self._prepare_rows(batch, gold_table, repairs)
+            if self.primary_index_key != self.source_index_key and len(new_rows) < len(
+                batch["idx"]
+            ):
+                next_id = start_id
+                for row in new_rows:
+                    row[self.primary_index_key] = next_id
+                    next_id += 1
+            pending.extend(new_rows)
             if len(pending) >= self.min_pxt_insert_size:
                 gold_table.insert(pending)
                 pending = []
 
-        if isinstance(source, Table) and not seen and not self.include_tensors_in_table:
-            if gold_table is not None:
-                return gold_table
-            return get_valid_table(
-                self.table_path, schema, primary_key=self.primary_index_key
-            )
-
-        if gold_table is None or (not pending and gold_table.count() == 0):
+        if (
+            not seen
+            and (not isinstance(source, Table) or self.include_tensors_in_table)
+            and (gold_table is None or gold_table.count() == 0)
+        ):
             raise ValueError(
                 "No rows were processed, the gold table was not created or is empty."
             )
@@ -728,13 +788,18 @@ class GoldDoerWithTable(GoldDoer, ABC):
         if repairs:
             raise ValueError(f"Missing inputs cannot be filled: {sorted(repairs)}")
 
+        if gold_table is None:
+            return get_valid_table(
+                self.table_path, schema, primary_key=self.primary_index_key
+            )
+
         if pending:
             gold_table.insert(pending)
 
         return gold_table
 
     def estimate_computation_time(self, dataset: Dataset | Table) -> float | None:
-        """Estimate the remaining computation time for the computation.
+        """Estimate the remaining time for samples with incomplete or absent results.
 
         Times `self.estimation_time_batch_count` initial batches, then extrapolates if the dataset's
         size is known.
@@ -754,7 +819,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
                 unknown size returns None after logging its average time per batch.
         """
         if isinstance(dataset, Table):
-            dataset = GoldPxtTorchDataset(dataset)
+            dataset = GoldPxtTorchDataset(self._source_query(dataset))
 
         dataloader = DataLoader(
             dataset,
@@ -796,6 +861,57 @@ class GoldDoerWithTable(GoldDoer, ABC):
         return None
 
 
+class GoldDoerFromSamples(GoldDoerWithTable, ABC):
+    """Stage descriptions or vectors from samples identified by `idx`.
+
+    During vectorization, targets can provide labels that would otherwise
+    have to be supplied by the source.
+
+    Attributes:
+        data_key: Column containing model inputs or embeddings.
+        target_key: Optional source column for target filtering.
+        target_to_label: Mapping from target values to generated labels.
+        vectorizer: Tool that expands a sample into vectors, if configured.
+    """
+
+    _RESULT_TYPE: type = pxt.Array
+    data_key: str
+    target_key: str
+    target_to_label: dict[tuple[int, ...], str] | None
+    vectorizer: "GoldTensorVectorizationTool | None"
+
+    @abstractmethod
+    def _compute_from_batch(
+        self, batch: dict[str, Any], start_idx: int
+    ) -> tuple[dict[str, Any], int]:
+        """Compute descriptions or vectors and return the next available ID."""
+
+    @property
+    def tensors_specification(self) -> dict[str, ValidateBatchedTensorOptions]:
+        """Require model inputs or embeddings of variable rank."""
+        return {self.data_key: ValidateBatchedTensorOptions()}
+
+    @property
+    def required_source_keys(self) -> set[str]:
+        """Exclude labels that can be derived from a target."""
+        keys = super().required_source_keys
+        if (
+            self.vectorizer is not None
+            and self.target_to_label is not None
+            and self.label_key is not None
+        ):
+            keys.discard(self.label_key)
+        return keys
+
+    def _source_keys(self, available: set[str]) -> set[str]:
+        keys = self.required_source_keys
+        if self.vectorizer is not None and self.target_key in available:
+            keys.add(self.target_key)
+        elif self.label_key is not None:
+            keys.add(self.label_key)
+        return keys
+
+
 class GoldDoerFromVectors(GoldDoerWithTable):
     """GoldDoer working from a vectorized input and storing results in a table.
 
@@ -829,7 +945,7 @@ class GoldDoerFromVectors(GoldDoerWithTable):
 
     Note:
         This is the base class for features instantiating data orchestration that
-        populate an intermediate table.  `_MINIMAL_GOLD_SCHEMA` defines the minimal
+        populate an intermediate table.  `_MINIMAL_SOURCE_GOLD_SCHEMA` defines the minimal
         expected columns in the intermediary table. Each subclass should adapt it if needed.
     """
 
@@ -838,6 +954,7 @@ class GoldDoerFromVectors(GoldDoerWithTable):
         "idx_vector": pxt.Required[pxt.Int],
     }
     _PRIMARY_INDEX_KEY: str = "idx_vector"
+    _COMPUTES_RESULT_DURING_STAGING = False
 
     def __init__(
         self,

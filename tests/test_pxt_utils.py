@@ -546,7 +546,7 @@ class TestCountComputedElements:
     def teardown_method(self):
         pxt.drop_dir("unit_test", force=True)
 
-    def test_counts_distinct_samples_with_a_value(self):
+    def test_counts_distinct_samples_with_all_values(self):
         table = pxt.create_table(
             "unit_test.table",
             source=[
@@ -554,6 +554,8 @@ class TestCountComputedElements:
                 {"idx": 1, "value": None},
                 {"idx": 2, "value": 2.0},
                 {"idx": 2, "value": 3.0},
+                {"idx": 3, "value": 4.0},
+                {"idx": 3, "value": None},
             ],
         )
 

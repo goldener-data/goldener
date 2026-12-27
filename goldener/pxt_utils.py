@@ -185,7 +185,14 @@ class GoldPxtTorchDataset(PixeltablePytorchDataset):
         assert snapshot is not None
         try:
             self._length = snapshot.count()
-            torch_dataset = snapshot.to_pytorch_dataset()
+            if not self._length and any(
+                isinstance(column, ArrayType) and column.shape is None
+                for column in snapshot.select().schema.values()
+            ):
+                # PixelTable cannot export unshaped arrays, even with no rows.
+                torch_dataset = snapshot.select(empty=0).to_pytorch_dataset()
+            else:
+                torch_dataset = snapshot.to_pytorch_dataset()
         finally:
             pxt.drop_table(snapshot_path, force=True)
         assert isinstance(torch_dataset, PixeltablePytorchDataset)
@@ -223,7 +230,7 @@ class GoldPxtTorchDataset(PixeltablePytorchDataset):
         This method removes the cache directory created by PixeltablePytorchDataset
         to prevent accumulation of temporary files.
         """
-        if self.path.exists() and not self.keep_cache:
+        if hasattr(self, "path") and not self.keep_cache:
             shutil.rmtree(self.path, ignore_errors=True)
 
 
@@ -261,10 +268,8 @@ def get_array_column_shapes_from_query(query: Query) -> dict[str, tuple[int, ...
     shapes = {}
 
     for col_name, col_type in query.schema.items():
-        if isinstance(col_type, ArrayType):
-            shape = col_type.shape
-            assert shape is not None
-            shapes[col_name] = tuple(s for s in shape if s is not None)
+        if isinstance(col_type, ArrayType) and col_type.shape is not None:
+            shapes[col_name] = tuple(s for s in col_type.shape if s is not None)
 
     return shapes
 
@@ -382,12 +387,10 @@ def sample_indices_for_vectors(table: Table, idx_vectors: list[int]) -> torch.Te
 
 
 def count_computed_elements(table: Table, col_expr: Expr, idx_col: Expr) -> int:
-    """Count the distinct samples that already have a computed element in a table.
+    """Count samples whose stored results are all populated.
 
-    A sample counts as computed when its `col_expr` value is set, the same rule the
-    sequential describe and vectorize steps use to skip samples when resuming. Distinct
-    `idx_col` values are counted, so a sample stored as several rows (e.g. one per vector)
-    is counted once.
+    A sample with multiple vectors counts once. A missing result in any of
+    its rows makes the sample pending when resuming description or vectorization.
 
     Args:
         table: The PixelTable table holding the results.
@@ -395,14 +398,16 @@ def count_computed_elements(table: Table, col_expr: Expr, idx_col: Expr) -> int:
         idx_col: Expression of the column holding the sample index.
 
     Returns:
-        The number of distinct samples with a computed element.
+        The number of distinct samples with complete results.
     """
-    return (
-        table.where(col_expr != None)  # noqa: E711
+    total = table.select(idx_col).distinct().count()
+    incomplete = (
+        table.where(col_expr == None)  # noqa: E711
         .select(idx_col)
         .distinct()
         .count()
     )
+    return total - incomplete
 
 
 def get_valid_table(

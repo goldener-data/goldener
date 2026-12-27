@@ -68,9 +68,17 @@ class TestGoldDescriptor:
         descriptor = GoldDescriptor(
             "unit_test.description", embedder, device=torch.device("cpu")
         )
-        rows = descriptor.describe_in_table(DummyDataset()).collect()
+        source = DummyDataset()
+        table = descriptor.describe_in_table(source)
+        rows = table.collect()
         assert {row["idx"] for row in rows} == {0, 1}
         assert all(row["embeddings"].shape == (4, 8, 8) for row in rows)
+        table.where(table.idx == 1).update({"embeddings": None})
+        restored = descriptor.describe_in_table(source).collect()
+        assert len(restored) == 2
+        expected = {row["idx"]: row["embeddings"] for row in rows}
+        for row in restored:
+            np.testing.assert_array_equal(row["embeddings"], expected[row["idx"]])
 
     def test_retains_input_before_transform(self, embedder):
         descriptor = GoldDescriptor(
@@ -78,18 +86,29 @@ class TestGoldDescriptor:
             embedder,
             device=torch.device("cpu"),
             include_tensors_in_table=True,
-            transform=lambda x: x + 1,
+            transform=lambda x: x.float() / 255,
             batch_size=2,
         )
-        source = DummyDataset()
+        source = [
+            {"idx": idx, "data": torch.full((3, 8, 8), 255, dtype=torch.uint8)}
+            for idx in range(2)
+        ]
         expected = embedder.embed_and_fuse(torch.ones(2, 3, 8, 8)).detach().numpy()
         rows = descriptor.describe_in_table(source).collect()
+        assert all(row["data"].dtype == np.uint8 for row in rows)
         np.testing.assert_array_equal(
-            np.stack([row["data"] for row in rows]), np.zeros((2, 3, 8, 8))
+            np.stack([row["data"] for row in rows]), np.full((2, 3, 8, 8), 255)
         )
         np.testing.assert_allclose(
             np.stack([row["embeddings"] for row in rows]), expected
         )
+
+    def test_validates_transformed_model_input(self, embedder):
+        descriptor = GoldDescriptor(
+            "unit_test.description", embedder, transform=lambda x: x.long()
+        )
+        with pytest.raises(ValueError, match="data must be a batched floating tensor"):
+            descriptor.estimate_computation_time(DummyDataset())
 
     def test_vectorized_description_resumes_by_sample(self, embedder, vectorizer):
         source = DummyDataset(add_target=True)
@@ -122,7 +141,6 @@ class TestGoldDescriptor:
                     "idx": 7,
                     "data": np.zeros((3, 8, 8), dtype=np.float32),
                     "target": target,
-                    "label": ["foreground", "background"],
                 }
             ],
         )
