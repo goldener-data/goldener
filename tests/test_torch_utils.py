@@ -13,6 +13,7 @@ from goldener.torch_utils import (
     ResetableTorchIterableDataset,
     get_unique_values_in_tensor,
     shuffle_list,
+    UniqueDataset,
 )
 
 
@@ -312,3 +313,11 @@ class TestShuffleList:
     def test_singleton_list(self):
         out = shuffle_list([42], generator=torch.Generator().manual_seed(0))
         assert out == [42]
+
+
+@pytest.mark.parametrize(
+    "dataset_id", [pytest.param("", id="empty"), pytest.param(1, id="non-string")]
+)
+def test_unique_dataset_rejects_invalid_id(dataset_id):
+    with pytest.raises(ValueError, match="dataset_id must be a non-empty string"):
+        UniqueDataset([], dataset_id)

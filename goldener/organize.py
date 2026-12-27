@@ -1,12 +1,16 @@
 """Organize data into balanced or progressively expanding training batches.
 
-`GoldClusterizedBatchSampler` balances batches across clusters. `GoldDensityWeightsCurriculumBatchSampler`
-admits samples in ascending embedding-density order according to a pacing schedule.
+`GoldClusterizedBatchSampler` balances batches across clusters.
+`GoldDensityWeightsCurriculumBatchSampler` admits samples in ascending
+embedding-density order according to a pacing schedule.
 
-- `ExhaustedClusterStrategy` controls how cluster-balanced sampling handles depleted pools.
+- `ExhaustedClusterStrategy` controls how cluster-balanced sampling handles
+  depleted pools.
 - `PacingFunction` selects the schedule used by the curriculum sampler.
-- `GoldClusterizedBatchSampler` orchestrates embedding, vectorization, clustering, and balanced batches.
-- `GoldDensityWeightsCurriculumBatchSampler` orchestrates embedding, optional vectorization, density scoring, and easy-to-hard batches.
+- `GoldClusterizedBatchSampler` orchestrates embedding, vectorization,
+  clustering, and balanced batches.
+- `GoldDensityWeightsCurriculumBatchSampler` orchestrates embedding, optional
+  vectorization, density scoring, and easy-to-hard batches.
 """
 
 from enum import Enum
@@ -18,11 +22,15 @@ from logging import getLogger
 from typing import Iterator
 
 import torch
-from torch.utils.data import Dataset, IterableDataset, Sampler, Subset
+from torch.utils.data import IterableDataset, Sampler, Subset
 from torch import Generator
 from goldener.describe import GoldDescriptor
 from goldener.clusterize import GoldClusterizer
-from goldener.torch_utils import shuffle_list, get_dataset_sample_dict
+from goldener.torch_utils import (
+    UniqueDataset,
+    get_dataset_sample_dict,
+    shuffle_list,
+)
 from goldener.utils import validate_scalar
 from goldener.vectorize import GoldVectorizer
 from goldener.weigh import GoldDensityWeigher
@@ -76,7 +84,7 @@ class GoldClusterizedBatchSampler(Sampler):
 
     def __init__(
         self,
-        dataset: Dataset,
+        dataset: UniqueDataset,
         batch_size: int,
         clusterizer: GoldClusterizer,
         descriptor: GoldDescriptor,
@@ -90,7 +98,10 @@ class GoldClusterizedBatchSampler(Sampler):
         """Initialize the batch sampler based on clustering results.
 
         Args:
-            dataset: dataset to sample from.
+            dataset: PyTorch dataset wrapped in `UniqueDataset` with a stable ID.
+                Pass the underlying dataset to the DataLoader. For a `Subset`,
+                omit `idx` from the input samples so the descriptor assigns local
+                positions, including a separate position for each repeated entry.
             batch_size: batch size specifying the size of each batch. Fix the number of clusters if
                 n_clusters is None.
             clusterizer: clusterizer to cluster the data into clusters.
@@ -108,10 +119,21 @@ class GoldClusterizedBatchSampler(Sampler):
             generator: optional generator to manage the random shuffling.
                 If None, a new generator will be created with a random seed.
             strategy: strategy to apply when a cluster is exhausted. See ExhaustedClusterStrategy for more details.
+
+        Raises:
+            ValueError: If preprocessing receives an unwrapped dataset or the
+                input conflicts with result table metadata, if clustering returns
+                no samples, or if cluster sizes differ with `force_same_size=True`.
         """
-        if isinstance(dataset, Subset):
+        if not isinstance(dataset, UniqueDataset):
+            raise ValueError(
+                "Wrap dataset inputs in UniqueDataset with a stable identifier "
+                "when using a descriptor or vectorizer."
+            )
+        samples = dataset.dataset
+        if isinstance(samples, Subset):
             sample = get_dataset_sample_dict(
-                dataset,
+                samples,
             )
             if "idx" in sample:
                 raise ValueError(
@@ -150,7 +172,6 @@ class GoldClusterizedBatchSampler(Sampler):
             )
             for cluster_idx in range(n_clusters)
         }
-
         self._indices_per_cluster = {
             cluster_idx: cluster_indices
             for cluster_idx, cluster_indices in indices_per_cluster.items()
@@ -453,7 +474,7 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
 
     def __init__(
         self,
-        dataset: Dataset,
+        dataset: UniqueDataset,
         batch_size: int,
         weigher: GoldDensityWeigher,
         descriptor: GoldDescriptor,
@@ -468,8 +489,9 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         """Initialize the sampler and compute a stable sample ranking.
 
         Args:
-            dataset: Dataset to sample from. Items in a `Subset` must omit `idx`
-                so the descriptor can assign positions within the subset.
+            dataset: Dataset wrapped in `UniqueDataset` with a stable ID. Items in
+                a `Subset` must omit `idx` so the descriptor can assign positions
+                within the subset.
             batch_size: Positive number of samples per batch.
             weigher: Weigher that scores sample density.
             descriptor: Descriptor that embeds the dataset before weighing.
@@ -488,14 +510,20 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
                 subset whose items provide `idx`.
             RuntimeError: If the density weigher finds unscored vectors or no scores.
         """
-        if isinstance(dataset, IterableDataset):
+        if not isinstance(dataset, UniqueDataset):
+            raise ValueError(
+                "Wrap dataset inputs in UniqueDataset with a stable identifier "
+                "when using a descriptor or vectorizer."
+            )
+        samples = dataset.dataset
+        if isinstance(samples, IterableDataset):
             raise ValueError(
                 "GoldDensityWeightsCurriculumBatchSampler requires a map-style dataset."
             )
 
-        if isinstance(dataset, Subset):
+        if isinstance(samples, Subset):
             sample = get_dataset_sample_dict(
-                dataset,
+                samples,
             )
             if "idx" in sample:
                 raise ValueError(
