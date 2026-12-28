@@ -1,3 +1,5 @@
+import subprocess
+
 import numpy as np
 import pytest
 import torch
@@ -10,6 +12,7 @@ from goldener.clusterize import (
     GoldRandomClusteringTool,
     GoldSKLearnClusteringTool,
 )
+from goldener.do import GoldTool
 from goldener.labelize import GoldKnnLabelPredictionTool
 from goldener.match import GoldMMDMatchingTool
 from goldener.profile import (
@@ -17,7 +20,6 @@ from goldener.profile import (
     GoldLinearExtrapolator,
     GoldMemoryEstimator,
     GoldQuadraticExtrapolator,
-    GoldTool,
     MemoryEstimationResult,
     get_ru_maxrss_bytes,
 )
@@ -119,7 +121,7 @@ class TestGoldExtrapolator:
             ),
         ],
     )
-    def test_fit_predict_and_solve_for_target(
+    def test_fit_predict_and_solve(
         self,
         extrapolator_cls,
         x_vals,
@@ -133,15 +135,15 @@ class TestGoldExtrapolator:
         with pytest.raises(RuntimeError, match="must be fitted"):
             extrapolator.predict(target_x)
         with pytest.raises(RuntimeError, match="must be fitted"):
-            extrapolator.solve_for_target(budget)
+            extrapolator.solve(budget)
 
         r2 = extrapolator.fit(x_vals, y_vals)
 
         assert r2 == pytest.approx(1.0, abs=1e-9)
         assert extrapolator.r2_score == pytest.approx(1.0, abs=1e-9)
         assert extrapolator.predict(target_x) == pytest.approx(expected_y, rel=1e-6)
-        assert extrapolator.solve_for_target(budget) == expected_x
-        assert extrapolator.solve_for_target(1.0) == 0
+        assert extrapolator.solve(budget) == expected_x
+        assert extrapolator.solve(1.0) == 0
 
     @pytest.mark.parametrize(
         "extrapolator_cls",
@@ -154,8 +156,8 @@ class TestGoldExtrapolator:
 
         assert r2 == pytest.approx(1.0)
         assert extrapolator.predict(10_000) == pytest.approx(500.0)
-        assert extrapolator.solve_for_target(1_000.0) is None
-        assert extrapolator.solve_for_target(400.0) == 0
+        assert extrapolator.solve(1_000.0) is None
+        assert extrapolator.solve(400.0) == 0
 
     @pytest.mark.parametrize(
         ("extrapolator_cls", "x_vals", "y_vals", "match"),
@@ -194,6 +196,20 @@ class TestGoldExtrapolator:
                 (100, 200),
                 "positive",
                 id="non_positive_x",
+            ),
+            pytest.param(
+                GoldLinearExtrapolator,
+                (100, 200),
+                (100.0, float("nan")),
+                "finite",
+                id="nan_y",
+            ),
+            pytest.param(
+                GoldLinearExtrapolator,
+                (100, 200),
+                (100.0, -5.0),
+                "nonnegative",
+                id="negative_y",
             ),
         ],
     )
@@ -252,8 +268,13 @@ class TestGoldMemoryEstimator:
             pytest.param({"probe_sizes": (0, 10)}, "probe_sizes", id="zero_probe"),
             pytest.param(
                 {"probe_sizes": (10, 200), "input_shape": (100, 8)},
-                "<= input_shape",
+                "must be within",
                 id="probe_exceeds_b",
+            ),
+            pytest.param(
+                {"probe_sizes": (5, 20), "n_clusters": 10},
+                "must be within",
+                id="probe_below_n_clusters",
             ),
             pytest.param(
                 {"probe_sizes": (50,)},
@@ -560,3 +581,66 @@ class TestGoldMemoryEstimator:
         assert cpu_result.measured_vram_bytes is None
         assert cpu_result.estimated_full_vram_bytes is None
         assert "CUDA is not available" in caplog.text
+
+    def test_default_probes_filtered_by_min_chunk_size(self, monkeypatch):
+        probed: list[int] = []
+
+        def fake_probe(tool, n, feature_dim, measure_vram, tool_kwargs):
+            probed.append(n)
+            return 1_000 + 10 * n, None
+
+        monkeypatch.setattr(
+            GoldMemoryEstimator,
+            "_measure_single_probe",
+            staticmethod(fake_probe),
+        )
+        result = GoldMemoryEstimator(isolate_probes=False).estimate(
+            tool=GoldRandomClusteringTool(0),
+            input_shape=(10_000, 8),
+            available_ram_bytes=10_000_000,
+            n_clusters=300,
+        )
+
+        assert probed == [512, 1024, 2048]
+        assert result.probe_sizes == (512, 1024, 2048)
+
+    @pytest.mark.parametrize(
+        ("returncode", "stderr", "expect_oom"),
+        [
+            pytest.param(1, b"ValueError: bad tool config", False, id="tool_error"),
+            pytest.param(-9, b"", True, id="sigkill_oom"),
+            pytest.param(137, b"Killed", True, id="exit_137_oom"),
+        ],
+    )
+    def test_subprocess_exit_code_classification(
+        self, monkeypatch, returncode, stderr, expect_oom
+    ):
+        monkeypatch.setattr(
+            "goldener.profile.subprocess.run",
+            lambda *args, **kwargs: subprocess.CompletedProcess(
+                args=[], returncode=returncode, stdout=b"", stderr=stderr
+            ),
+        )
+        estimator = GoldMemoryEstimator(isolate_probes=True)
+        tool = GoldRandomClusteringTool(0)
+
+        if expect_oom:
+            ram_b, vram_b, oom, timed_out = estimator._probe_subprocess(
+                tool=tool,
+                n=64,
+                feature_dim=8,
+                measure_vram=False,
+                tool_kwargs={"n_clusters": 2},
+                timeout_s=10.0,
+            )
+            assert (ram_b, vram_b, oom, timed_out) == (None, None, True, False)
+        else:
+            with pytest.raises(RuntimeError, match="bad tool config"):
+                estimator._probe_subprocess(
+                    tool=tool,
+                    n=64,
+                    feature_dim=8,
+                    measure_vram=False,
+                    tool_kwargs={"n_clusters": 2},
+                    timeout_s=10.0,
+                )

@@ -421,18 +421,20 @@ class TestGoldSKLearnClusteringTool:
         assert torch.equal(first, expected)
 
     @pytest.mark.parametrize(
-        ("make_tool", "expected_cls", "expected_probes"),
+        ("make_tool", "expected_cls", "expected_probes", "expect_warning"),
         [
             pytest.param(
                 lambda: GoldRandomClusteringTool(0),
                 GoldLinearExtrapolator,
-                (256, 512, 1024, 2048, 4096),
+                (256, 512, 1024, 2048),
+                False,
                 id="random",
             ),
             pytest.param(
                 lambda: GoldSKLearnClusteringTool(KMeans(n_clusters=2, random_state=0)),
                 GoldLinearExtrapolator,
-                (256, 512, 1024, 2048, 4096),
+                (256, 512, 1024, 2048),
+                False,
                 id="sklearn_kmeans",
             ),
             pytest.param(
@@ -445,13 +447,33 @@ class TestGoldSKLearnClusteringTool:
                 ),
                 GoldQuadraticExtrapolator,
                 (256, 512, 1024, 2048),
+                False,
                 id="sklearn_quadratic_dict_mapping",
+            ),
+            pytest.param(
+                lambda: GoldSKLearnClusteringTool(
+                    type(
+                        "CustomEstimator",
+                        (),
+                        {"n_clusters": 2, "predict": lambda self, x: x},
+                    )()
+                ),
+                GoldLinearExtrapolator,
+                (256, 512, 1024, 2048),
+                True,
+                id="sklearn_unknown_estimator_warns",
             ),
         ],
     )
-    def test_memory_profiling_hooks(self, make_tool, expected_cls, expected_probes):
+    def test_memory_profiling_hooks(
+        self, caplog, make_tool, expected_cls, expected_probes, expect_warning
+    ):
         tool = make_tool()
-        assert isinstance(tool.memory_extrapolator, expected_cls)
+        with caplog.at_level("WARNING", logger="goldener.clusterize"):
+            extrapolator = tool.memory_extrapolator
+
+        assert isinstance(extrapolator, expected_cls)
+        assert ("defaulting to GoldLinearExtrapolator" in caplog.text) is expect_warning
         assert tool.default_probe_sizes == expected_probes
         assert tool.min_chunk_size(n_clusters=3) == 3
 
