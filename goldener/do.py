@@ -4,6 +4,7 @@ from typing import Callable
 import pixeltable as pxt
 
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.utils import validate_scalar
 
 
 class GoldDoer:
@@ -30,7 +31,18 @@ class GoldDoer:
             allow_existing: Whether to allow using existing tables. Defaults to True.
             drop_table: Whether to drop intermediate tables. Defaults to False.
             max_batches: Optional maximum number of batches to process.
+
+        Raises:
+            ValueError: If `max_batches` is invalid.
         """
+        validate_scalar(
+            max_batches,
+            "max_batches",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+            allow_none=True,
+        )
         self.allow_existing = allow_existing
         self.drop_table = drop_table
         self.max_batches = max_batches
@@ -61,12 +73,6 @@ class GoldDoerWithTable(GoldDoer):
         batch_size: Batch size used when iterating over the data. Defaults to 1.
         num_workers: Number of workers for the PyTorch DataLoader. Defaults to 0.
         label_key: Optional key for label stratification.
-
-    Raises:
-        ValueError: If a customizable key uses a name in `_RESERVED_KEYS`
-            merged with the keys of `_MINIMAL_SCHEMA`, if customizable keys
-            share the same value, or if `to_keep_schema` defines one of those
-            names.
 
     Note:
         This is the base class for features instantiating data orchestration that
@@ -111,10 +117,31 @@ class GoldDoerWithTable(GoldDoer):
             label_key: Optional key for label stratification.
 
         Raises:
-            ValueError: If a key attribute is named after an identity column, if key
-                attributes share the same value, or if `to_keep_schema` defines an
-                identity column.
+            ValueError: If `max_batches`, `min_pxt_insert_size`, `batch_size` or
+                `num_workers` is invalid, if a key attribute is named after an
+                identity column, if key attributes share the same value, or if
+                `to_keep_schema` defines an identity column.
         """
+        validate_scalar(
+            min_pxt_insert_size,
+            "min_pxt_insert_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            batch_size,
+            "batch_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_scalar(
+            num_workers,
+            "num_workers",
+            kind="integer",
+            require_nonnegative=True,
+        )
         super().__init__(
             allow_existing=allow_existing,
             drop_table=drop_table,
