@@ -34,8 +34,7 @@ from tqdm import tqdm
 from goldener.clusterize import get_random_chunk_assignment
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import filter_batch_from_indices
-from goldener.do import GoldDoerWithTable
-from goldener.profile import GoldTool
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,

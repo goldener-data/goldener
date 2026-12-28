@@ -37,7 +37,7 @@ from tqdm import tqdm
 
 from goldener.clusterize import get_random_chunk_assignment
 from goldener.distance import DistanceType
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,
@@ -47,7 +47,6 @@ from goldener.pxt_utils import (
     make_batch_ready_for_table,
     sample_indices_for_vectors,
 )
-from goldener.profile import GoldTool
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
 from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (

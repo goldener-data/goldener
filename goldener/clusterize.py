@@ -28,12 +28,11 @@ from sklearn.base import ClusterMixin
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.profile import (
     GoldExtrapolator,
     GoldLinearExtrapolator,
     GoldQuadraticExtrapolator,
-    GoldTool,
 )
 from goldener.pxt_utils import (
     set_value_to_idx_rows,
@@ -63,15 +62,13 @@ class GoldClusteringTool(GoldTool):
 
     @property
     def memory_extrapolator(self) -> GoldExtrapolator:
-        """Return a fresh linear extrapolator by default for clustering tools."""
+        """Return the default extrapolator for clustering tools."""
         return GoldLinearExtrapolator()
 
     @property
     def default_probe_sizes(self) -> tuple[int, ...]:
         """Return default laptop-safe sample sizes used when probing memory usage."""
-        if isinstance(self.memory_extrapolator, GoldQuadraticExtrapolator):
-            return (256, 512, 1024, 2048)
-        return (256, 512, 1024, 2048, 4096)
+        return (256, 512, 1024, 2048)
 
     def run_memory_probe(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Run `fit` on synthetic probe vectors using the required `n_clusters` argument."""
@@ -391,6 +388,10 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
     """
 
     _EXTRAPOLATOR_BY_ESTIMATOR: dict[str, type[GoldExtrapolator]] = {
+        "KMeans": GoldLinearExtrapolator,
+        "MiniBatchKMeans": GoldLinearExtrapolator,
+        "BisectingKMeans": GoldLinearExtrapolator,
+        "Birch": GoldLinearExtrapolator,
         "AgglomerativeClustering": GoldQuadraticExtrapolator,
         "AffinityPropagation": GoldQuadraticExtrapolator,
         "OPTICS": GoldQuadraticExtrapolator,
@@ -404,6 +405,10 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
             extrapolator_cls = self._EXTRAPOLATOR_BY_ESTIMATOR.get(cls.__name__)
             if extrapolator_cls is not None:
                 return extrapolator_cls()
+        logger.warning(
+            f"No memory extrapolator configured for estimator "
+            f"'{type(self.tool).__name__}'; defaulting to GoldLinearExtrapolator."
+        )
         return GoldLinearExtrapolator()
 
     def __init__(

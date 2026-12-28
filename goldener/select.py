@@ -36,8 +36,7 @@ from goldener.clusterize import (
     GoldClusteringTool,
     get_random_chunk_assignment,
 )
-from goldener.do import GoldDoerWithTable
-from goldener.profile import GoldTool
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.distance import (
     DistanceType,
     compute_cluster_centroids_and_intra_distances,

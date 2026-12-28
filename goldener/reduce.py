@@ -22,7 +22,7 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.random_projection import GaussianRandomProjection
 
-from goldener.profile import GoldTool
+from goldener.do import GoldTool
 from goldener.utils import validate_batched_tensor
 
 

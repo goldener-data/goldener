@@ -33,6 +33,7 @@ from goldener.clusterize import (
 from goldener.describe import (
     GoldDescriptor,
 )
+from goldener.do import GoldTool
 from goldener.analyze import (
     GoldHardPredictionAnalysisTool,
     GoldPredictionAnalysisTool,
@@ -71,7 +72,6 @@ from goldener.profile import (
     GoldLinearExtrapolator,
     GoldMemoryEstimator,
     GoldQuadraticExtrapolator,
-    GoldTool,
     MemoryEstimationResult,
 )
 from goldener.pxt_utils import GoldPxtTorchDataset

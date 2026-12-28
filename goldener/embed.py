@@ -19,7 +19,7 @@ from enum import Enum
 
 import torch
 
-from goldener.profile import GoldTool
+from goldener.do import GoldTool
 
 
 class GoldEmbeddingTool(GoldTool):

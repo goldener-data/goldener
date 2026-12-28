@@ -22,8 +22,7 @@ from pixeltable.type_system import ArrayType
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from goldener.do import GoldDoerWithTable
-from goldener.profile import GoldTool
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,

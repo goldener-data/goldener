@@ -32,8 +32,7 @@ from torch import Generator
 import pixeltable as pxt
 from pixeltable.catalog import Table
 
-from goldener.do import GoldDoerWithTable
-from goldener.profile import GoldTool
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.embed import EmbeddingFusionStrategy, GoldEmbeddingFusionTool
 from goldener.select import GoldSelectionTool
 from goldener.pxt_utils import (

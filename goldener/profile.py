@@ -1,19 +1,16 @@
 """Resource profiling and memory estimation for Goldener tools.
 
-This module provides general parametric extrapolators, the `GoldTool` profiling
-interface, and `GoldMemoryEstimator` to estimate peak RAM and CUDA VRAM usage and
-recommend safe chunk sizes (`chunk`) for `GoldDoer` pipelines. Future time-estimation
-utilities can also live in this module.
+This module provides general parametric extrapolators and `GoldMemoryEstimator` to
+estimate peak RAM and CUDA VRAM usage and recommend safe chunk sizes (`chunk`) for
+`GoldDoer` pipelines.
 
 - `GoldExtrapolator` is the abstract base class for parametric scaling curves (`x -> y`),
   implemented by `GoldLinearExtrapolator` (OLS) and `GoldQuadraticExtrapolator` (NNLS).
-- `GoldTool` is the base class for Goldener tensor computation tools, exposing optional
-  profiling hooks (`memory_extrapolator`, `default_probe_sizes`, `run_memory_probe`,
-  `min_chunk_size`) that default to `NotImplementedError` until implemented.
 - `MemoryEstimationResult` holds the budgets, extrapolated peak usage, recommended chunk
   size, $R^2$ confidence diagnostics, and raw probe measurements.
-- `GoldMemoryEstimator` probes a `GoldTool` on synthetic `torch.float32` inputs, fits its
-  extrapolator, and recommends a chunk size for caller-supplied memory budgets.
+- `GoldMemoryEstimator` probes any `goldener.do.GoldTool` on synthetic `torch.float32`
+  inputs, fits its extrapolator, and recommends a chunk size for caller-supplied memory
+  budgets.
 - `get_ru_maxrss_bytes` returns the current process's kernel peak RSS on Unix systems.
 """
 
@@ -23,6 +20,7 @@ import json
 import math
 import os
 import pickle
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,8 +38,9 @@ import psutil
 import torch
 from scipy.optimize import nnls
 
+from goldener.do import GoldTool
 from goldener.torch_utils import check_cuda_available
-from goldener.utils import validate_scalar
+from goldener.utils import validate_batched_tensor, validate_scalar
 
 
 logger = getLogger(__name__)
@@ -80,7 +79,7 @@ class GoldExtrapolator(ABC):
 
     Subclasses fit a scaling curve to measured `(x, y)` pairs (for example, sample count
     versus peak memory bytes or execution time), store the fitted parameters and `r2_score`
-    as instance attributes, and expose `predict` and `solve_for_target` methods.
+    as instance attributes, and expose `predict` and `solve` methods.
 
     Attributes:
         r2_score: Coefficient of determination ($R^2$) from the most recent `fit` call,
@@ -118,43 +117,60 @@ class GoldExtrapolator(ABC):
         x: Sequence[float],
         y: Sequence[float],
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Validate `x` and `y` sequences and return float64 NumPy arrays.
+        """Validate `x` and `y` sequences using tensor checks and return float64 arrays.
 
         Args:
-            x: Positive input coordinates with at least `min_points` distinct values.
-            y: Observed values aligned with `x`.
+            x: Positive finite input coordinates with at least `min_points` distinct values.
+            y: Non-negative finite target values aligned with `x`.
 
         Returns:
             A pair `(x_arr, y_arr)` of 1D float64 NumPy arrays.
 
         Raises:
             ValueError: If lengths differ, fewer than `min_points` distinct `x` values
-                are provided, or any `x` value is not a finite positive real number.
+                are provided, or `x` / `y` fail shape, finiteness, or sign checks.
         """
         if len(x) != len(y):
             raise ValueError("x and y must have the same length.")
-        if len(set(x)) < self.min_points:
+        if any(isinstance(val, bool) for val in x):
+            raise ValueError("x values must be positive real numbers, not booleans.")
+        if any(isinstance(val, bool) for val in y):
+            raise ValueError("y values must be nonnegative real numbers, not booleans.")
+
+        x_arr = np.asarray(x, dtype=np.float64)
+        y_arr = np.asarray(y, dtype=np.float64)
+        validate_batched_tensor(
+            torch.from_numpy(x_arr),
+            1,
+            None,
+            "x",
+            kind="floating",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        validate_batched_tensor(
+            torch.from_numpy(y_arr),
+            1,
+            len(x_arr),
+            "y",
+            kind="floating",
+            require_nonnegative=True,
+            allow_zero=True,
+        )
+        if len(set(x_arr.tolist())) < self.min_points:
             raise ValueError(
                 f"At least {self.min_points} distinct x values are required to fit "
                 f"{self.__class__.__name__}."
             )
-        for val in x:
-            validate_scalar(
-                val,
-                "x",
-                kind="real",
-                require_nonnegative=True,
-                allow_zero=False,
-            )
-        return np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+        return x_arr, y_arr
 
     @abstractmethod
     def fit(self, x: Sequence[float], y: Sequence[float]) -> float:
         """Fit the extrapolator to measured `(x, y)` pairs.
 
         Args:
-            x: Positive input coordinates with at least `min_points` distinct values.
-            y: Observed target values aligned with `x`.
+            x: Positive finite input coordinates with at least `min_points` distinct values.
+            y: Non-negative finite target values aligned with `x`.
 
         Returns:
             The coefficient of determination ($R^2$) of the fit.
@@ -175,15 +191,16 @@ class GoldExtrapolator(ABC):
         """
 
     @abstractmethod
-    def solve_for_target(self, target_y: float) -> int | None:
-        """Find the largest integer `x` whose predicted value does not exceed `target_y`.
+    def solve(self, y: float) -> int | None:
+        """Find the largest integer `x` whose predicted value does not exceed `y`.
 
         Args:
-            target_y: Maximum allowed target value (for example, a memory budget in bytes).
+            y: Maximum allowed target value (for example, a memory budget in bytes).
 
         Returns:
-            Largest integer `x` with `predict(x) <= target_y`, `0` if even `x = 0` exceeds
-            `target_y`, or `None` if the fitted curve is flat/non-increasing.
+            Largest integer `x` with `predict(x) <= y`, `0` if even `x = 0` exceeds `y`,
+            or `None` when the fitted curve is flat/non-increasing within budget (every `x`
+            satisfies `predict(x) <= y`, so there is no finite upper bound on `x`).
 
         Raises:
             RuntimeError: If called before `fit`.
@@ -193,8 +210,7 @@ class GoldExtrapolator(ABC):
 class GoldLinearExtrapolator(GoldExtrapolator):
     """Ordinary least squares linear extrapolator ($y = a_0 + a_1 x$).
 
-    Suited for algorithms whose resource usage scales linearly with input size (such as
-    `KMeans`, `MiniBatchKMeans`, and `GoldRandomClusteringTool`).
+    Suited for algorithms whose resource usage scales linearly with input size.
 
     Attributes:
         a0: Fitted intercept, or `None` before `fit`.
@@ -250,37 +266,35 @@ class GoldLinearExtrapolator(GoldExtrapolator):
             raise RuntimeError("GoldLinearExtrapolator must be fitted before predict.")
         return max(0.0, self.a0 + self.a1 * x)
 
-    def solve_for_target(self, target_y: float) -> int | None:
-        """Solve $a_0 + a_1 x \\le \\text{target\\_y}$ for the largest integer `x`.
+    def solve(self, y: float) -> int | None:
+        """Solve $a_0 + a_1 x \\le y$ for the largest integer `x`.
 
         Args:
-            target_y: Maximum allowed target value.
+            y: Maximum allowed target value (in the same units as `a0`).
 
         Returns:
-            Largest integer `x` satisfying the target, `0` if `target_y < a0`, or `None`
-            if the fitted slope is non-positive (`a1 <= 1e-12`).
+            Largest integer `x` satisfying `a0 + a1 * x <= y`, `0` if `y < a0`, or `None`
+            if the fitted slope is flat or non-increasing (`a1 <= 1e-12`) while `y >= a0`
+            (every `x` fits, so there is no finite upper bound).
 
         Raises:
             RuntimeError: If called before `fit`.
         """
         if self.a0 is None or self.a1 is None:
-            raise RuntimeError(
-                "GoldLinearExtrapolator must be fitted before solve_for_target."
-            )
-        if target_y < self.a0:
+            raise RuntimeError("GoldLinearExtrapolator must be fitted before solve.")
+        if y < self.a0:
             return 0
         if self.a1 <= 1e-12:
             return None
-        return int(math.floor((target_y - self.a0) / self.a1 + 1e-9))
+        return int(math.floor((y - self.a0) / self.a1 + 1e-9))
 
 
 class GoldQuadraticExtrapolator(GoldExtrapolator):
     """Non-negative least squares quadratic extrapolator ($y = a_0 + a_1 x + a_2 x^2$).
 
     Fits non-negative coefficients ($a_0, a_1, a_2 \\ge 0$) via `scipy.optimize.nnls`.
-    Suited for algorithms that allocate $O(n^2)$ structures (such as
-    `AgglomerativeClustering` or `SpectralClustering`) while gracefully reducing to linear
-    ($a_2 = 0$) when growth is linear.
+    Suited for algorithms that allocate $O(n^2)$ structures while gracefully reducing to
+    linear ($a_2 = 0$) when growth is linear.
 
     Attributes:
         a0: Fitted constant coefficient, or `None` before `fit`.
@@ -347,26 +361,25 @@ class GoldQuadraticExtrapolator(GoldExtrapolator):
             )
         return max(0.0, self.a0 + self.a1 * x + self.a2 * (x**2))
 
-    def solve_for_target(self, target_y: float) -> int | None:
-        """Solve $a_0 + a_1 x + a_2 x^2 \\le \\text{target\\_y}$ for the largest integer `x`.
+    def solve(self, y: float) -> int | None:
+        """Solve $a_0 + a_1 x + a_2 x^2 \\le y$ for the largest integer `x`.
 
         Args:
-            target_y: Maximum allowed target value.
+            y: Maximum allowed target value (in the same units as `a0`).
 
         Returns:
-            Largest integer `x` satisfying the target, `0` if `target_y < a0`, or `None`
-            if both `a1` and `a2` are effectively zero.
+            Largest integer `x` satisfying `a0 + a1 * x + a2 * x**2 <= y`, `0` if
+            `y < a0`, or `None` if both `a1` and `a2` are effectively zero while `y >= a0`
+            (every `x` fits, so there is no finite upper bound).
 
         Raises:
             RuntimeError: If called before `fit`.
         """
         if self.a0 is None or self.a1 is None or self.a2 is None:
-            raise RuntimeError(
-                "GoldQuadraticExtrapolator must be fitted before solve_for_target."
-            )
-        if target_y < self.a0:
+            raise RuntimeError("GoldQuadraticExtrapolator must be fitted before solve.")
+        if y < self.a0:
             return 0
-        rem = target_y - self.a0
+        rem = y - self.a0
         if self.a2 > 1e-18:
             disc = self.a1**2 + 4.0 * self.a2 * rem
             x_est = (-self.a1 + math.sqrt(max(0.0, disc))) / (2.0 * self.a2)
@@ -374,54 +387,6 @@ class GoldQuadraticExtrapolator(GoldExtrapolator):
         if self.a1 > 1e-12:
             return int(math.floor(rem / self.a1 + 1e-9))
         return None
-
-
-class GoldTool(ABC):
-    """Base class for Goldener tensor computation tools.
-
-    Declares optional resource-profiling hooks consumed by `GoldMemoryEstimator` (and
-    future profilers). Tool families that do not yet implement profiling inherit
-    `NotImplementedError` defaults.
-    """
-
-    @property
-    def memory_extrapolator(self) -> GoldExtrapolator:
-        """Return a fresh `GoldExtrapolator` matching this tool's memory scaling."""
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not define a memory extrapolator yet."
-        )
-
-    @property
-    def default_probe_sizes(self) -> tuple[int, ...]:
-        """Return default laptop-safe sample sizes for probing this tool's memory usage."""
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not define default probe sizes yet."
-        )
-
-    def run_memory_probe(self, x: torch.Tensor, **kwargs: Any) -> Any:
-        """Execute one synthetic probe tensor through this tool for memory profiling.
-
-        Args:
-            x: Synthetic 2D floating tensor shaped `(probe_size, feature_dim)`.
-            **kwargs: Tool-specific keyword arguments forwarded from `GoldMemoryEstimator.estimate`.
-
-        Returns:
-            Tool output (ignored by the memory estimator).
-        """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not support memory probing yet."
-        )
-
-    def min_chunk_size(self, **kwargs: Any) -> int:
-        """Return the minimum valid chunk size for the given tool keyword arguments.
-
-        Args:
-            **kwargs: Tool-specific keyword arguments forwarded from `GoldMemoryEstimator.estimate`.
-
-        Returns:
-            Minimum valid chunk size (defaults to `1`).
-        """
-        return 1
 
 
 @dataclass(frozen=True)
@@ -476,9 +441,8 @@ class GoldMemoryEstimator:
     `recommended_chunk_size`.
 
     Memory budgets are supplied explicitly by the caller (no automatic hardware RAM/VRAM
-    detection or hidden safety margin), input dtype is assumed to match the caller's data
-    (`torch.float32` for synthetic probes), and dimensionality reduction is outside this
-    estimator's scope (pass the post-reduction `(B, C)` shape).
+    detection or hidden safety margin), and input dtype is assumed to match the caller's
+    data (`torch.float32` for synthetic probes).
 
     When `isolate_probes=True` (the default), each probe runs in a fresh Python subprocess
     for accurate peak RSS delta measurement, OOM survival, and strict per-probe deadline
@@ -660,15 +624,16 @@ class GoldMemoryEstimator:
     def _resolve_probe_sizes(
         tool: GoldTool,
         total_vectors: int,
+        min_chunk: int,
         probe_sizes: tuple[int, ...] | None,
         min_points: int,
     ) -> tuple[int, ...]:
-        """Resolve and validate sorted unique probe sizes for `estimate`.
+        """Resolve and validate sorted unique probe sizes in `[min_chunk, total_vectors]`.
 
         Raises:
             ValueError: If explicit `probe_sizes` contain invalid values or values
-                exceeding `total_vectors`, or if fewer than `min_points` distinct sizes
-                fit within `total_vectors`.
+                outside `[min_chunk, total_vectors]`, or if fewer than `min_points`
+                distinct sizes fit within `[min_chunk, total_vectors]`.
         """
         if probe_sizes is not None:
             if len(probe_sizes) == 0:
@@ -683,21 +648,27 @@ class GoldMemoryEstimator:
                     require_nonnegative=True,
                     allow_zero=False,
                 )
-            if any(size > total_vectors for size in probe_sizes):
+            if any(size < min_chunk or size > total_vectors for size in probe_sizes):
                 raise ValueError(
-                    f"All probe_sizes must be <= input_shape[0] ({total_vectors})."
+                    f"All probe_sizes must be within [{min_chunk}, {total_vectors}]."
                 )
             resolved = tuple(sorted(set(int(s) for s in probe_sizes)))
         else:
             resolved = tuple(
-                sorted({int(s) for s in tool.default_probe_sizes if s <= total_vectors})
+                sorted(
+                    {
+                        int(s)
+                        for s in tool.default_probe_sizes
+                        if min_chunk <= s <= total_vectors
+                    }
+                )
             )
 
         if len(resolved) < min_points:
             raise ValueError(
-                f"At least {min_points} distinct probe sizes <= {total_vectors} are "
-                f"required to fit {tool.memory_extrapolator.__class__.__name__}, "
-                f"got {resolved}."
+                f"At least {min_points} distinct probe sizes in "
+                f"[{min_chunk}, {total_vectors}] are required to fit "
+                f"{tool.memory_extrapolator.__class__.__name__}, got {resolved}."
             )
         return resolved
 
@@ -810,11 +781,21 @@ class GoldMemoryEstimator:
 
             if completed.returncode != 0:
                 stderr_text = completed.stderr.decode("utf-8", errors="replace").strip()
-                logger.warning(
-                    f"Isolated memory probe at n={n} exited with code {completed.returncode}"
-                    + (f": {stderr_text[-300:]}" if stderr_text else ".")
+                sigkill = getattr(signal, "SIGKILL", None)
+                oom_codes = {137}
+                if sigkill is not None:
+                    oom_codes.add(-int(sigkill))
+                if completed.returncode in oom_codes:
+                    logger.warning(
+                        f"Isolated memory probe at n={n} was killed (exit code "
+                        f"{completed.returncode}), treating as OOM."
+                    )
+                    return None, None, True, False
+                raise RuntimeError(
+                    f"Isolated memory probe at n={n} failed with exit code "
+                    f"{completed.returncode}"
+                    + (f": {stderr_text[-500:]}" if stderr_text else ".")
                 )
-                return None, None, True, False
 
             if not output_path.exists():
                 raise RuntimeError(
@@ -964,6 +945,7 @@ class GoldMemoryEstimator:
         resolved_sizes = self._resolve_probe_sizes(
             tool=tool,
             total_vectors=total_vectors,
+            min_chunk=min_chunk,
             probe_sizes=probe_sizes,
             min_points=min_points,
         )
@@ -1071,9 +1053,9 @@ class GoldMemoryEstimator:
         ):
             rec_chunk: int | None = None
         else:
-            ram_limit_n = ram_extrapolator.solve_for_target(ram_budget)
+            ram_limit_n = ram_extrapolator.solve(ram_budget)
             vram_limit_n = (
-                vram_extrapolator.solve_for_target(vram_budget)
+                vram_extrapolator.solve(vram_budget)
                 if vram_extrapolator is not None and vram_budget is not None
                 else None
             )

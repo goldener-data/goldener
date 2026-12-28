@@ -16,7 +16,7 @@ from abc import abstractmethod
 import torch
 
 from goldener.distance import DistanceType
-from goldener.profile import GoldTool
+from goldener.do import GoldTool
 from goldener.utils import validate_batched_tensor, validate_scalar
 
 
