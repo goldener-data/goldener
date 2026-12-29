@@ -947,6 +947,57 @@ class TestTransformBatchFromMultilabelToBinaryLabels:
         assert out["other"] == expected_other
 
 
+@pytest.mark.parametrize("channel_size", [1, 3])
+def test_validate_batched_tensor_accepts_matching_channel_size(channel_size):
+    values = torch.zeros(2, channel_size, 4, 4)
+    assert (
+        validate_batched_tensor(
+            values, 4, 2, "images", kind="floating", channel_size=channel_size
+        )
+        is values
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "channel_size", "message"),
+    [
+        ((2, 3, 4, 4), 1, "must have 1 channel\\(s\\); got 3"),
+        ((2, 1, 4, 4), 3, "must have 3 channel\\(s\\); got 1"),
+    ],
+)
+def test_validate_batched_tensor_rejects_wrong_channel_size(
+    shape, channel_size, message
+):
+    with pytest.raises(ValueError, match=message):
+        validate_batched_tensor(
+            torch.zeros(*shape),
+            4,
+            2,
+            "images",
+            kind="floating",
+            channel_size=channel_size,
+        )
+
+
+def test_validate_batched_tensor_channel_check_is_opt_in():
+    values = torch.zeros(2, 3, 4, 4)
+    assert (
+        validate_batched_tensor(values, 4, 2, "images", kind="floating") is values
+    )
+
+
+def test_validate_batched_tensor_channel_check_needs_two_dimensions():
+    with pytest.raises(ValueError, match="must have a channel dimension to check"):
+        validate_batched_tensor(
+            torch.zeros(2, dtype=torch.int64),
+            1,
+            2,
+            "sample_idx",
+            kind="integer",
+            channel_size=1,
+        )
+
+
 def test_validate_batched_tensor_accepts_integer_rows():
     values = torch.tensor([3, 4], dtype=torch.int64)
     assert validate_batched_tensor(values, 1, 2, "sample_idx", kind="integer") is values
