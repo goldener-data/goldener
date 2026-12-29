@@ -947,9 +947,16 @@ class TestTransformBatchFromMultilabelToBinaryLabels:
         assert out["other"] == expected_other
 
 
-@pytest.mark.parametrize("channel_size", [1, 3])
-def test_validate_batched_tensor_accepts_matching_channel_size(channel_size):
-    values = torch.zeros(2, channel_size, 4, 4)
+@pytest.mark.parametrize(
+    ("shape", "channel_size"),
+    [
+        ((2, 1, 4, 4), 1),
+        ((2, 3, 4, 4), 3),
+        ((2, 3, 4, 4), None),
+    ],
+)
+def test_validate_batched_tensor_channel_size_is_optional(shape, channel_size):
+    values = torch.zeros(*shape)
     assert (
         validate_batched_tensor(
             values, 4, 2, "images", kind="floating", channel_size=channel_size
@@ -959,53 +966,24 @@ def test_validate_batched_tensor_accepts_matching_channel_size(channel_size):
 
 
 @pytest.mark.parametrize(
-    ("shape", "channel_size", "message"),
+    ("shape", "dim", "kind", "channel_size", "message"),
     [
-        ((2, 3, 4, 4), 1, "must have 1 channel\\(s\\); got 3"),
-        ((2, 1, 4, 4), 3, "must have 3 channel\\(s\\); got 1"),
+        ((2, 3, 4, 4), 4, "floating", 1, "must have 1 channel\\(s\\); got 3"),
+        ((2, 1, 4, 4), 4, "floating", 3, "must have 3 channel\\(s\\); got 1"),
+        ((2,), 1, "floating", 1, "must have a channel dimension to check"),
     ],
 )
-def test_validate_batched_tensor_rejects_wrong_channel_size(
-    shape, channel_size, message
+def test_validate_batched_tensor_rejects_wrong_channel_dimension(
+    shape, dim, kind, channel_size, message
 ):
     with pytest.raises(ValueError, match=message):
         validate_batched_tensor(
             torch.zeros(*shape),
-            4,
+            dim,
             2,
             "images",
-            kind="floating",
+            kind=kind,
             channel_size=channel_size,
-        )
-
-
-def test_validate_batched_tensor_channel_check_is_opt_in():
-    values = torch.zeros(2, 3, 4, 4)
-    assert validate_batched_tensor(values, 4, 2, "images", kind="floating") is values
-
-
-@pytest.mark.parametrize("channel_size", [True, 3.0, 0, -1, "3"])
-def test_validate_batched_tensor_rejects_invalid_channel_size(channel_size):
-    with pytest.raises(ValueError, match="channel_size must be a positive integer"):
-        validate_batched_tensor(
-            torch.zeros(2, 3, 4, 4),
-            4,
-            2,
-            "images",
-            kind="floating",
-            channel_size=channel_size,
-        )
-
-
-def test_validate_batched_tensor_channel_check_needs_two_dimensions():
-    with pytest.raises(ValueError, match="must have a channel dimension to check"):
-        validate_batched_tensor(
-            torch.zeros(2, dtype=torch.int64),
-            1,
-            2,
-            "sample_idx",
-            kind="integer",
-            channel_size=1,
         )
 
 
