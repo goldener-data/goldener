@@ -981,9 +981,20 @@ def test_validate_batched_tensor_rejects_wrong_channel_size(
 
 def test_validate_batched_tensor_channel_check_is_opt_in():
     values = torch.zeros(2, 3, 4, 4)
-    assert (
-        validate_batched_tensor(values, 4, 2, "images", kind="floating") is values
-    )
+    assert validate_batched_tensor(values, 4, 2, "images", kind="floating") is values
+
+
+@pytest.mark.parametrize("channel_size", [True, 3.0, 0, -1, "3"])
+def test_validate_batched_tensor_rejects_invalid_channel_size(channel_size):
+    with pytest.raises(ValueError, match="channel_size must be a positive integer"):
+        validate_batched_tensor(
+            torch.zeros(2, 3, 4, 4),
+            4,
+            2,
+            "images",
+            kind="floating",
+            channel_size=channel_size,
+        )
 
 
 def test_validate_batched_tensor_channel_check_needs_two_dimensions():
