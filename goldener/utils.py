@@ -166,13 +166,6 @@ def validate_batched_tensor(
         )
 
     if channel_size is not None:
-        validate_scalar(
-            channel_size,
-            "channel_size",
-            kind="integer",
-            require_nonnegative=True,
-            allow_zero=False,
-        )
         if tensor.ndim < 2:
             raise ValueError(
                 f"{name} must have a channel dimension to check; "
