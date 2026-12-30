@@ -131,17 +131,18 @@ def compute_cluster_centroids_and_intra_distances(
     validate_batched_tensor(clusters, 1, len(x), "clusters", kind="integer")
 
     clusters = clusters.to(device=x.device, dtype=torch.long)
-    unique_clusters = torch.unique(clusters, sorted=True)
+    # Group the rows by cluster in one pass instead of scanning the full cluster
+    # tensor once per cluster. The stable sort keeps the members of a cluster in
+    # ascending row order, which is the order the per-cluster scan produced.
+    row_order = torch.argsort(clusters, stable=True)
+    counts = torch.unique_consecutive(clusters[row_order], return_counts=True)[1]
 
     cluster_indices_list: list[torch.Tensor] = []
     centroids_list: list[torch.Tensor] = []
     dists_to_centroid_list: list[torch.Tensor] = []
     d_intra_values: list[float] = []
 
-    for cluster_id in unique_clusters.tolist():
-        cluster_indices = torch.nonzero(clusters == cluster_id, as_tuple=False).squeeze(
-            1
-        )
+    for cluster_indices in torch.split(row_order, counts.tolist()):
         cluster_x = x[cluster_indices]
         centroid = cluster_x.mean(dim=0)
 
