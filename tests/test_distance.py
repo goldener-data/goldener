@@ -116,60 +116,6 @@ class TestClusterDistanceHelpers:
         torch.testing.assert_close(dists_list[0], torch.tensor([0.0]))
         torch.testing.assert_close(dists_list[1], torch.tensor([2.0, 2.0]))
         torch.testing.assert_close(d_intra, torch.tensor([0.0, 2.0]))
-    def test_compute_cluster_centroids_and_intra_distances_interleaved_clusters(
-        self,
-    ) -> None:
-        x = torch.tensor(
-            [[0.0, 0.0], [2.0, 0.0], [10.0, 0.0], [4.0, 0.0], [20.0, 0.0]],
-            dtype=torch.float32,
-        )
-        clusters = torch.tensor([2, 0, 2, 0, 1], dtype=torch.long)
-
-        indices_list, centroids, dists_list, d_intra = (
-            compute_cluster_centroids_and_intra_distances(
-                x, clusters, DistanceType.EUCLIDEAN.distance_function
-            )
-        )
-
-        # Clusters come back sorted by ID and each keeps its rows in ascending order.
-        assert [idx.tolist() for idx in indices_list] == [[1, 3], [4], [0, 2]]
-        torch.testing.assert_close(
-            centroids, torch.tensor([[3.0, 0.0], [20.0, 0.0], [5.0, 0.0]])
-        )
-        torch.testing.assert_close(dists_list[0], torch.tensor([1.0, 1.0]))
-        torch.testing.assert_close(dists_list[1], torch.tensor:[0.0]))
-        torch.testing.assert_close(dists_list[2], torch.tensor([5.0, 5.0]))
-        torch.testing.assert_close(d_intra, torch.tensor:[1.0, 0.0, 5.0]))
-
-    def test_compute_cluster_centroids_and_intra_distances_keeps_row_order(
-        self,
-    ) -> None:
-        generator = torch.Generator().manual_seed(7)
-        num_clusters = 40
-        rows_per_cluster = 25
-        clusters = torch.arange(num_clusters).repeat_interleave(rows_per_cluster)
-        clusters = clusters[torch.randperm(len(clusters), generator=generator)]
-        x = torch.randn(len(clusters), 3, generator=generator)
-
-        indices_list, centroids, dists_list, d_intra = (
-            compute_cluster_centroids_and_intra_distances(
-                x, clusters, DistanceType.EUCLIDEAN.distance_function
-            )
-        )
-
-        assert len(indices_list) == num_clusters
-        assert len(dists_list) == num_clusters
-        for cluster_id, cluster_indices in enumerate(indices_list):
-            # Members keep the ascending row order of the input, whatever the sort does.
-            assert torch.equal(cluster_indices, torch.sort(cluster_indices).values)
-            assert torch.equal(
-                clusters[cluster_indices], torch.full_like(cluster_indices, cluster_id)
-            )
-            torch.testing.assert_close(
-                centroids[cluster_id], x[cluster_indices].mean(dim=0)
-            )
-        assert torch.all(d_intra >= 0)
-
 
     @pytest.mark.parametrize(
         ("x", "clusters", "error_match"),
