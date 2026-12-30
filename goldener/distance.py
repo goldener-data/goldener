@@ -131,6 +131,7 @@ def compute_cluster_centroids_and_intra_distances(
     validate_batched_tensor(clusters, 1, len(x), "clusters", kind="integer")
 
     clusters = clusters.to(device=x.device, dtype=torch.long)
+
     # Group the rows by cluster in one pass instead of scanning the full cluster
     # tensor once per cluster. The stable sort keeps the members of a cluster in
     # ascending row order, which is the order the per-cluster scan produced.
