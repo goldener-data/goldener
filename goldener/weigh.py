@@ -21,7 +21,7 @@ those scores for later retrieval.
   sample weights, optionally capping raw scores at a maximum and normalizing them.
 """
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections import defaultdict
 from logging import getLogger
 from statistics import mean
@@ -36,7 +36,7 @@ from torch.utils.data import Dataset
 
 from goldener.clusterize import get_random_chunk_assignment
 from goldener.distance import DistanceType
-from goldener.do import GoldDoerFromVectors
+from goldener.do import GoldDoerFromVectors, GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     get_expr_from_column_name,
@@ -51,7 +51,7 @@ from goldener.utils import (
 logger = getLogger(__name__)
 
 
-class GoldDensityWeighingTool(ABC):
+class GoldDensityWeighingTool(GoldTool):
     """Compute one nonnegative density score for each vector in a 2D tensor.
 
     The input matrix has shape `(num_vectors, feature_dim)` and implementations

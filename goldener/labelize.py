@@ -9,7 +9,7 @@ Use after `goldener.vectorize.GoldVectorizer`, optionally on reference samples
 chosen with `goldener.select.GoldSelector`.
 """
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections import defaultdict
 from logging import getLogger
 from typing import Callable, Literal
@@ -19,7 +19,7 @@ import torch
 from pixeltable.catalog import Table
 from torch.utils.data import Dataset
 
-from goldener.do import GoldDoerFromVectors
+from goldener.do import GoldDoerFromVectors, GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     get_expr_from_column_name,
@@ -33,7 +33,7 @@ from goldener.utils import (
 logger = getLogger(__name__)
 
 
-class GoldLabelPredictionTool(ABC):
+class GoldLabelPredictionTool(GoldTool):
     """Fit vectors with one-hot targets and return a confidence for each class.
 
     Attributes:

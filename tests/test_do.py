@@ -133,6 +133,12 @@ def test_custom_settings(make_doer):
             assert doer.label_key is None
 
 
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "3"])
+def test_max_batches_rejects_invalid_values(make_doer, value):
+    with pytest.raises(ValueError, match="max_batches must be a positive integer"):
+        make_doer(max_batches=value)
+
+
 class _DoerWithKeys(GoldDoerWithTable):
     def __init__(
         self,
@@ -280,11 +286,17 @@ class TestGoldDoerWithTable:
     @pytest.mark.parametrize(
         "key, value, constraint",
         [
-            ("max_batches", 0, "positive"),
-            ("batch_size", True, "positive"),
+            ("min_pxt_insert_size", 0, "positive"),
             ("min_pxt_insert_size", -1, "positive"),
+            ("min_pxt_insert_size", 1.5, "positive"),
+            ("min_pxt_insert_size", True, "positive"),
+            ("batch_size", 0, "positive"),
+            ("batch_size", -1, "positive"),
+            ("batch_size", True, "positive"),
             ("estimation_time_batch_count", 1.5, "positive"),
             ("num_workers", -1, "nonnegative"),
+            ("num_workers", 1.5, "nonnegative"),
+            ("num_workers", True, "nonnegative"),
         ],
     )
     def test_invalid_limits(self, key, value, constraint):
