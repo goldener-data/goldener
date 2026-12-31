@@ -37,7 +37,7 @@ from goldener.torch_utils import (
     collate_keeping_sequences_as_sequences,
     get_dataset_sample_dict,
 )
-from goldener.utils import validate_scalar, filter_batch_from_indices
+from goldener.utils import validate_scalar, filter_batch_from_indices, to_index
 from goldener.vectorize import (
     GoldTensorVectorizationTool,
     vectorize_and_unwrap_in_batch,
@@ -543,10 +543,7 @@ class GoldDescriptor(GoldDoerWithTable):
             batch["idx"] = [starts + idx for idx in range(len(batch[self.data_key]))]
 
         if restrict_to is not None:
-            to_remove = {
-                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
-                for idx in batch["idx"]
-            } - restrict_to
+            to_remove = {to_index(idx, "idx") for idx in batch["idx"]} - restrict_to
             if to_remove:
                 batch = filter_batch_from_indices(batch, to_remove)
                 if len(batch) == 0:
@@ -562,12 +559,7 @@ class GoldDescriptor(GoldDoerWithTable):
         if len(batch) == 0:
             return [], start_idx  # all samples already described
 
-        already_described.update(
-            [
-                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
-                for idx in batch["idx"]
-            ]
-        )
+        already_described.update([to_index(idx, "idx") for idx in batch["idx"]])
 
         batch_data = batch[self.data_key]
         if self.transform is not None:

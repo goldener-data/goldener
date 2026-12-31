@@ -341,6 +341,22 @@ class TestGoldDescriptor:
         assert description_table.count() == 2
         assert {row["idx"] for row in description_table.collect()} == {1, 4}
 
+    @pytest.mark.parametrize("invalid_idx", [True, 1.0, 1.5, "1"])
+    def test_restart_rejects_invalid_idx(self, embedder, invalid_idx):
+        desc = GoldDescriptor(
+            table_path="unit_test.test_describe_invalid_idx",
+            embedder=embedder,
+            batch_size=2,
+            device=torch.device("cpu"),
+        )
+        description_table = desc.describe_in_table(DummyDataset())
+
+        with pytest.raises(ValueError, match="idx must be an integer"):
+            desc.describe_in_table(
+                [{"data": torch.zeros(3, 8, 8), "idx": invalid_idx, "label": "dummy"}]
+            )
+        assert description_table.count() == 2
+
     def test_describe_in_table_after_restart(self, embedder):
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
