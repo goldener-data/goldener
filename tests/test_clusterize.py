@@ -15,6 +15,10 @@ from goldener.clusterize import (
     get_random_chunk_assignment,
     get_chunk_assignments_from_table,
 )
+from goldener.profile import (
+    GoldLinearExtrapolator,
+    GoldQuadraticExtrapolator,
+)
 from goldener.reduce import GoldSKLearnReductionTool
 from goldener.pxt_utils import GoldPxtTorchDataset
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
@@ -415,6 +419,68 @@ class TestGoldSKLearnClusteringTool:
 
         expected = GoldSKLearnClusteringTool(make_estimator(), random_state=0).fit(x, 4)
         assert torch.equal(first, expected)
+
+    @pytest.mark.parametrize(
+        ("make_tool", "expected_cls", "expected_probes", "expect_warning"),
+        [
+            pytest.param(
+                lambda: GoldRandomClusteringTool(0),
+                GoldLinearExtrapolator,
+                (256, 512, 1024, 2048),
+                False,
+                id="random",
+            ),
+            pytest.param(
+                lambda: GoldSKLearnClusteringTool(KMeans(n_clusters=2, random_state=0)),
+                GoldLinearExtrapolator,
+                (256, 512, 1024, 2048),
+                False,
+                id="sklearn_kmeans",
+            ),
+            pytest.param(
+                lambda: GoldSKLearnClusteringTool(
+                    type(
+                        "AgglomerativeClustering",
+                        (),
+                        {"n_clusters": 2, "predict": lambda self, x: x},
+                    )()
+                ),
+                GoldQuadraticExtrapolator,
+                (256, 512, 1024, 2048),
+                False,
+                id="sklearn_quadratic_dict_mapping",
+            ),
+            pytest.param(
+                lambda: GoldSKLearnClusteringTool(
+                    type(
+                        "CustomEstimator",
+                        (),
+                        {"n_clusters": 2, "predict": lambda self, x: x},
+                    )()
+                ),
+                GoldLinearExtrapolator,
+                (256, 512, 1024, 2048),
+                True,
+                id="sklearn_unknown_estimator_warns",
+            ),
+        ],
+    )
+    def test_memory_profiling_hooks(
+        self, caplog, make_tool, expected_cls, expected_probes, expect_warning
+    ):
+        tool = make_tool()
+        with caplog.at_level("WARNING", logger="goldener.clusterize"):
+            extrapolator = tool.memory_extrapolator
+
+        assert isinstance(extrapolator, expected_cls)
+        assert ("defaulting to GoldLinearExtrapolator" in caplog.text) is expect_warning
+        assert tool.default_probe_sizes == expected_probes
+        assert tool.min_chunk_size(n_clusters=3) == 3
+
+        with pytest.raises(ValueError, match="n_clusters"):
+            tool.run_memory_probe(torch.randn(8, 4))
+        with pytest.raises(ValueError, match="n_clusters"):
+            tool.min_chunk_size()
 
 
 class TestGetChunkAssignmentsFromTable:

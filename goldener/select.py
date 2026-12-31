@@ -16,7 +16,7 @@ used to choose the data to annotate and, by the `goldener.split.GoldSplitter`, t
 import copy
 import math
 import sys
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from enum import Enum
 from functools import partial
 from logging import getLogger
@@ -36,7 +36,7 @@ from goldener.clusterize import (
     GoldClusteringTool,
     get_random_chunk_assignment,
 )
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.distance import (
     DistanceType,
     compute_cluster_centroids_and_intra_distances,
@@ -79,7 +79,7 @@ def _coreax_is_available() -> bool:
     return sys.platform != "win32"
 
 
-class GoldSelectionTool(ABC):
+class GoldSelectionTool(GoldTool):
     """Run selection of a subset of data points from vectorized samples using a coresubset selection algorithm.
 
     Attributes:

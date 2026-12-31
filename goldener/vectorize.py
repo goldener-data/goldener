@@ -32,7 +32,7 @@ from torch import Generator
 import pixeltable as pxt
 from pixeltable.catalog import Table
 
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.embed import EmbeddingFusionStrategy, GoldEmbeddingFusionTool
 from goldener.select import GoldSelectionTool
 from goldener.pxt_utils import (
@@ -278,7 +278,7 @@ class Vectorized:
     batch_indices: torch.Tensor
 
 
-class GoldTensorVectorizationTool:
+class GoldTensorVectorizationTool(GoldTool):
     """Transform input as 2D tensor and filter based on target tensor.
 
     Attributes:

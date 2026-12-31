@@ -1,10 +1,63 @@
+from abc import ABC
 from collections import defaultdict
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import pixeltable as pxt
+import torch
 
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
 from goldener.utils import validate_scalar
+
+if TYPE_CHECKING:
+    from goldener.profile import GoldExtrapolator
+
+
+class GoldTool(ABC):
+    """Base class for Goldener tensor computation tools.
+
+    Declares optional resource-profiling hooks consumed by `GoldMemoryEstimator` (and
+    future profilers). Tool families that do not yet implement profiling inherit
+    `NotImplementedError` defaults.
+    """
+
+    @property
+    def memory_extrapolator(self) -> "GoldExtrapolator":
+        """Return a fresh `GoldExtrapolator` matching this tool's memory scaling."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not define a memory extrapolator yet."
+        )
+
+    @property
+    def default_probe_sizes(self) -> tuple[int, ...]:
+        """Return default laptop-safe sample sizes for probing this tool's memory usage."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not define default probe sizes yet."
+        )
+
+    def run_memory_probe(self, x: torch.Tensor, **kwargs: Any) -> Any:
+        """Execute one synthetic probe tensor through this tool for memory profiling.
+
+        Args:
+            x: Synthetic 2D floating tensor shaped `(probe_size, feature_dim)`.
+            **kwargs: Tool-specific keyword arguments forwarded from `GoldMemoryEstimator.estimate`.
+
+        Returns:
+            Tool output (ignored by the memory estimator).
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support memory probing yet."
+        )
+
+    def min_chunk_size(self, **kwargs: Any) -> int:
+        """Return the minimum valid chunk size for the given tool keyword arguments.
+
+        Args:
+            **kwargs: Tool-specific keyword arguments forwarded from `GoldMemoryEstimator.estimate`.
+
+        Returns:
+            Minimum valid chunk size (defaults to `1`).
+        """
+        return 1
 
 
 class GoldDoer:

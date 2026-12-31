@@ -13,7 +13,7 @@ when selecting or splitting it, and to balance the batches during training (`gol
 """
 
 import math
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections import defaultdict
 from logging import getLogger
 from typing import Callable, Any
@@ -28,7 +28,12 @@ from sklearn.base import ClusterMixin
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerWithTable, GoldTool
+from goldener.profile import (
+    GoldExtrapolator,
+    GoldLinearExtrapolator,
+    GoldQuadraticExtrapolator,
+)
 from goldener.pxt_utils import (
     set_value_to_idx_rows,
     GoldPxtTorchDataset,
@@ -52,8 +57,50 @@ from goldener.utils import (
 logger = getLogger(__name__)
 
 
-class GoldClusteringTool(ABC):
+class GoldClusteringTool(GoldTool):
     """Run clustering on input vectors."""
+
+    @property
+    def memory_extrapolator(self) -> GoldExtrapolator:
+        """Return the default extrapolator for clustering tools."""
+        return GoldLinearExtrapolator()
+
+    @property
+    def default_probe_sizes(self) -> tuple[int, ...]:
+        """Return default laptop-safe sample sizes used when probing memory usage."""
+        return (256, 512, 1024, 2048)
+
+    def run_memory_probe(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        """Run `fit` on synthetic probe vectors using the required `n_clusters` argument."""
+        if "n_clusters" not in kwargs:
+            raise ValueError(
+                "Clustering memory probes require the `n_clusters` keyword argument."
+            )
+        n_clusters = kwargs["n_clusters"]
+        validate_scalar(
+            n_clusters,
+            "n_clusters",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        return self.fit(x, n_clusters=n_clusters)
+
+    def min_chunk_size(self, **kwargs: Any) -> int:
+        """Return `n_clusters` as the minimum valid chunk size for clustering."""
+        if "n_clusters" not in kwargs:
+            raise ValueError(
+                "Clustering memory probes require the `n_clusters` keyword argument."
+            )
+        n_clusters = kwargs["n_clusters"]
+        validate_scalar(
+            n_clusters,
+            "n_clusters",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        return int(n_clusters)
 
     @abstractmethod
     def fit(self, x: torch.Tensor, n_clusters: int) -> torch.Tensor:
@@ -339,6 +386,30 @@ class GoldSKLearnClusteringTool(GoldClusteringTool):
     Attributes:
         tool: The wrapped scikit-learn clustering estimator.
     """
+
+    _EXTRAPOLATOR_BY_ESTIMATOR: dict[str, type[GoldExtrapolator]] = {
+        "KMeans": GoldLinearExtrapolator,
+        "MiniBatchKMeans": GoldLinearExtrapolator,
+        "BisectingKMeans": GoldLinearExtrapolator,
+        "Birch": GoldLinearExtrapolator,
+        "AgglomerativeClustering": GoldQuadraticExtrapolator,
+        "AffinityPropagation": GoldQuadraticExtrapolator,
+        "OPTICS": GoldQuadraticExtrapolator,
+        "SpectralClustering": GoldQuadraticExtrapolator,
+    }
+
+    @property
+    def memory_extrapolator(self) -> GoldExtrapolator:
+        """Return the extrapolator configured for the wrapped scikit-learn estimator."""
+        for cls in type(self.tool).__mro__:
+            extrapolator_cls = self._EXTRAPOLATOR_BY_ESTIMATOR.get(cls.__name__)
+            if extrapolator_cls is not None:
+                return extrapolator_cls()
+        logger.warning(
+            f"No memory extrapolator configured for estimator "
+            f"'{type(self.tool).__name__}'; defaulting to GoldLinearExtrapolator."
+        )
+        return GoldLinearExtrapolator()
 
     def __init__(
         self,

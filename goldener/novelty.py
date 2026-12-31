@@ -12,7 +12,7 @@ Tensor tools compute scores and dataset and table orchestration persist them.
   score for each sample by default.
 """
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections import defaultdict
 from logging import getLogger
 from typing import Any, Callable, Literal
@@ -26,7 +26,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from goldener.distance import DistanceType
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerWithTable, GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
     check_pxt_table_has_primary_key,
@@ -47,7 +47,7 @@ from goldener.utils import (
 logger = getLogger(__name__)
 
 
-class GoldNoveltyScoringTool(ABC):
+class GoldNoveltyScoringTool(GoldTool):
     """Score vectors for novelty using a tool fitted on reference data.
 
     Inputs have shape `(num_vectors, feature_dim)` and scores have shape
