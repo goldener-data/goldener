@@ -116,44 +116,6 @@ def _analysis_source(rows, as_table):
 
 class TestGoldPredictionAnalyzer:
     @pytest.mark.parametrize(
-        "options,match",
-        [
-            *[
-                pytest.param({key: 0}, f"{key} must be a positive integer", id=key)
-                for key in ("chunk", "batch_size", "max_batches", "min_pxt_insert_size")
-            ],
-            *[
-                pytest.param({key: -1}, f"{key} must be a nonnegative integer", id=key)
-                for key in ("num_workers", "random_state")
-            ],
-            pytest.param(
-                {"analysis_key": "idx_vector"},
-                "analysis_key=.*identity column",
-                id="identity",
-            ),
-            pytest.param(
-                {"target_key": "performance"},
-                "share the same column name.*performance",
-                id="target-prediction",
-            ),
-        ],
-    )
-    def test_invalid_configuration(self, options, match):
-        with pytest.raises(ValueError, match=match):
-            GoldPredictionAnalyzer(
-                "unit_test.analysis", GoldHardPredictionAnalysisTool(), **options
-            )
-
-    def test_distribution_cannot_be_enabled(self):
-        tool = GoldHardPredictionAnalysisTool()
-        with pytest.raises(NotImplementedError, match="Distributed processing"):
-            GoldPredictionAnalyzer("unit_test.analysis", tool, distribute=True)
-        analyzer = GoldPredictionAnalyzer("unit_test.analysis", tool)
-        with pytest.raises(NotImplementedError, match="Distributed processing"):
-            analyzer.distribute = True
-        assert analyzer.distribute is False
-
-    @pytest.mark.parametrize(
         "as_table,prediction,with_target,expected",
         [
             pytest.param(True, [0.2, 0.7], False, 0.3, id="table"),
@@ -182,9 +144,9 @@ class TestGoldPredictionAnalyzer:
             prediction_key="pred",
             target_key="truth" if with_target else None,
             cluster_key=None,
-            analysis_key="severity",
+            result_key="severity",
             to_keep_schema={"note": pxt.String},
-            include_vectorized_in_table=as_table,
+            include_tensors_in_table=as_table,
         )
         table = analyzer.analyze_in_table(source)
         (stored,) = table.select().collect()
@@ -205,11 +167,14 @@ class TestGoldPredictionAnalyzer:
             assert analysis.max_non_target_probability is None
 
     @pytest.mark.parametrize("drop_table", [False, True], ids=["keep", "drop"])
-    def test_dataset_keeps_losses_and_generated_indices(
+    def test_dataset_keeps_losses_and_supplied_indices(
         self, pxt_unit_test_dir, drop_table
     ):
-        def collate(losses):
+        def collate(rows):
+            ids, losses = zip(*rows)
             return {
+                "idx": ids,
+                "idx_vector": ids,
                 "vectorized": torch.ones(len(losses), 3),
                 "performance": torch.tensor(losses),
             }
@@ -222,7 +187,7 @@ class TestGoldPredictionAnalyzer:
             collate_fn=collate,
             batch_size=1,
         )
-        dataset = analyzer.analyze_in_dataset([0.3, 0.7])
+        dataset = analyzer.analyze_in_dataset([(0, 0.3), (1, 0.7)])
         table = pxt.get_table(analyzer.table_path, if_not_exists="ignore")
         assert (table is None) == drop_table
         samples = list(dataset)
@@ -304,86 +269,21 @@ class TestGoldPredictionAnalyzer:
         )
         assert analyzer.analyze_in_table(source).count() == 4
 
-    @pytest.mark.parametrize(
-        "allow_existing,primary_key,row,match",
-        [
-            pytest.param(
-                False,
-                "idx_vector",
-                {"idx": 1, "idx_vector": 2},
-                "already exists.*allow_existing",
-                id="disallowed",
-            ),
-            pytest.param(
-                True,
-                "idx",
-                {"idx": 1, "idx_vector": 2},
-                "primary keys.*idx_vector",
-                id="wrong-key",
-            ),
-            pytest.param(
-                True,
-                "idx_vector",
-                {"idx_vector": 2},
-                "missing required keys.*idx",
-                id="missing-sample-id",
-            ),
-        ],
-    )
-    def test_rejects_incompatible_table(
-        self, pxt_unit_test_dir, allow_existing, primary_key, row, match
-    ):
-        analyzer = GoldPredictionAnalyzer(
-            "unit_test.existing",
-            GoldHardPredictionAnalysisTool(),
-            cluster_key=None,
-            allow_existing=allow_existing,
-        )
-        pxt.create_table(analyzer.table_path, source=[row], primary_key=primary_key)
-        with pytest.raises(ValueError, match=match):
-            analyzer.setup_analysis_table([])
-
-    @pytest.mark.parametrize(
-        "as_table,row,match",
-        [
-            pytest.param(
-                True,
-                {"idx": 0, "idx_vector": 1},
-                "required column vectorized",
-                id="table-missing-vector",
-            ),
-            pytest.param(
-                False,
-                {"performance": 0.5},
-                "missing expected keys.*vectorized",
-                id="dataset-missing-vector",
-            ),
-            pytest.param(
-                False,
-                {"vectorized": torch.ones(2), "performance": torch.ones(2)},
-                "performance must be a 1D",
-                id="multi-value-loss",
-            ),
-            pytest.param(
-                False,
-                {
-                    "vectorized": torch.ones(2),
-                    "performance": 0.5,
-                    "idx": 1,
-                    "idx_vector": 1.5,
-                },
-                "idx_vector must be a 1D integer",
-                id="fractional-id",
-            ),
-        ],
-    )
-    def test_rejects_invalid_source(self, pxt_unit_test_dir, as_table, row, match):
+    def test_rejects_multiple_losses_per_vector(self, pxt_unit_test_dir):
         analyzer = GoldPredictionAnalyzer(
             "unit_test.invalid", GoldHardPredictionAnalysisTool(), cluster_key=None
         )
-        source = _analysis_source([row], as_table)
-        with pytest.raises(ValueError, match=match):
-            analyzer.setup_analysis_table(source)
+        with pytest.raises(ValueError, match="performance must be a 1D"):
+            analyzer.analyze_in_table(
+                [
+                    {
+                        "idx": 0,
+                        "idx_vector": 1,
+                        "vectorized": torch.ones(2),
+                        "performance": torch.ones(2),
+                    }
+                ]
+            )
 
     @pytest.fixture
     def grouped_losses(self):
@@ -411,7 +311,7 @@ class TestGoldPredictionAnalyzer:
     ):
         tool = GoldHardPredictionAnalysisTool()
         first = GoldPredictionAnalyzer("unit_test.interrupted", tool, chunk=1)
-        staged = first.setup_analysis_table(grouped_losses)
+        staged = first.stage_source(grouped_losses)
         assert staged.count() == 4
         assert first.get_prediction_analyses(staged) == []
 

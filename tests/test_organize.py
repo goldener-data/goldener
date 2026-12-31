@@ -27,8 +27,11 @@ from goldener.vectorize import GoldVectorizer, GoldTensorVectorizationTool
 
 
 class DummyDataset(Dataset):
-    def __init__(self, samples):
-        self._samples = samples
+    def __init__(self, samples, *, include_idx=True):
+        self._samples = [
+            {"idx": i, **row} if include_idx and isinstance(row, dict) else row
+            for i, row in enumerate(samples)
+        ]
 
     def __len__(self):
         return len(self._samples)
@@ -74,7 +77,7 @@ def descriptor():
 
 @pytest.fixture
 def vector_descriptor(descriptor):
-    descriptor.description_key = "vectorized"
+    descriptor.result_key = "vectorized"
     descriptor.vectorizer = GoldTensorVectorizationTool()
     return descriptor
 
@@ -343,7 +346,8 @@ class TestGoldClusterizedBatchSampler:
 
     def test_with_subset(self, clusterizer, vector_descriptor):
         dataset = DummyDataset(
-            [{"data": torch.rand(4, 1), "sample_id": idx} for idx in range(20)]
+            [{"data": torch.rand(4, 1), "sample_id": idx} for idx in range(20)],
+            include_idx=False,
         )
         subset = Subset(Subset(dataset, [0, 4, 9, 14, 19]), [4, 2, 4, 1, 3])
         batch_sampler = GoldClusterizedBatchSampler(
@@ -500,7 +504,7 @@ def make_curriculum_sampler():
             weights = {0: 4.0, 1: 1.0, 2: 3.0, 3: 2.0, 4: 5.0}
         dataset = DummyDataset([{} for _ in weights])
         weigher = Mock(spec=GoldDensityWeigher)
-        weigher.weight_key = "density"
+        weigher.result_key = "density"
         weigher.get_weights_per_idx.return_value = weights
         options = dict(batch_size=2, start_ratio=0.4, full_data_epoch=4, shuffle=False)
         options.update(kwargs)
@@ -728,14 +732,16 @@ class TestCurriculumDensityIntegration:
     def test_knn_ranks_nested_subset_positions_including_repeats_and_ties(
         self, vector_descriptor
     ):
+        def collate_routes(samples):
+            return {"data": torch.stack([data for _, data in samples])}
+
+        vector_descriptor.collate_fn = collate_routes
         base = DummyDataset(
             [
-                {
-                    "sample_id": idx,
-                    "data": torch.tensor([[value], [0.0]]),
-                }
+                (idx, torch.tensor([[value], [0.0]]))
                 for idx, value in [(41, 20.0), (88, 0.0), (14, 5.0), (9, -5.0)]
-            ]
+            ],
+            include_idx=False,
         )
         subset = Subset(Subset(base, [2, 0, 1, 3]), [1, 2, 3, 2, 0])
         weigher = GoldDensityWeigher(
@@ -748,7 +754,8 @@ class TestCurriculumDensityIntegration:
             subset, 2, weigher, vector_descriptor, start_ratio=1, shuffle=False
         )
         assert list(sampler) == [[1, 3], [2, 4], [0]]
-        assert [sample["sample_id"] for sample in subset] == [41, 88, 9, 88, 14]
+        assert vector_descriptor.collate_fn is collate_routes
+        assert [idx for idx, _ in subset] == [41, 88, 9, 88, 14]
 
     def test_composed_stages_rank_mean_vector_scores_with_custom_weight_key(
         self, descriptor, vectorizer
@@ -763,7 +770,7 @@ class TestCurriculumDensityIntegration:
             "unit_test.curriculum_composed",
             weigher=ColumnDensityWeigher(),
             vectorized_key="vectorized",
-            weight_key="density",
+            result_key="density",
             batch_size=2,
             allow_existing=False,
         )

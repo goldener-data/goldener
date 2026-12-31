@@ -7,61 +7,40 @@ locally. The description is idempotent: samples already described are not recomp
 The resulting embeddings are the input of the vectorization step (`goldener.vectorize`).
 """
 
-import math
-import time
-from itertools import islice
-from logging import getLogger
 from typing import Callable, Any
 
 import torch
 
 import pixeltable as pxt
-from pixeltable import Error, Query
 from pixeltable.catalog import Table
-from torch.utils.data import Dataset, DataLoader
-from tqdm import tqdm
+from torch.utils.data import Dataset
 
-from goldener.do import GoldDoerWithTable
+from goldener.do import GoldDoerFromSamples
 from goldener.embed import GoldEmbeddingTool
-from goldener.pxt_utils import (
-    GoldPxtTorchDataset,
-    count_computed_elements,
-    get_expr_from_column_name,
-    get_sample_row_from_idx,
-    get_valid_table,
-    make_batch_ready_for_table,
-    check_pxt_table_has_primary_key,
-    get_max_value_in_column,
-)
-from goldener.torch_utils import (
-    collate_keeping_sequences_as_sequences,
-    get_dataset_sample_dict,
-)
-from goldener.utils import validate_scalar, filter_batch_from_indices
+from goldener.pxt_utils import GoldPxtTorchDataset
+from goldener.utils import validate_batched_tensor
 from goldener.vectorize import (
     GoldTensorVectorizationTool,
     vectorize_and_unwrap_in_batch,
 )
 
-logger = getLogger(__name__)
 
-
-class GoldDescriptor(GoldDoerWithTable):
+class GoldDescriptor(GoldDoerFromSamples):
     """Compute embeddings from dataset samples using a pretrained model.
 
-    The GoldDescriptor processes a dataset or PixelTable table to compute embeddings using a
-    `GoldEmbeddingTool`. The computed embeddings are stored in a local PixelTable table
-    (specified by `table_path`) so that the description process is idempotent: calling the
-    same operation multiple times will not duplicate or recompute embeddings that are already
-    present in the table.
+    Table rows or collated dictionaries must include a unique nonnegative integer
+    `idx` per sample and inputs under `data_key`. After any transform, the model
+    input must be a finite floating-point tensor with one entry per sample.
+    Targets are optional for vectorization.
 
-    Assuming all the data will not fit in memory, the dataset is processed in batches.
-    All torch tensors will be converted to numpy arrays before saving.
+    A `GoldEmbeddingTool` processes batches from a dataset or PixelTable table.
+    Embeddings are converted to NumPy arrays and saved locally at `table_path`.
+    With a vectorizer, each stored vector retains its sample's `idx` and gets its
+    own `idx_vector`. Processing runs sequentially. Distribution is unsupported.
 
-    The description can operate in a sequential (single-process) mode or a
-    distributed mode (not implemented). The table schema is created/validated automatically and will include
-    minimal indexing columns (`idx`) required to link descriptions back to
-    their originating samples.
+    On resume, the descriptor skips complete samples. It recomputes incomplete
+    samples and fills only missing cells under their original IDs. Vectorization
+    must reproduce the same number and order of vectors per sample.
 
     Attributes:
         table_path: Path to the PixelTable table where descriptions will be saved locally.
@@ -71,20 +50,23 @@ class GoldDescriptor(GoldDoerWithTable):
         transform: Optional transformation to apply to the data before embedding computation if not already
             applied by the `collate_fn`.
         collate_fn: Optional function to collate dataset samples into batches composed of
-            dictionaries with at least the key specified by `data_key` returning a PyTorch Tensor.
+            dictionaries with `idx` and the key specified by `data_key` returning a PyTorch Tensor.
             If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
             fields as one sequence per sample. It should format
             the value at `data_key` in the format expected by the embedder.
         data_key: Key in the batch dictionary that contains the data to compute embeddings from. Default is "data".
         target_key: Key in the batch dictionary that contains the target/label information. Default is "target".
         label_key: Optional key for labels in the batch dictionary. Default is None.
-        target_to_label: Optional mapping from target values to label strings. Default is None.
+        target_to_label: Optional mapping from target values to label strings.
+            When vectorizing with a target, the source may omit `label_key`. Defaults to None.
         exclude_full_zero_target: Whether to exclude samples with a target tensor containing
             only zeros (in case of multi target). Default is False.
         merge_multilabels: Whether to merge multiple labels into a single label. Default is False.
         exclude_labels: Optional set of label strings to exclude from vectorization. Default is None.
-        description_key: Column name to store the computed embeddings in the PixelTable table. Default is "embeddings".
-        force_fix_description: When True (default), the shape and dtype of the description are fixed in the
+        include_tensors_in_table: Whether to retain inputs before transformation.
+            Defaults to False.
+        result_key: Column name to store the computed embeddings in the PixelTable table. Default is "embeddings".
+        force_fixed_result_shape: When True (default), the shape and dtype of the description are fixed in the
             column schema. When False, the spatial dimensions and type of the description
             can be different between rows.
         to_keep_schema: Optional dictionary defining additional columns to keep from the original dataset/table
@@ -106,6 +88,8 @@ class GoldDescriptor(GoldDoerWithTable):
         self,
         table_path: str,
         embedder: GoldEmbeddingTool,
+        result_key: str = "embeddings",
+        include_tensors_in_table: bool = False,
         vectorizer: GoldTensorVectorizationTool | None = None,
         transform: Callable | None = None,
         collate_fn: Callable | None = None,
@@ -116,7 +100,6 @@ class GoldDescriptor(GoldDoerWithTable):
         exclude_full_zero_target: bool = False,
         merge_multilabels: bool = False,
         exclude_labels: set[str] | None = None,
-        description_key: str = "embeddings",
         force_fix_description: bool = True,
         to_keep_schema: dict[str, type] | None = None,
         min_pxt_insert_size: int = 100,
@@ -128,7 +111,7 @@ class GoldDescriptor(GoldDoerWithTable):
         device: torch.device | None = None,
         max_batches: int | None = None,
         estimation_time_batch_count: int = 2,
-    ):
+    ) -> None:
         """Initialize the GoldDescriptor.
 
         Args:
@@ -146,7 +129,8 @@ class GoldDescriptor(GoldDoerWithTable):
                 only zeros (in case of multi target). Default is False.
             merge_multilabels: Whether to merge multiple labels into a single label. Default is False.
             exclude_labels: Optional set of label strings to exclude from vectorization. Default is None.
-            description_key: Key for storing computed embeddings. Defaults to "embeddings".
+            include_tensors_in_table: Whether to retain model inputs. Defaults to False.
+            result_key: Key for storing computed embeddings. Defaults to "embeddings".
             force_fix_description: When True (default), the shape and dtype of the description are fixed in
                 the column schema. When False, the spatial dimensions and type can differ between rows. Defaults to True.
             to_keep_schema: Optional schema for additional columns to preserve.
@@ -167,9 +151,9 @@ class GoldDescriptor(GoldDoerWithTable):
             ValueError: If a customizable key uses `idx` or `idx_vector`, collides
                 with an identity column, or shares its value with another key, or
                 if `to_keep_schema` uses one of those columns (see `GoldDoerWithTable`).
-                `idx_vector` is in `_RESERVED_KEYS` and is merged with the schema
+                `idx_vector` is in `_GOLD_INDEX_KEYS` and is merged with the schema
                 keys, so it raises the identity-column error even though
-                `_MINIMAL_SCHEMA` lists only `idx`. The table gains an
+                `_MINIMAL_SOURCE_GOLD_SCHEMA` lists only `idx`. The table gains an
                 `idx_vector` column only when a vectorizer is set.
         """
         self.embedder = embedder
@@ -181,26 +165,21 @@ class GoldDescriptor(GoldDoerWithTable):
         self.exclude_full_zero_target = exclude_full_zero_target
         self.merge_multilabels = merge_multilabels
         self.exclude_labels = exclude_labels
-        self.description_key = description_key
-        self.force_fix_description = force_fix_description
+        self.force_fixed_result_shape = force_fix_description
+
         if distribute:
             raise NotImplementedError(
                 "Distributed processing is not implemented for GoldDescriptor."
             )
         self._distribute = distribute
-        validate_scalar(
-            estimation_time_batch_count,
-            "estimation_time_batch_count",
-            kind="integer",
-            require_nonnegative=True,
-            allow_zero=False,
-        )
-        self.estimation_time_batch_count = estimation_time_batch_count
 
         if device is None:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.device = device
         super().__init__(
+            table_path=table_path,
+            result_key=result_key,
+            include_tensors_in_table=include_tensors_in_table,
             allow_existing=allow_existing,
             drop_table=drop_table,
             max_batches=max_batches,
@@ -209,8 +188,8 @@ class GoldDescriptor(GoldDoerWithTable):
             min_pxt_insert_size=min_pxt_insert_size,
             batch_size=batch_size,
             num_workers=num_workers,
-            table_path=table_path,
             label_key=label_key,
+            estimation_time_batch_count=estimation_time_batch_count,
         )
 
     @property
@@ -231,6 +210,45 @@ class GoldDescriptor(GoldDoerWithTable):
             )
         self._distribute = value
 
+    @property
+    def primary_index_key(self) -> str:
+        """Return the primary index key used in the intermediary table.
+
+        This key is used to uniquely identify rows in the intermediary table.
+        It can be customized by subclasses if needed.
+        """
+        return self._PRIMARY_INDEX_KEY if self.vectorizer is None else "idx_vector"
+
+    @property
+    def minimal_gold_schema(self) -> dict[str, type]:
+        """Return the minimal gold schema not including keys customizable for the doer.
+
+        It can be customized by subclasses if needed.
+        """
+        return (
+            self._MINIMAL_SOURCE_GOLD_SCHEMA
+            if self.vectorizer is None
+            else self._MINIMAL_SOURCE_GOLD_SCHEMA
+            | {"idx_vector": pxt.Required[pxt.Int]}
+        )
+
+    def estimate_computation_time(self, dataset: Dataset | Table) -> float | None:
+        """Estimate duration without advancing the vectorizer's random filter.
+
+        Args:
+            dataset: Samples with `idx` and the configured data column.
+
+        Returns:
+            Remaining seconds or None for empty inputs or inputs of unknown size.
+        """
+        random_filter = self.vectorizer.random if self.vectorizer is not None else None
+        state = random_filter.generator_state if random_filter is not None else None
+        try:
+            return super().estimate_computation_time(dataset)
+        finally:
+            if random_filter is not None and state is not None:
+                random_filter.update_generator_state(state)
+
     def describe_in_dataset(
         self,
         to_describe: Dataset | Table,
@@ -240,7 +258,7 @@ class GoldDescriptor(GoldDoerWithTable):
 
         The description process computes embeddings from the data using the provided embedder
         and stores them in a PixelTable table specified by `table_path`. The computed embeddings
-        will be stored in the column specified by `description_key`.
+        will be stored in the column specified by `result_key`.
 
         This is a convenience wrapper that runs `describe_in_table` to populate
         (or resume populating) the PixelTable table, then wraps the table into a
@@ -249,14 +267,14 @@ class GoldDescriptor(GoldDoerWithTable):
 
         Args:
             to_describe: Dataset or Table to be described. If a Dataset is provided, each item should be a
-                dictionary with at least the key specified by `data_key` after applying the collate_fn.
+                dictionary with `idx` and the key specified by `data_key` after applying the collate_fn.
                 If a Table is provided,
                 it should contain both 'idx' and `data_key` columns.
             restrict_to: Optional set of sample indices (`idx`) to restrict the
                 description to. If provided, only the selected samples will be described.
 
         Returns:
-            A GoldPxtTorchDataset containing at least the computed embeddings in the `description_key` key
+            A GoldPxtTorchDataset containing at least the computed embeddings in the `result_key` key
                 and an `idx` key as well.
         """
 
@@ -281,323 +299,63 @@ class GoldDescriptor(GoldDoerWithTable):
 
         The description process computes embeddings from the data using the provided embedder
         and stores them in a PixelTable table specified by `table_path`. The computed embeddings
-        will be stored in the column specified by `description_key`.
+        will be stored in the column specified by `result_key`.
 
-        This method is idempotent (i.e., failure proof), meaning that if it is called
-        multiple times on the same dataset or table, it will not duplicate or recompute the descriptions
-        already present in the PixelTable table.
+        Repeated calls reuse completed descriptions and repair missing results.
+        If no samples match the restriction, a fresh table is empty and an
+        existing table retains its rows.
 
         Args:
             to_describe: Dataset or Table to be described. If a Dataset is provided, each item should be a
-                dictionary with at least the key specified by `data_key` after applying the collate_fn.
+                dictionary with `idx` and the key specified by `data_key` after applying the collate_fn.
                 If a Table is provided,
                 it should contain both 'idx' and `data_key` columns.
             restrict_to: Optional set of sample indices (`idx`) to restrict the
                 description to. If provided, only the selected samples will be described.
 
         Returns:
-            A PixelTable Table containing at least the computed embeddings in the `description_key` column
+            A PixelTable Table containing at least the computed embeddings in the `result_key` column
                 and an `idx` column as well.
 
         Raises:
-            ValueError: If `allow_existing` is False and the table at `table_path` already exists,
-                or if an existing description table does not have the expected primary key.
+            ValueError: If the input or existing table is invalid, reuse is
+                disabled, or a repair produces a different vector count.
         """
-        # If the computation was already started or already done, we resume from there
-        logger.info(f"Loading the existing description table from {self.table_path}")
-        try:
-            old_description_table = pxt.get_table(
-                self.table_path,
-                if_not_exists="ignore",
-            )
-        except Error:
-            logger.info(f"No existing description table from {self.table_path}")
-            old_description_table = None
 
-        # description table are expected to have a primary key allowing to idempotent updates
-        if old_description_table is not None:
-            primary_key = "idx" if self.vectorizer is None else "idx_vector"
-            check_pxt_table_has_primary_key(old_description_table, set([primary_key]))
-
-        if not self.allow_existing and old_description_table is not None:
-            raise ValueError(
-                f"Table at path {self.table_path} already exists and "
-                "allow_existing is set to False."
-            )
-
-        # get the table and dataset to execute the description pipeline
-        to_describe_dataset: GoldPxtTorchDataset | Dataset
-        if isinstance(to_describe, Table):
-            description_table = self._description_table_from_table(
-                to_describe, old_description_table
-            )
-
-            if description_table.count() > 0 and "idx" in to_describe.columns():
-                source_for_indices: Table | Query = to_describe
-                if restrict_to is not None:
-                    source_for_indices = to_describe.where(
-                        to_describe.idx.isin(restrict_to)
-                    )
-                to_describe_indices = {
-                    row["idx"]
-                    for row in source_for_indices.select(to_describe.idx).collect()
-                }
-                already_described = set(
-                    [
-                        row["idx"]
-                        for row in description_table.select(
-                            description_table.idx
-                        ).collect()
-                    ]
-                )
-                if not to_describe_indices.difference(already_described):
-                    logger.info(
-                        f"Description table already fully filled out from {self.table_path}"
-                    )
-                    return description_table
-
-            to_describe_dataset = GoldPxtTorchDataset(to_describe)
-
-        else:
-            to_describe_dataset = to_describe
-            description_table = self._description_table_from_dataset(
-                to_describe_dataset, old_description_table
-            )
-
-        if self.distribute:
-            described = self._distributed_describe(
-                description_table, to_describe_dataset, restrict_to=restrict_to
-            )
-        else:
-            described = self._sequential_describe(
-                description_table,
-                to_describe_dataset,
-                restrict_to=restrict_to,
-            )
-
-        logger.info(
-            f"Description table populated {described.count()} rows at {self.table_path}"
+        return self.stage_source(
+            to_describe, restrict_to=restrict_to, restriction_idx_key="idx"
         )
 
-        return described
+    def _validate_batch_tensors(self, batch: dict[str, Any]) -> None:
+        """Defer model input validation until after the optional transform."""
+        if self.transform is None:
+            super()._validate_batch_tensors(batch)
 
-    def _description_table_from_table(
-        self, to_describe: Table, old_description_table: Table | None
-    ) -> Table:
-        """Create or validate the description table schema from a PixelTable table.
-
-        This private method sets up the table structure and adds the description column
-        with the appropriate array type based on the embedder's output shape.
-
-        Args:
-            to_describe: The source PixelTable table to describe.
-            old_description_table: Existing description table if resuming, or None.
-
-        Returns:
-            The description table with proper schema.
-        """
-        description_table = self._get_description_valid_table(old_description_table)
-
-        if self.description_key not in description_table.columns():
-            logger.info(f"Add the description column in {self.table_path}")
-            sample = get_sample_row_from_idx(
-                to_describe,
-                collate_fn=collate_keeping_sequences_as_sequences,
-                expected_keys=[self.data_key],
-            )
-            sample_data = sample[self.data_key]
-            if self.transform is not None:
-                sample_data = self.transform(sample_data)
-
-            description = (
-                self.embedder.embed_and_fuse(sample_data.to(device=self.device))
-                .squeeze(0)
-                .detach()
-                .cpu()
-                .numpy()
-            )
-            if self.vectorizer is not None:
-                description = (
-                    self.vectorizer.vectorize(
-                        torch.from_numpy(description).unsqueeze(0),
-                    )
-                    .vectors[0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-            col_type = (
-                pxt.Array[description.shape, pxt.Float]  # type: ignore[misc]
-                if self.force_fix_description
-                else pxt.Array
-            )
-            description_table.add_column(**{self.description_key: col_type})  # type: ignore[arg-type]
-
-        return description_table
-
-    def _description_table_from_dataset(
-        self, to_describe: Dataset, old_description_table: Table | None
-    ) -> Table:
-        """Create or validate the description table schema from a PyTorch Dataset.
-
-        This private method sets up the table structure and adds the description column
-        with the appropriate array type based on the embedder's output shape.
-
-        Args:
-            to_describe: The source PyTorch Dataset to describe.
-            old_description_table: Existing description table if resuming, or None.
-
-        Returns:
-            The description table with proper schema.
-        """
-        description_table = self._get_description_valid_table(old_description_table)
-
-        if self.description_key not in description_table.columns():
-            logger.info(f"Add the description column in {self.table_path}")
-            sample = get_dataset_sample_dict(
-                to_describe,
-                collate_fn=self.collate_fn,
-                expected=[self.data_key],
-            )
-            sample_data = sample[self.data_key]
-            if self.transform is not None:
-                sample_data = self.transform(sample_data)
-
-            description = (
-                self.embedder.embed_and_fuse(sample_data.to(device=self.device))
-                .squeeze(0)
-                .detach()
-                .cpu()
-                .numpy()
-            )
-            if self.vectorizer is not None:
-                description = (
-                    self.vectorizer.vectorize(
-                        torch.from_numpy(description).unsqueeze(0),
-                    )
-                    .vectors[0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-            col_type = (
-                pxt.Array[description.shape, pxt.Float]  # type: ignore[misc]
-                if self.force_fix_description
-                else pxt.Array
-            )
-            description_table.add_column(**{self.description_key: col_type})  # type: ignore[arg-type]
-
-        return description_table
-
-    def _get_description_valid_table(
-        self, old_description_table: Table | None
-    ) -> Table:
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.vectorizer is not None:
-            minimal_schema["idx_vector"] = pxt.Required[pxt.Int]
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        return get_valid_table(
-            table=old_description_table
-            if old_description_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx" if self.vectorizer is None else "idx_vector",
-        )
-
-    def _distributed_describe(
-        self,
-        description_table: Table,
-        to_describe_dataset: Dataset,
-        restrict_to: set[int] | None = None,
-    ) -> Table:
-        """Run distributed description process (not implemented).
-
-        Args:
-            description_table: The table to store descriptions.
-            to_describe_dataset: The dataset to describe.
-            restrict_to: Optional set of sample indices to restrict to.
-
-        Returns:
-            The populated description table.
-
-        Raises:
-            NotImplementedError: Always raised as distributed mode is not yet implemented.
-        """
-        raise NotImplementedError("Distributed description is not implemented yet.")
-
-    def _compute_batch(
-        self,
-        batch: dict[str, Any],
-        batch_idx: int,
-        start_idx: int,
-        not_empty: bool,
-        already_described: set[int],
-        restrict_to: set[int] | None = None,
-    ) -> tuple[list[dict[str, Any]], int]:
-        """Process a single batch: assign indices, filter, embed, and prepare for insertion."""
-        # add idx if it is not provided by the dataset
-        if "idx" not in batch:
-            starts = batch_idx * self.batch_size
-            batch["idx"] = [starts + idx for idx in range(len(batch[self.data_key]))]
-
-        if restrict_to is not None:
-            to_remove = {
-                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
-                for idx in batch["idx"]
-            } - restrict_to
-            if to_remove:
-                batch = filter_batch_from_indices(batch, to_remove)
-                if len(batch) == 0:
-                    return [], start_idx
-
-        # Keep only not yet described samples in the batch
-        if not_empty:
-            batch = filter_batch_from_indices(
-                batch,
-                already_described,
-            )
-
-        if len(batch) == 0:
-            return [], start_idx  # all samples already described
-
-        already_described.update(
-            [
-                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
-                for idx in batch["idx"]
-            ]
-        )
-
+    def _compute_from_batch(
+        self, batch: dict[str, Any], start_idx: int
+    ) -> tuple[dict[str, Any], int]:
         batch_data = batch[self.data_key]
         if self.transform is not None:
             batch_data = self.transform(batch_data)
+            validate_batched_tensor(
+                batch_data, None, len(batch["idx"]), self.data_key, kind="floating"
+            )
 
-        # describe data
-        batch[self.description_key] = self.embedder.embed_and_fuse(
+        batch[self.result_key] = self.embedder.embed_and_fuse(
             batch_data.to(device=self.device)
         )
 
-        # insert description in the table
-        to_keep_keys = (
-            list(self.to_keep_schema.keys()) if self.to_keep_schema is not None else []
-        )
-        if self.vectorizer is None:
-            to_insert_keys = [self.description_key] + to_keep_keys
-
-            batch_as_list = make_batch_ready_for_table(
-                batch,
-                to_insert_keys,
-                "idx",
-            )
-        else:
+        if self.vectorizer is not None:
             batch = vectorize_and_unwrap_in_batch(
                 batch=batch,
                 vectorizer=self.vectorizer,
-                data_key=self.description_key,
-                vectorized_key=self.description_key,
+                data_key=self.result_key,
+                vectorized_key=self.result_key,
                 target_key=self.target_key,
-                to_keep=to_keep_keys,
+                to_keep=list(
+                    self.required_intermediary_keys
+                    - {"idx", "idx_vector", self.result_key}
+                ),
                 starts=start_idx,
                 label_key=self.label_key,
                 target_to_label=self.target_to_label,
@@ -606,183 +364,7 @@ class GoldDescriptor(GoldDoerWithTable):
                 exclude_labels=self.exclude_labels,
             )
 
-            if not batch:
-                return [], start_idx
+            if batch:
+                start_idx = max(batch["idx_vector"]) + 1
 
-            start_idx = max(batch["idx_vector"]) + 1
-
-            to_insert_keys = [self.description_key, "idx"] + to_keep_keys
-            batch_as_list = make_batch_ready_for_table(
-                batch,
-                to_insert_keys,
-                "idx_vector",
-            )
-
-        return batch_as_list, start_idx
-
-    def _sequential_describe(
-        self,
-        description_table: Table,
-        to_describe_dataset: Dataset,
-        restrict_to: set[int] | None = None,
-    ) -> Table:
-        """Run sequential (single-process) description process.
-
-        This method processes the dataset in batches, computes embeddings using the
-        embedder, and stores them in the description table. It is idempotent
-        and will skip samples that have already been described.
-
-        Args:
-            description_table: The table to store descriptions.
-            to_describe_dataset: The dataset to describe.
-            restrict_to: Optional set of sample indices to restrict to.
-
-        Returns:
-            The populated description table.
-        """
-        assert self.batch_size is not None
-        assert self.num_workers is not None
-
-        not_empty = (
-            description_table.count() > 0
-        )  # allow to filter out already described samples
-
-        description_col = get_expr_from_column_name(
-            description_table, self.description_key
-        )
-        already_described = set(
-            [
-                row["idx"]
-                for row in description_table.where(
-                    description_col != None  # noqa: E711
-                )
-                .select(description_table.idx)
-                .distinct()
-                .collect()
-            ]
-        )
-
-        dataloader = DataLoader(
-            to_describe_dataset,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            collate_fn=self.collate_fn,
-        )
-
-        ready_to_insert: list[dict[str, Any]] = []
-
-        start_idx = 0
-        if self.vectorizer is not None:
-            start_idx = (
-                0
-                if description_table.count() == 0
-                else get_max_value_in_column(
-                    description_table, description_table.idx_vector
-                )
-                + 1
-            )
-
-        for batch_idx, batch in tqdm(
-            enumerate(dataloader),
-            desc=(
-                "Describing dataset samples"
-                if self.vectorizer is None
-                else "Describing and vectorizing dataset samples"
-            ),
-            total=(
-                None
-                if hasattr(to_describe_dataset, "__len__") is False
-                else len(dataloader)
-            ),
-        ):
-            # Stop if we've processed enough batches
-            if self.max_batches is not None and batch_idx >= self.max_batches:
-                break
-
-            batch_as_list, start_idx = self._compute_batch(
-                batch,
-                batch_idx,
-                start_idx,
-                not_empty,
-                already_described,
-                restrict_to,
-            )
-
-            if not batch_as_list:
-                continue
-
-            ready_to_insert.extend(batch_as_list)
-            if len(ready_to_insert) >= self.min_pxt_insert_size:
-                description_table.batch_update(ready_to_insert, if_not_exists="insert")
-                ready_to_insert = []
-
-        if ready_to_insert:
-            description_table.batch_update(ready_to_insert, if_not_exists="insert")
-
-        return description_table
-
-    def estimate_computation_time(self, dataset: Dataset | Table) -> float | None:
-        """Estimate the remaining computation time for describing a dataset.
-
-        Times `self.estimation_time_batch_count` initial batches — including data loading,
-        preprocessing, embedding and optional vectorization — running the exact same steps as
-        `_sequential_describe` (via `_compute_batch`), then extrapolates if the dataset's
-        size is known. Samples already stored in the description table at `self.table_path`
-        are not counted, as `_sequential_describe` skips them when resuming. The estimate is
-        extrapolated from the first batches only, so later batches can make the real
-        description slower than estimated; and with `restrict_to` the real description can be
-        faster.
-
-        Args:
-            dataset: The Dataset or PixelTable Table to estimate the description time
-                for. A Table is converted with the same GoldPxtTorchDataset wrapper
-                as in `describe_in_table`.
-
-        Returns:
-            The estimated remaining computation time in seconds, or None when no
-                estimate is possible: an empty dataset returns None, and a dataset of
-                unknown size returns None after logging its average time per batch.
-        """
-        if isinstance(dataset, Table):
-            dataset = GoldPxtTorchDataset(dataset)
-
-        dataloader = DataLoader(
-            dataset,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            collate_fn=self.collate_fn,
-        )
-
-        start_idx = 0
-        batch_idx = 0
-        already_described: set[int] = set()
-        batches_measured = 0
-
-        start = time.perf_counter()
-        for batch in islice(dataloader, self.estimation_time_batch_count):
-            self._compute_batch(batch, batch_idx, start_idx, False, already_described)
-            batches_measured += 1
-        elapsed = time.perf_counter() - start
-
-        if batches_measured == 0:
-            return None
-
-        avg_time_per_batch = elapsed / batches_measured
-
-        if hasattr(dataset, "__len__"):
-            table = pxt.get_table(self.table_path, if_not_exists="ignore")
-            already_computed = 0
-            if table is not None and self.description_key in table.columns():
-                already_computed = count_computed_elements(
-                    table,
-                    get_expr_from_column_name(table, self.description_key),
-                    table.idx,
-                )
-            remaining = max(len(dataset) - already_computed, 0)
-            total_batches = math.ceil(remaining / self.batch_size)
-            return avg_time_per_batch * total_batches
-
-        logger.info(
-            f"GoldDescriptor: average computation time per batch: {avg_time_per_batch:.4f}s"
-        )
-        return None
+        return batch, start_idx

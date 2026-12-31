@@ -98,6 +98,11 @@ def check_sets_validity(
 class GoldSplitter(GoldDoer):
     """Split a dataset into multiple sets based on embeddings.
 
+    Table rows or collated dictionaries must satisfy the first enabled stage.
+    Supply unique nonnegative integer `idx` values for raw samples or embeddings.
+    For precomputed vectors, supply finite floating-point batches `(B, D)` with
+    a sample `idx` and a unique `idx_vector` per row. Sample IDs may repeat.
+
     The GoldSplitter leverages a GoldDescriptor to compute embeddings from the dataset,
     a GoldVectorizer to vectorize these embeddings, a GoldClusterizer to cluster them and a GoldSelector to select samples
     for each set based on specified ratios.
@@ -156,9 +161,9 @@ class GoldSplitter(GoldDoer):
 
         Raises:
             ValueError: If `in_described_table` is True but no `descriptor` is provided.
-            ValueError: If `vectorizer.vectorized_key` does not match `selector.vectorized_key`.
-            ValueError: If `descriptor.description_key` does not match `vectorizer.data_key` (when vectorizer is set).
-            ValueError: If `descriptor.description_key` does not match `selector.vectorized_key` (when no vectorizer).
+            ValueError: If `vectorizer.result_key` does not match `selector.vectorized_key`.
+            ValueError: If `descriptor.result_key` does not match `vectorizer.data_key` (when vectorizer is set).
+            ValueError: If `descriptor.result_key` does not match `selector.vectorized_key` (when no vectorizer).
             ValueError: If `clusterizer.vectorized_key` does not match `selector.vectorized_key`.
             ValueError: If the `sets` configuration is invalid (for example, invalid sum of sizes/ratios or duplicate set names).
         """
@@ -168,27 +173,23 @@ class GoldSplitter(GoldDoer):
             )
 
         if vectorizer is not None:
-            if vectorizer.vectorized_key != selector.vectorized_key:
+            if vectorizer.result_key != selector.vectorized_key:
                 raise ValueError(
-                    f"Vectorizer vectorized_key '{vectorizer.vectorized_key}' does not match "
+                    f"Vectorizer result_key '{vectorizer.result_key}' does not match "
                     f"selector's vectorized_key '{selector.vectorized_key}'. They must be the same."
                 )
 
-            if (
-                descriptor is not None
-                and descriptor.description_key != vectorizer.data_key
-            ):
+            if descriptor is not None and descriptor.result_key != vectorizer.data_key:
                 raise ValueError(
-                    f"Descriptor description_key '{descriptor.description_key}' does not match "
+                    f"Descriptor result_key '{descriptor.result_key}' does not match "
                     f"vectorizer's data_key '{vectorizer.data_key}'. They must be the same."
                 )
 
         elif (
-            descriptor is not None
-            and descriptor.description_key != selector.vectorized_key
+            descriptor is not None and descriptor.result_key != selector.vectorized_key
         ):
             raise ValueError(
-                f"Descriptor description_key '{descriptor.description_key}' does not match "
+                f"Descriptor result_key '{descriptor.result_key}' does not match "
                 f"selector's vectorized_key '{selector.vectorized_key}'. They must be the same."
             )
 
@@ -205,10 +206,10 @@ class GoldSplitter(GoldDoer):
                     f"selector's vectorized_key '{selector.vectorized_key}'. They must be the same."
                 )
 
-            clusterizer.include_vectorized_in_table = True
-            selector.include_vectorized_in_table = True
+            clusterizer.include_tensors_in_table = True
+            selector.include_tensors_in_table = True
             logger.info(
-                "Clusterizer's and selector's include_vectorized_in_table are set to True "
+                "Clusterizer's and selector's include_tensors_in_table are set to True "
                 "to keep the vectorized embeddings in their tables for the selection step. "
                 "This is necessary to perform cluster-wise selection. "
             )
@@ -448,7 +449,7 @@ class GoldSplitter(GoldDoer):
             assert self.clusterizer is not None and self.n_clusters > 1
             clusterized = self.clusterizer.cluster_in_table(vectorized, self.n_clusters)
 
-        selection_table = self.selector.setup_selection_table(vectorized)
+        selection_table = self.selector.stage_source(vectorized)
         sample_count = selection_table.select(selection_table.idx).distinct().count()
 
         if sample_count is not None:
@@ -473,7 +474,7 @@ class GoldSplitter(GoldDoer):
 
             already_selected_count = self.selector.get_selection_count(
                 selection_table,
-                selection_key=self.selector.selection_key,
+                selection_key=self.selector.result_key,
                 value=gold_set.name,
             )
             if already_selected_count == set_count:
@@ -508,11 +509,11 @@ class GoldSplitter(GoldDoer):
                 )
                 # The last set is gathering all the remaining samples
                 selection_col = get_expr_from_column_name(
-                    selection_table, self.selector.selection_key
+                    selection_table, self.selector.result_key
                 )
                 already_in_set_count = self.selector.get_selection_count(
                     table=selection_table,
-                    selection_key=self.selector.selection_key,
+                    selection_key=self.selector.result_key,
                     value=gold_set.name,
                 )
                 not_yet_selected = selection_table.where(selection_col == None)  # noqa: E711
@@ -533,7 +534,7 @@ class GoldSplitter(GoldDoer):
                     )
 
                 not_yet_selected.update(  # noqa: E711
-                    {self.selector.selection_key: gold_set.name}
+                    {self.selector.result_key: gold_set.name}
                 )
 
         # Depending on the `in_described_table` flag, move the selection column to the described table
@@ -552,18 +553,18 @@ class GoldSplitter(GoldDoer):
                 set_name = set_cfg.name
                 set_indices = self.selector.get_selection_indices(
                     selection_table,
-                    selection_key=self.selector.selection_key,
+                    selection_key=self.selector.result_key,
                     value=set_name,
                 )
-                if self.selector.selection_key not in description.columns():
+                if self.selector.result_key not in description.columns():
                     description.add_column(
                         if_exists="error",
-                        **{self.selector.selection_key: pxt.String},
+                        **{self.selector.result_key: pxt.String},
                     )
                 set_value_to_idx_rows(
                     description,
                     col_expr=get_expr_from_column_name(
-                        description, self.selector.selection_key
+                        description, self.selector.result_key
                     ),
                     idx_expr=description.idx,
                     indices=set_indices,
@@ -598,18 +599,18 @@ class GoldSplitter(GoldDoer):
         try:
             # validate the clustering has been run
             cluster_col = get_expr_from_column_name(
-                clusterized, self.clusterizer.cluster_key
+                clusterized, self.clusterizer.result_key
             )
             if clusterized.where(cluster_col == None).count():  # noqa: E711
                 raise ValueError(
-                    f"Clusterizer output column '{self.clusterizer.cluster_key}' contains null values."
+                    f"Clusterizer output column '{self.clusterizer.result_key}' contains null values."
                 )
 
             # track the initial indices per cluster
             initial_clusters = [
                 self.clusterizer.get_cluster_indices(
                     table=clusterized,
-                    cluster_key=self.clusterizer.cluster_key,
+                    cluster_key=self.clusterizer.result_key,
                     cluster_idx=cluster_idx,
                     idx_key="idx",
                 )
@@ -622,7 +623,7 @@ class GoldSplitter(GoldDoer):
             # on the number of available samples in each cluster at each iteration
             already_selected: set[int] = self.selector.get_selection_indices(
                 selection_table,
-                selection_key=self.selector.selection_key,
+                selection_key=self.selector.result_key,
                 value=gold_set.name,
             )
             selected_count = len(already_selected)
@@ -747,7 +748,7 @@ class GoldSplitter(GoldDoer):
                     # update the elements allowing to compute the selection specs for the next clusters
                     already_selected = self.selector.get_selection_indices(
                         selection_table,
-                        selection_key=self.selector.selection_key,
+                        selection_key=self.selector.result_key,
                         value=gold_set.name,
                     )
                     selected_count = len(already_selected)

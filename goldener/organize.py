@@ -9,6 +9,7 @@ admits samples in ascending embedding-density order according to a pacing schedu
 - `GoldDensityWeightsCurriculumBatchSampler` orchestrates embedding, optional vectorization, density scoring, and easy-to-hard batches.
 """
 
+from copy import copy
 from enum import Enum
 from hashlib import sha256
 import math
@@ -18,17 +19,27 @@ from logging import getLogger
 from typing import Iterator
 
 import torch
+from pixeltable.catalog import Table
 from torch.utils.data import Dataset, IterableDataset, Sampler, Subset
 from torch import Generator
 from goldener.describe import GoldDescriptor
 from goldener.clusterize import GoldClusterizer
-from goldener.torch_utils import shuffle_list, get_dataset_sample_dict
+from goldener.torch_utils import IndexedSubset, shuffle_list
 from goldener.utils import validate_scalar
 from goldener.vectorize import GoldVectorizer
 from goldener.weigh import GoldDensityWeigher
 
 
 logger = getLogger(__name__)
+
+
+def _describe_for_sampling(dataset: Dataset, descriptor: GoldDescriptor) -> Table:
+    """Keep subset-local indexing scoped to this description."""
+    if isinstance(dataset, Subset):
+        dataset = IndexedSubset(dataset, descriptor.collate_fn)
+        descriptor = copy(descriptor)
+        descriptor.collate_fn = dataset.collate
+    return descriptor.describe_in_table(dataset)
 
 
 class ExhaustedClusterStrategy(Enum):
@@ -90,7 +101,8 @@ class GoldClusterizedBatchSampler(Sampler):
         """Initialize the batch sampler based on clustering results.
 
         Args:
-            dataset: dataset to sample from.
+            dataset: Dataset with positions in `idx`. For a `Subset`, the descriptor
+                collator must preserve order and omit `idx` so the sampler can supply local positions.
             batch_size: batch size specifying the size of each batch. Fix the number of clusters if
                 n_clusters is None.
             clusterizer: clusterizer to cluster the data into clusters.
@@ -109,16 +121,6 @@ class GoldClusterizedBatchSampler(Sampler):
                 If None, a new generator will be created with a random seed.
             strategy: strategy to apply when a cluster is exhausted. See ExhaustedClusterStrategy for more details.
         """
-        if isinstance(dataset, Subset):
-            sample = get_dataset_sample_dict(
-                dataset,
-            )
-            if "idx" in sample:
-                raise ValueError(
-                    "The Subset dataset contains duplicate indices, which is not supported by the GoldClusterizedBatchSampler"
-                    " when the dataset include the `idx` value."
-                )
-
         self.shuffle = shuffle
         self.generator = generator
 
@@ -127,7 +129,7 @@ class GoldClusterizedBatchSampler(Sampler):
 
         # clusterize the dataset
         logger.info("Computing the clusters for the GoldClusterizedBatchSampler")
-        description = descriptor.describe_in_table(dataset)
+        description = _describe_for_sampling(dataset, descriptor)
         vectorized = (
             description
             if vectorizer is None
@@ -144,7 +146,7 @@ class GoldClusterizedBatchSampler(Sampler):
                 clusterizer.get_cluster_indices(
                     table=clusterized,
                     cluster_idx=cluster_idx,
-                    cluster_key=clusterizer.cluster_key,
+                    cluster_key=clusterizer.result_key,
                     idx_key="idx",
                 )
             )
@@ -468,8 +470,8 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         """Initialize the sampler and compute a stable sample ranking.
 
         Args:
-            dataset: Dataset to sample from. Items in a `Subset` must omit `idx`
-                so the descriptor can assign positions within the subset.
+            dataset: Dataset to sample from. For a `Subset`, the descriptor collator must
+                preserve order and omit `idx` so the sampler can supply local positions.
             batch_size: Positive number of samples per batch.
             weigher: Weigher that scores sample density.
             descriptor: Descriptor that embeds the dataset before weighing.
@@ -485,24 +487,13 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
 
         Raises:
             ValueError: If the configuration or inputs are invalid, including a
-                subset whose items provide `idx`.
+                subset whose collated batches provide `idx`.
             RuntimeError: If the density weigher finds unscored vectors or no scores.
         """
         if isinstance(dataset, IterableDataset):
             raise ValueError(
                 "GoldDensityWeightsCurriculumBatchSampler requires a map-style dataset."
             )
-
-        if isinstance(dataset, Subset):
-            sample = get_dataset_sample_dict(
-                dataset,
-            )
-            if "idx" in sample:
-                raise ValueError(
-                    "The Subset are not supported "
-                    "by the GoldDensityWeightsCurriculumBatchSampler"
-                    " when the dataset include the `idx` value."
-                )
 
         self._set_config(
             batch_size=batch_size,
@@ -516,7 +507,7 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
         self._next_epoch = 0
 
         # compute weights from a vectorize version of the dataset
-        description = descriptor.describe_in_table(dataset)
+        description = _describe_for_sampling(dataset, descriptor)
         vectorized = (
             description
             if vectorizer is None
@@ -526,7 +517,7 @@ class GoldDensityWeightsCurriculumBatchSampler(Sampler):
 
         weights = weigher.get_weights_per_idx(
             weight_table,
-            weight_key=weigher.weight_key,
+            weight_key=weigher.result_key,
             idx_key="idx",
             aggregation=mean,
             normalize=False,

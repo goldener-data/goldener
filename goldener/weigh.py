@@ -25,32 +25,25 @@ from abc import abstractmethod
 from collections import defaultdict
 from logging import getLogger
 from statistics import mean
-from typing import Any, Callable, Literal
+from typing import Callable, Literal
 
 import numpy as np
 import pixeltable as pxt
 import torch
-from pixeltable import Error, Query
+from pixeltable import Query
 from pixeltable.catalog import Table
-from torch.utils.data import DataLoader, Dataset
-from tqdm import tqdm
+from torch.utils.data import Dataset
 
 from goldener.clusterize import get_random_chunk_assignment
 from goldener.distance import DistanceType
-from goldener.do import GoldDoerWithTable, GoldTool
+from goldener.do import GoldDoerFromVectors, GoldTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
-    check_pxt_table_has_primary_key,
     get_expr_from_column_name,
-    get_sample_row_from_idx,
-    get_valid_table,
-    make_batch_ready_for_table,
     sample_indices_for_vectors,
 )
 from goldener.reduce import GoldReductionTool, GoldReductionToolWithFit
-from goldener.torch_utils import get_dataset_sample_dict
 from goldener.utils import (
-    filter_batch_from_indices,
     validate_batched_tensor,
     validate_scalar,
 )
@@ -534,8 +527,13 @@ class GoldTorchModuleDensityWeighingTool(GoldDensityWeighingTool):
         return scores.detach()
 
 
-class GoldDensityWeigher(GoldDoerWithTable):
+class GoldDensityWeigher(GoldDoerFromVectors):
     """Weigh vectorized samples using their neighborhood density.
+
+    Table rows or collated dictionaries must include nonnegative integer IDs
+    `idx` (sample, may repeat) and `idx_vector` (unique), plus one finite floating-point
+    vector per row under `vectorized_key`. Batches have shape `(B, D)`.
+    Each group must contain enough neighbors for the weighing tool.
 
     The GoldDensityWeigher processes a dataset or PixelTable table to compute
     one nonnegative score per vector using a density weighing tool. Results are
@@ -578,9 +576,9 @@ class GoldDensityWeigher(GoldDoerWithTable):
             If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
             fields as one sequence per sample.
         vectorized_key: Key in the batch dictionary that contains the vectorized data for weighing. Default is "vectorized".
-        include_vectorized_in_table: Whether to include the vectorized data in the weighing table. Defaults to False.
+        include_tensors_in_table: Whether to include the vectorized data in the weighing table. Defaults to False.
             It is only applied if the weighing table is created from a Table (it is forced anyway for Dataset).
-        weight_key: Column name to store the weight value in the PixelTable table. Default is "weight".
+        result_key: Column name to store the weight value in the PixelTable table. Default is "weight".
         label_key: Optional key for label stratification. Default is None.
         to_keep_schema: Optional dictionary defining additional columns to keep from the original dataset/table
             into the weighing table. The keys are the column names and the values are the PixelTable types.
@@ -595,10 +593,7 @@ class GoldDensityWeigher(GoldDoerWithTable):
         random_state: Seed for chunk assignment. None uses seed 0 for reproducible restarts.
     """
 
-    _MINIMAL_SCHEMA: dict[str, type] = {
-        "idx": pxt.Required[pxt.Int],
-        "idx_vector": pxt.Required[pxt.Int],
-    }
+    _RESULT_TYPE: type = pxt.Float
 
     def __init__(
         self,
@@ -609,7 +604,7 @@ class GoldDensityWeigher(GoldDoerWithTable):
         chunk: int | None = None,
         collate_fn: Callable | None = None,
         vectorized_key: str = "vectorized",
-        weight_key: str = "weight",
+        result_key: str = "weight",
         to_keep_schema: dict[str, type] | None = None,
         min_pxt_insert_size: int = 100,
         batch_size: int = 1,
@@ -619,7 +614,7 @@ class GoldDensityWeigher(GoldDoerWithTable):
         drop_table: bool = False,
         max_batches: int | None = None,
         random_state: int | None = None,
-        include_vectorized_in_table: bool = False,
+        include_tensors_in_table: bool = False,
         label_key: str | None = None,
         exclude_same_sample: bool = False,
     ) -> None:
@@ -638,9 +633,9 @@ class GoldDensityWeigher(GoldDoerWithTable):
             collate_fn: Optional collate function for the DataLoader.
                 If None, `collate_keeping_sequences_as_sequences` is used.
             vectorized_key: Key pointing to the vector for weighing. Defaults to "vectorized".
-            include_vectorized_in_table: Whether to include the vectorized data in the weighing table. Defaults to False.
+            include_tensors_in_table: Whether to include the vectorized data in the weighing table. Defaults to False.
                 It is only applied if the weighing table is created from a Table (it is forced anyway for Dataset).
-            weight_key: Key for storing raw per-vector scores. Defaults to "weight".
+            result_key: Key for storing raw per-vector scores. Defaults to "weight".
             label_key: Optional key for label stratification. Default is None.
             to_keep_schema: Optional schema for additional columns to preserve.
             min_pxt_insert_size: Minimum number of rows to accumulate before inserting into PixelTable. Default is 100.
@@ -680,27 +675,19 @@ class GoldDensityWeigher(GoldDoerWithTable):
         )
         self.weighing_batch_size = weighing_batch_size
         self.reducer = reducer
-        validate_scalar(
-            chunk,
-            "chunk",
-            kind="integer",
-            require_nonnegative=True,
-            allow_zero=False,
-            allow_none=True,
-        )
-        self.chunk = chunk
-        self.vectorized_key = vectorized_key
-        self.include_vectorized_in_table = include_vectorized_in_table
-        self.weight_key = weight_key
         self.label_key = label_key
         if distribute:
             raise NotImplementedError(
                 "Distributed processing is not implemented for GoldDensityWeigher."
             )
         self._distribute = distribute
-        self.random_state = random_state
 
         super().__init__(
+            result_key=result_key,
+            vectorized_key=vectorized_key,
+            chunk=chunk,
+            random_state=random_state,
+            include_tensors_in_table=include_tensors_in_table,
             table_path=table_path,
             label_key=label_key,
             allow_existing=allow_existing,
@@ -731,7 +718,12 @@ class GoldDensityWeigher(GoldDoerWithTable):
             )
         self._distribute = False
 
-    def weigh_in_table(self, to_weigh: Dataset | Table) -> Table:
+    def weigh_in_table(
+        self,
+        to_weigh: Dataset | Table,
+        restrict_to: set[int] | None = None,
+        restriction_idx_key: str = "idx_vector",
+    ) -> Table:
         """Weigh vectorized samples using density weighing and store results in a PixelTable table.
 
         The weighing process applies a density weighing algorithm on already vectorized
@@ -746,15 +738,17 @@ class GoldDensityWeigher(GoldDoerWithTable):
         later calls can add new rows without changing existing raw scores.
 
         Args:
+            restrict_to: Optional IDs to stage. Previously staged rows remain available.
+            restriction_idx_key: Match IDs against `idx_vector` (default) or `idx`.
             to_weigh: Dataset or Table to weigh. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key` key after applying the collate_fn.
-                Each vector must be a finite floating one-dimensional tensor. Missing `idx_vector`
-                values are generated from item positions, and missing `idx` values default to those vector IDs.
+                dictionary with `idx`, `idx_vector` and `vectorized_key` after applying the collate_fn.
+                Each vector must be a finite floating one-dimensional tensor. Each row must
+                provide `idx` and a unique `idx_vector`.
                 If a Table is provided, it should contain at least the `vectorized_key`, `idx` and `idx_vector` columns.
                 Vector indices must be unique; multiple vectors may belong to the same sample `idx`.
 
         Returns:
-            A PixelTable Table containing at least the weighing information in the `weight_key` column
+            A PixelTable Table containing at least the weighing information in the `result_key` column
             and `idx` (index of the sample) and `idx_vector` (index of the vector) columns as well.
             The table also contains the vector column when available and configured retained columns.
 
@@ -765,7 +759,9 @@ class GoldDensityWeigher(GoldDoerWithTable):
                 Other invalid inputs may raise errors from collation, tensor
                 operations, or PixelTable.
         """
-        weighing_table = self.setup_weighing_table(to_weigh)
+        weighing_table = self.stage_source(
+            to_weigh, restrict_to=restrict_to, restriction_idx_key=restriction_idx_key
+        )
 
         if self.distribute:
             self._distributed_weigh(
@@ -779,7 +775,12 @@ class GoldDensityWeigher(GoldDoerWithTable):
             )
         return weighing_table
 
-    def weigh_in_dataset(self, to_weigh: Dataset | Table) -> GoldPxtTorchDataset:
+    def weigh_in_dataset(
+        self,
+        to_weigh: Dataset | Table,
+        restrict_to: set[int] | None = None,
+        restriction_idx_key: str = "idx_vector",
+    ) -> GoldPxtTorchDataset:
         """Weigh vectorized samples using density weighing and return results as a GoldPxtTorchDataset.
 
         The weighing process applies a density weighing algorithm on already vectorized
@@ -795,21 +796,25 @@ class GoldDensityWeigher(GoldDoerWithTable):
         values; use `get_weights_per_idx` for sample aggregation or normalization.
 
         Args:
+            restrict_to: Optional IDs to stage. Previously staged rows remain available.
+            restriction_idx_key: Match IDs against `idx_vector` (default) or `idx`.
             to_weigh: Dataset or Table to weigh. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key` key after applying the collate_fn.
-                Each vector must be a finite floating one-dimensional tensor. Missing `idx_vector`
-                values are generated from item positions, and missing `idx` values default to those vector IDs.
+                dictionary with `idx`, `idx_vector` and `vectorized_key` after applying the collate_fn.
+                Each vector must be a finite floating one-dimensional tensor. Each row must
+                provide `idx` and a unique `idx_vector`.
                 If a Table is provided, it should contain at least the `vectorized_key`, `idx` and `idx_vector` columns.
                 Vector indices must be unique; multiple vectors may belong to the same sample `idx`.
 
         Returns:
-            A GoldPxtTorchDataset containing at least the weighing information in the `weight_key` key
+            A GoldPxtTorchDataset containing at least the weighing information in the `result_key` key
             and `idx` (index of the sample) and `idx_vector` (index of the vector) keys as well.
 
         Raises:
             ValueError: Under the validation conditions documented by `weigh_in_table`.
         """
-        weighed_table = self.weigh_in_table(to_weigh)
+        weighed_table = self.weigh_in_table(
+            to_weigh, restrict_to=restrict_to, restriction_idx_key=restriction_idx_key
+        )
 
         dataset = GoldPxtTorchDataset(weighed_table, keep_cache=True)
 
@@ -817,348 +822,6 @@ class GoldDensityWeigher(GoldDoerWithTable):
             pxt.drop_table(self.table_path)
 
         return dataset
-
-    def setup_weighing_table(self, to_weigh: Dataset | Table) -> Table:
-        """Set up the weighing table based on the source dataset or table.
-
-        Args:
-            to_weigh: Dataset or Table to weigh. If a Dataset is provided, each item should be a
-                dictionary with at least the `vectorized_key` key after applying the collate_fn.
-                If a Table is provided, it should contain at least the `vectorized_key`,
-                `idx` and `idx_vector` columns.
-
-        Returns:
-            A PixelTable Table with the appropriate schema for weighing,
-            populated with rows corresponding to the source dataset or table up to `max_batches`.
-            Existing rows and scores are preserved. New rows retain supplied scores;
-            otherwise their scores are initialized to null. No scoring is performed.
-
-        Raises:
-            ValueError: If `allow_existing` is False and the table at `table_path` already exists,
-                if an existing weighing table is missing the expected primary key `idx_vector`,
-                or if required result columns or the source vector column are missing.
-                This does not validate all stored column types or source values.
-        """
-        logger.info(f"Loading the existing weighing table from {self.table_path}")
-        try:
-            old_weighing_table = pxt.get_table(self.table_path, if_not_exists="ignore")
-        except Error:
-            logger.info(f"No existing weighing table from {self.table_path}")
-            old_weighing_table = None
-
-        if old_weighing_table is not None:
-            check_pxt_table_has_primary_key(old_weighing_table, {"idx_vector"})
-
-        if not self.allow_existing and old_weighing_table is not None:
-            raise ValueError(
-                f"Table at path {self.table_path} already exists while allow_existing is False."
-            )
-
-        if isinstance(to_weigh, Table):
-            weighing_table = self._weighing_table_from_table(
-                weigh_from=to_weigh,
-                old_weighing_table=old_weighing_table,
-            )
-        else:
-            weighing_table = self._weighing_table_from_dataset(
-                to_weigh, old_weighing_table
-            )
-
-        return weighing_table
-
-    def _weighing_table_from_table(
-        self, weigh_from: Table, old_weighing_table: Table | None
-    ) -> Table:
-        """Create or validate the weighing table schema from a PixelTable table.
-
-        This private method sets up the table structure with necessary columns for tracking
-        weighing status and ingests the source prefix allowed by `max_batches`.
-        Existing rows are retained, and supplied source scores are copied for new rows.
-
-        Args:
-            weigh_from: The source PixelTable table to weigh.
-            old_weighing_table: Existing weighing table if resuming, or None.
-
-        Returns:
-            The weighing table with proper schema and initial rows.
-
-        Raises:
-            ValueError: If the source vector column or required result columns are
-                missing, or an empty source cannot supply a vector shape when
-                `include_vectorized_in_table` is True. Column types and all source
-                values are not exhaustively validated here.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        if self.label_key is not None:
-            minimal_schema[self.label_key] = pxt.String
-
-        weighing_table = get_valid_table(
-            table=old_weighing_table
-            if old_weighing_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-
-        if self.vectorized_key not in weigh_from.columns():
-            raise ValueError(
-                f"Source table does not contain vector column '{self.vectorized_key}'."
-            )
-
-        weighing_table_cols = weighing_table.columns()
-        if self.weight_key not in weighing_table_cols:
-            weighing_table.add_column(if_exists="error", **{self.weight_key: pxt.Float})
-
-        if (
-            self.include_vectorized_in_table
-            and self.vectorized_key not in weighing_table_cols
-        ):
-            idx_vectors = [row["idx_vector"] for row in weigh_from.sample(1).collect()]
-            if not idx_vectors:
-                raise ValueError(
-                    f"Source table at {self.table_path} is empty, cannot sample vectorized data for schema inference."
-                )
-            sample = get_sample_row_from_idx(
-                weigh_from,
-                idx_key="idx_vector",
-                # make sure to take an existing vector
-                idx=idx_vectors[0],
-                collate_fn=self.collate_fn,
-                expected_keys=[self.vectorized_key],
-            )
-
-            vectorized_value = sample[self.vectorized_key].squeeze(0)
-            weighing_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        vectorized_value.shape, pxt.Float
-                    ]
-                }
-            )
-
-        if weighing_table.count() > 0:
-            to_select_indices = set(
-                [
-                    row["idx_vector"]
-                    for row in weigh_from.select(weigh_from.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            already_in_weighing = set(
-                [
-                    row["idx_vector"]
-                    for row in weighing_table.select(weighing_table.idx_vector)
-                    .distinct()
-                    .collect()
-                ]
-            )
-            still_to_weigh = to_select_indices.difference(already_in_weighing)
-            if not still_to_weigh:
-                logger.info(
-                    f"The weighing table is already initialized in {self.table_path}"
-                )
-                return weighing_table
-
-        col_list = ["idx", self.vectorized_key]
-        weigh_from_cols = weigh_from.columns()
-        if self.to_keep_schema is not None:
-            col_list.extend(list(self.to_keep_schema.keys()))
-        if self.weight_key in weigh_from_cols:
-            col_list.append(self.weight_key)
-        if self.label_key is not None and self.label_key in weigh_from_cols:
-            col_list.append(self.label_key)
-
-        self._add_rows_to_weighing_table_from_dataset(
-            weigh_from=GoldPxtTorchDataset(
-                weigh_from.select(
-                    *[
-                        get_expr_from_column_name(weigh_from, col)
-                        for col in dict.fromkeys(col_list + ["idx_vector"])
-                    ]
-                ),
-                keep_cache=False,
-            ),
-            weighing_table=weighing_table,
-            include_vectorized=self.include_vectorized_in_table,
-        )
-
-        return weighing_table
-
-    def _weighing_table_from_dataset(
-        self, weigh_from: Dataset, old_weighing_table: Table | None
-    ) -> Table:
-        """Create or validate the weighing table schema from a PyTorch Dataset.
-
-        This private method sets up the table structure with necessary columns
-        and validates that the vectorized key is present in the dataset.
-
-        Args:
-            weigh_from: The source PyTorch Dataset to weigh.
-            old_weighing_table: Existing weighing table if resuming, or None.
-
-        Returns:
-            The weighing table with proper schema and initial rows.
-
-        Raises:
-            ValueError: If required result columns are missing, or schema inference
-                finds a non-dictionary sample or a sample missing the vectorized key.
-                Source values and stored column types are not exhaustively validated here.
-        """
-        minimal_schema = self._MINIMAL_SCHEMA.copy()
-        if self.to_keep_schema is not None:
-            minimal_schema |= self.to_keep_schema
-
-        if self.label_key is not None:
-            minimal_schema[self.label_key] = pxt.String
-
-        weighing_table = get_valid_table(
-            table=old_weighing_table
-            if old_weighing_table is not None
-            else self.table_path,
-            minimal_schema=minimal_schema,
-            primary_key="idx_vector",
-        )
-        weighing_table_cols = weighing_table.columns()
-        if self.vectorized_key not in weighing_table_cols:
-            sample = get_dataset_sample_dict(
-                weigh_from,
-                collate_fn=self.collate_fn,
-                expected=[self.vectorized_key],
-            )
-
-            vectorized_value = (
-                sample[self.vectorized_key].squeeze(0).detach().cpu().numpy()
-            )
-            weighing_table.add_column(
-                **{
-                    self.vectorized_key: pxt.Array[  # type: ignore[misc]
-                        tuple(vectorized_value.shape), pxt.Float
-                    ]
-                }
-            )
-
-        if self.weight_key not in weighing_table_cols:
-            weighing_table.add_column(if_exists="error", **{self.weight_key: pxt.Float})
-
-        self._add_rows_to_weighing_table_from_dataset(
-            weigh_from,
-            weighing_table,
-            include_vectorized=True,
-        )
-
-        return weighing_table
-
-    def _add_rows_to_weighing_table_from_dataset(
-        self,
-        weigh_from: Dataset,
-        weighing_table: Table,
-        include_vectorized: bool = False,
-    ) -> None:
-        """Add rows from the source dataset to the weighing table.
-
-        This private method iterates through the dataset in batches and populates the
-        weighing table with vectorized data and metadata, skipping already processed vectors.
-        The `max_batches` attribute limits the number of source batches processed on each call.
-        Missing vector indices are generated from item positions; missing sample indices
-        default to the vector indices.
-
-        Args:
-            weigh_from: The source PyTorch Dataset.
-            weighing_table: The weighing table to populate.
-            include_vectorized: Whether to include the vectorized data in the weighing table.
-
-        Raises:
-            ValueError: If a batch is missing `vectorized_key`, contains duplicate vector indices,
-                or contains vectors that are not finite floating one-dimensional tensors.
-        """
-        dataloader = DataLoader(
-            weigh_from,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            collate_fn=self.collate_fn,
-        )
-
-        # the vectors already present in the weighing table will be excluded
-        # from the batches to process to avoid duplicates and speed up processing
-        to_exclude_from_batch = {
-            int(row["idx_vector"])
-            for row in weighing_table.select(weighing_table.idx_vector).collect()
-        }
-
-        ready_to_insert: list[dict[str, Any]] = []
-
-        for batch_idx, batch in tqdm(
-            enumerate(dataloader),
-            desc="Initializing rows for the weighing table",
-            total=(
-                None if hasattr(weigh_from, "__len__") is False else len(dataloader)
-            ),
-        ):
-            # Stop if we've processed enough batches
-            if self.max_batches is not None and batch_idx >= self.max_batches:
-                break
-
-            if "idx_vector" not in batch:
-                starts = batch_idx * self.batch_size
-                batch["idx_vector"] = [
-                    starts + idx for idx in range(len(batch[self.vectorized_key]))
-                ]
-
-            if "idx" not in batch:
-                batch["idx"] = batch["idx_vector"]
-
-            # Remove the vectors already present in the weighing table to avoid duplicates and speed up processing
-            if to_exclude_from_batch:
-                batch = filter_batch_from_indices(
-                    batch,
-                    to_exclude_from_batch,
-                    index_key="idx_vector",
-                )
-
-                if len(batch) == 0:
-                    continue  # all samples already described
-
-            if self.weight_key not in batch:
-                batch[self.weight_key] = [
-                    None for _ in range(len(batch[self.vectorized_key]))
-                ]
-
-            # add newly added vectors to the exclusion set to avoid duplicates in the next batches
-            to_exclude_from_batch.update(
-                [
-                    int(idx.item() if isinstance(idx, torch.Tensor) else idx)
-                    for idx in batch["idx_vector"]
-                ]
-            )
-            to_insert_keys = ["idx", self.weight_key]
-            if self.to_keep_schema is not None:
-                to_insert_keys.extend(list(self.to_keep_schema.keys()))
-            if self.label_key is not None and self.label_key in batch:
-                to_insert_keys.append(self.label_key)
-            if include_vectorized:
-                to_insert_keys.append(self.vectorized_key)
-                batch[self.vectorized_key] = (
-                    batch[self.vectorized_key].detach().cpu().numpy()
-                )
-
-            batch_as_list = make_batch_ready_for_table(
-                batch,
-                to_insert_keys,
-                "idx_vector",
-            )
-
-            ready_to_insert.extend(batch_as_list)
-            if len(ready_to_insert) >= self.min_pxt_insert_size:
-                weighing_table.insert(ready_to_insert)
-                ready_to_insert = []
-
-        if ready_to_insert:
-            weighing_table.insert(ready_to_insert)
 
     def _distributed_weigh(self, weighing_table: Table, to_weigh: Table) -> None:
         """Reject distributed weighing, which is not implemented.
@@ -1218,11 +881,9 @@ class GoldDensityWeigher(GoldDoerWithTable):
             ValueError: If the reducer or weighing tool returns invalid results,
                 or the weighing tool rejects the population or sample ids.
         """
-        weight_col = get_expr_from_column_name(weighing_table, self.weight_key)
+        weight_col = get_expr_from_column_name(weighing_table, self.result_key)
 
-        vector_table = (
-            weighing_table if self.include_vectorized_in_table else weigh_from
-        )
+        vector_table = weighing_table if self.include_tensors_in_table else weigh_from
         vectorized_col = get_expr_from_column_name(vector_table, self.vectorized_key)
 
         vector_ids = weighing_table.select(weighing_table.idx_vector)
@@ -1288,7 +949,7 @@ class GoldDensityWeigher(GoldDoerWithTable):
             )
             weighing_table.batch_update(
                 [
-                    {"idx_vector": idx_vector, self.weight_key: float(score.item())}
+                    {"idx_vector": idx_vector, self.result_key: float(score.item())}
                     for idx_vector, score in zip(query_indices, scores)
                 ]
             )

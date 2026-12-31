@@ -7,6 +7,7 @@ or splitting multilabel samples into independent labels).
 
 import math
 from collections import defaultdict
+from dataclasses import dataclass
 from numbers import Real
 from typing import Any, Iterable, Literal, TypeVar
 
@@ -92,9 +93,21 @@ _INTEGER_DTYPES = (
 )
 
 
+@dataclass
+class ValidateBatchedTensorOptions:
+    """Options for validating a batched tensor."""
+
+    dim: int | None = None
+    batch_size: int | None = None
+    kind: Literal["integer", "floating"] = "floating"
+    allow_none: bool = False
+    require_nonnegative: bool = False
+    allow_zero: bool = True
+
+
 def validate_batched_tensor(
     tensor: torch.Tensor | None,
-    dim: int,
+    dim: int | None,
     batch_size: int | None,
     name: str,
     *,
@@ -111,7 +124,7 @@ def validate_batched_tensor(
 
     Args:
         tensor: Tensor to validate. Booleans are not accepted.
-        dim: Required number of dimensions, at least one.
+        dim: Required number of dimensions, or `None` to skip this check.
         batch_size: Required size of dimension 0, or `None` to skip this check.
         name: Argument name included in error messages.
         kind: Whether to require an integer or floating tensor.
@@ -142,7 +155,7 @@ def validate_batched_tensor(
     if (
         not isinstance(tensor, torch.Tensor)
         or tensor.ndim == 0
-        or tensor.ndim != dim
+        or (dim is not None and tensor.ndim != dim)
         or (
             not tensor.is_floating_point()
             if kind == "floating"
@@ -151,8 +164,9 @@ def validate_batched_tensor(
     ):
         shape = getattr(tensor, "shape", None)
         dtype = getattr(tensor, "dtype", type(tensor).__name__)
+        rank = f"{dim}D" if dim is not None else "batched"
         raise ValueError(
-            f"{name} must be a {dim}D {kind} tensor; "
+            f"{name} must be a {rank} {kind} tensor; "
             f"got shape {shape} and dtype {dtype}."
         )
 
@@ -553,16 +567,17 @@ def transform_batch_from_multiple_to_binarized_targets(
         batch: A dictionary representing a batch of data, where the target key contains a target with multiple
             values corresponding to the labels in target_to_label.
         target_key: The key in the batch dictionary that contains the target.
-        label_key: The key in the batch dictionary that containes the labels.
+        label_key: Output key for generated labels, or None to omit them.
+            It can be absent from the source batch.
         target_to_label: A mapping from unique target tuples to label values.
         merge_labels: Whether to merge the labels into a single label (default: False).
         exclude_labels: An optional set of labels to exclude from the transformation (default: None).
         exclude_full_zero: Whether to exclude the all-zero target from the transformation (default: False).
 
     Returns:
-        A new batch dictionary where the target key contains binarized targets for each label
-        and the label key contains the corresponding labels,
-        with other batch elements duplicated accordingly.
+        A new batch with one copy of the input batch per retained label.
+        Each copy contains its binarized target and, when requested, one
+        matching label for each sample.
 
     Raises:
         ValueError: If a unique target tuple is not found in `target_to_label`.
@@ -612,36 +627,27 @@ def transform_batch_from_multiple_to_binarized_targets(
             new_label: torch.stack(list(target_per_label.values()), dim=0).sum(dim=0)
         }
 
-    # duplicate the batch element for each label/target and
-    # insert the corresponding binarized target/label in the batch alongside them.
     new_batch: dict[str, torch.Tensor | list[Any]] = {}
     n_values = len(target_per_label)
-
     for batch_key, batch_value in batch.items():
-        if batch_key not in (target_key, label_key):
-            if isinstance(batch_value, torch.Tensor):
-                new_batch[batch_key] = torch.cat([batch_value] * n_values, dim=0)
-            else:
-                if not isinstance(batch_value, list):
-                    raise ValueError(
-                        f"Batch value for key {batch_key} must be a list or a torch.Tensor. Got {type(batch_value)}."
-                    )
-                new_batch[batch_key] = batch_value * n_values
+        if batch_key in (target_key, label_key):
+            continue
+        if isinstance(batch_value, torch.Tensor):
+            new_batch[batch_key] = torch.cat([batch_value] * n_values, dim=0)
+        elif isinstance(batch_value, list):
+            new_batch[batch_key] = batch_value * n_values
         else:
-            if batch_key == target_key:
-                new_batch[target_key] = torch.cat(
-                    [target for target in target_per_label.values()],
-                    dim=0,
-                )
-            elif label_key is not None and batch_key == label_key:
-                new_labels = []
-                for label, target in target_per_label.items():
-                    new_labels += [label] * len(target)
-                new_batch[label_key] = new_labels
+            raise ValueError(
+                f"Batch value for key {batch_key} must be a list or a torch.Tensor. Got {type(batch_value)}."
+            )
 
-    # add label if not already there
-    if label_key is not None and label_key not in new_batch:
-        new_batch[label_key] = list(target_per_label.keys())
+    new_batch[target_key] = torch.cat(list(target_per_label.values()), dim=0)
+    if label_key is not None:
+        new_batch[label_key] = [
+            label
+            for label, target in target_per_label.items()
+            for _ in range(len(target))
+        ]
 
     return new_batch
 
