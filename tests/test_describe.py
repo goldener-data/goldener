@@ -74,6 +74,7 @@ class TestGoldDescriptor:
         assert {row["idx"] for row in rows} == {0, 1}
         assert all(row["embeddings"].shape == (4, 8, 8) for row in rows)
         table.where(table.idx == 1).update({"embeddings": None})
+        assert table.where(table.idx == 1).collect()[0]["embeddings"] is None
         restored = descriptor.describe_in_table(source).collect()
         assert len(restored) == 2
         expected = {row["idx"]: row["embeddings"] for row in rows}

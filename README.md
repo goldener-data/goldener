@@ -78,7 +78,9 @@ They are stored and available whenever a new request is made.
 
 Supply a stable, nonnegative integer `idx` for every sample. Each precomputed vector must be a finite floating-point array of shape `(D,)`, giving batches of shape `(B, D)`. When you pass precomputed vectors, also supply a unique `idx_vector` for each vector. Vectors from the same sample share its `idx`. A custom collate function must preserve these IDs. When Goldener creates vectors, it assigns their `idx_vector` values. Use `result_key` to name a stage's output column. When a stage processes precomputed vectors from a table, set `include_tensors_in_table=True` to copy its input tensors into the result table. Dataset inputs always retain those tensors.
 
-When resuming computation, reuse the same inputs and settings. Goldener skips complete samples and fills missing results under their original IDs. A restriction that matches no samples leaves existing rows intact and gives an empty result on a fresh table.
+To resume a computation, reuse the same inputs, settings, and table path. Goldener skips complete samples and fills missing results under their original IDs.
+
+If `restrict_to` matches no rows during staging, `stage_source` preserves existing rows or returns an empty table on a first run. `GoldSelector.select_in_table` applies `restrict_to` after staging and raises `ValueError` if no samples match.
 
 ## Sampling among not annotated data
 
