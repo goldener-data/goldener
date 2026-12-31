@@ -270,7 +270,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
         return self._MINIMAL_SOURCE_GOLD_SCHEMA
 
     @property
-    def key_attributes(self) -> dict[str, str]:
+    def _key_attributes(self) -> dict[str, str]:
         """Return string attributes whose names contain `key`.
 
         `None` values are omitted. Non-string values are omitted.
@@ -301,7 +301,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
                 `_GOLD_INDEX_KEYS` merged with the keys of `_MINIMAL_SOURCE_GOLD_SCHEMA`.
         """
         identity_columns = self.identity_column_names
-        for name, value in self.key_attributes.items():
+        for name, value in self._key_attributes.items():
             if value in identity_columns:
                 raise ValueError(
                     f"{name}='{value}' collides with the identity column '{value}'."
@@ -325,7 +325,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
                 identity name.
         """
         self._validate_key_attributes()
-        key_attributes = self.key_attributes
+        key_attributes = self._key_attributes
         identity_columns = self.identity_column_names
 
         attributes_by_value: dict[str, list[str]] = defaultdict(list)

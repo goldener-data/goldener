@@ -56,22 +56,34 @@ def test_prediction_requires_fit_and_matching_features():
         tool.predict(torch.ones(1, 3))
 
 
-def test_prediction_resume_ids_and_retrieval(pxt_unit_test_dir):
+@pytest.mark.parametrize(
+    "as_table,include",
+    [(False, False), (True, False), (True, True)],
+    ids=["dataset", "reference", "copy"],
+)
+def test_prediction_resume_ids_and_retrieval(pxt_unit_test_dir, as_table, include):
     vectors = torch.eye(2)
-    source = [
-        {"idx": idx, "idx_vector": vid, "vectorized": vectors[label]}
+    features = vectors.numpy() if as_table else vectors
+    rows = [
+        {"idx": idx, "idx_vector": vid, "vectorized": features[label]}
         for idx, vid, label in [(10, 3, 0), (10, 8, 1), (20, 9, 1)]
     ]
+    source = pxt.create_table("unit_test.source", source=rows) if as_table else rows
     tool = GoldKnnLabelPredictionTool(k=1)
     tool.fit(vectors, vectors)
     predictor = GoldLabelPredictor(
-        "unit_test.prediction", tool, max_batches=1, batch_size=2
+        "unit_test.prediction",
+        tool,
+        include_tensors_in_table=include,
+        max_batches=1,
+        batch_size=2,
     )
     partial = predictor.predict_in_table(source)
     assert set(predictor.get_label_predictions(partial)) == {3, 8}
     predictor.max_batches = None
     tool.predict = Mock(wraps=tool.predict)
     completed = predictor.predict_in_table(source)
+    assert ("vectorized" in completed.columns()) == (not as_table or include)
     tool.predict.assert_called_once()
     torch.testing.assert_close(tool.predict.call_args.args[0], vectors[1:])
     predictions = predictor.get_label_predictions(completed)

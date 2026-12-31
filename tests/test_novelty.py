@@ -142,16 +142,20 @@ class TestGoldNoveltyScorer:
                 )
             ],
         )
-        tool = CountingNearestScorer()
-        tool.fit(torch.tensor([[1.0, 0.0]]))
-        scorer = GoldNoveltyScorer(
-            "unit_test.scores",
-            tool,
-            vectorized_key="features",
-            result_key="distance",
-            include_tensors_in_table=True,
-            chunk=1,
-        )
+
+        def make_scorer():
+            tool = CountingNearestScorer()
+            tool.fit(torch.tensor([[1.0, 0.0]]))
+            return tool, GoldNoveltyScorer(
+                "unit_test.scores",
+                tool,
+                vectorized_key="features",
+                result_key="distance",
+                include_tensors_in_table=True,
+                chunk=1,
+            )
+
+        tool, scorer = make_scorer()
         score = tool.score
 
         def interrupt(vectors):
@@ -165,12 +169,14 @@ class TestGoldNoveltyScorer:
                 scorer.score_in_table(source)
         partial = pxt.get_table(scorer.table_path)
         assert len(scorer.get_novelty_scores_per_idx(partial, "distance")) == 1
-        table = scorer.score_in_table(source)
-        assert scorer.get_novelty_scores_per_idx(table, "distance") == pytest.approx(
+        resumed_tool, resumed = make_scorer()
+        table = resumed.score_in_table(source)
+        assert resumed.get_novelty_scores_per_idx(table, "distance") == pytest.approx(
             {100: 0.0, 105: 1.0, 111: 2.0}
         )
-        scorer.score_in_table(source)
-        assert tool.calls == 3
+        assert resumed_tool.calls == 2
+        resumed.score_in_table(source)
+        assert resumed_tool.calls == 2
 
     def test_external_tool_state_is_preserved_when_scoring_query_chunks(self):
         reducer = OffsetReducer()
