@@ -1,5 +1,10 @@
 """Coordinate dataset operations and restartable PixelTable storage.
 
+Goldener calls each intermediary table a **gold table**. It stores completed
+results locally in PixelTable so you can restart an interrupted computation.
+Rerun the operation with the same inputs, settings, and table path to reuse
+the results in the gold table and finish the remaining work.
+
 - `GoldDoer` holds lifecycle options shared by composed and persisted operations.
 - `GoldDoerWithTable` validates source batches, tracks identities and persists results.
 - `GoldDoerFromSamples` handles model inputs and labels derived during vectorization.
@@ -47,9 +52,6 @@ if TYPE_CHECKING:
     from goldener.vectorize import GoldTensorVectorizationTool
 
 logger = getLogger(__name__)
-
-# Source ID -> stored primary ID -> columns to fill.
-_Repairs = dict[int, dict[int, set[str]]]
 
 
 class GoldDoer(ABC):
@@ -448,8 +450,11 @@ class GoldDoerWithTable(GoldDoer, ABC):
 
     def _define_state_to_resume_from(
         self, gold_table: Table, restrict_to: set[int] | None, restriction_idx_key: str
-    ) -> tuple[set[int], _Repairs, set[str], int]:
+    ) -> tuple[set[int], dict[int, dict[int, set[str]]], set[str], int]:
         """Find completed IDs, missing cells, missing columns and the next free ID.
+
+        The repair map groups missing column names by source ID and then by
+        the primary ID of each stored row.
 
         A null result needs repair only if the stage computes that result while
         reading the source. Downstream operations populate their own pending rows.
@@ -490,7 +495,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
         if expanded and completed:
             next_id = get_max_value_in_column(gold_table, primary_col) + 1
 
-        repairs: _Repairs = {}
+        repairs: dict[int, dict[int, set[str]]] = {}
         if not completed or (restrict_to is not None and not restrict_to):
             return completed, repairs, missing, next_id
 
@@ -540,7 +545,10 @@ class GoldDoerWithTable(GoldDoer, ABC):
         )
 
     def _table_source_as_dataset(
-        self, source: Table, completed: set[int], repairs: _Repairs
+        self,
+        source: Table,
+        completed: set[int],
+        repairs: dict[int, dict[int, set[str]]],
     ) -> Dataset | None:
         """Filter completed IDs after applying the original input prefix limit."""
         query = self._source_query(source)
@@ -570,7 +578,10 @@ class GoldDoerWithTable(GoldDoer, ABC):
         return GoldPxtTorchDataset(query.where(source_id.isin(still_to_complete)))
 
     def _prepare_rows(
-        self, batch: dict[str, Any], table: Table, repairs: _Repairs
+        self,
+        batch: dict[str, Any],
+        table: Table,
+        repairs: dict[int, dict[int, set[str]]],
     ) -> list[dict[str, Any]]:
         """Fill only absent cells in existing rows and return the new rows."""
 
@@ -658,7 +669,7 @@ class GoldDoerWithTable(GoldDoer, ABC):
 
         # The table exists, but it may be missing some columns or rows.
         completed: set[int] = set()  # IDs of rows completely in the table
-        repairs: _Repairs = {}
+        repairs: dict[int, dict[int, set[str]]] = {}
         missing_columns: set[str] = set()  # Columns missing from the table
         next_id = 0  # Next free ID for new rows in the table
         if gold_table is not None:
