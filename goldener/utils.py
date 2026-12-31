@@ -102,6 +102,7 @@ def validate_batched_tensor(
     allow_none: bool = False,
     require_nonnegative: bool = False,
     allow_zero: bool = True,
+    channel_size: int | None = None,
 ) -> torch.Tensor | None:
     """Validate a tensor with a fixed rank and optional leading size.
 
@@ -119,6 +120,9 @@ def validate_batched_tensor(
             `False`.
         allow_zero: Whether zero is valid. Defaults to `True`. Set to `False`
             with `require_nonnegative=True` to require positive values.
+        channel_size: Required size of dimension 1, or `None` to skip this
+            check. It must be a positive integer and can only be used with
+            tensors of at least two dimensions.
 
     Returns:
         The validated tensor, or `None` if allowed and supplied.
@@ -160,6 +164,17 @@ def validate_batched_tensor(
             f"{name} must contain one entry per row; "
             f"got {tensor.shape[0]} entries for {batch_size} rows."
         )
+
+    if channel_size is not None:
+        if tensor.ndim < 2:
+            raise ValueError(
+                f"{name} must have a channel dimension to check; "
+                f"got a {tensor.ndim}D tensor."
+            )
+        if tensor.shape[1] != channel_size:
+            raise ValueError(
+                f"{name} must have {channel_size} channel(s); got {tensor.shape[1]}."
+            )
 
     if kind == "floating" and not torch.isfinite(tensor).all():
         raise ValueError(f"{name} must contain only finite values.")
