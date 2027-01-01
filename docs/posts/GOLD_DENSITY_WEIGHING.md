@@ -130,7 +130,7 @@ raw_vector_scores = GoldDensityWeigher.get_weights_per_idx(
 )
 ```
 
-Filtering with `label_key` and `label_value` recalculates the normalization maximum from the filtered scores. Weights fetched separately for different labels can therefore have different scales. Set `max_raw_score` to cap high scores after sample aggregation and before normalization.
+Filtering with `label_key` and `label_value` recalculates the normalization maximum from the filtered scores. If you pass `label_key` without `label_value`, `get_weights_per_idx` returns all samples and divides each label's scores by that label's own maximum. A sample whose vectors have several labels gets the maximum of its per-label scores. Weights from different labels are therefore not on a shared scale. Set `max_raw_score` to cap high scores after sample aggregation and before normalization.
 
 ## Balance memory use and neighborhood scope
 
