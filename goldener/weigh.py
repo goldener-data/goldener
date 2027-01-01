@@ -1408,7 +1408,9 @@ class GoldDensityWeigher(GoldDoerWithTable):
                 "idx_vector" returns individual vector scores. Defaults to "idx".
             label_key: Optional label column to filter or to group by. When
                 provided without `label_value`, scores are normalized separately
-                for each label and the returned mapping contains all labels.
+                for each label and the returned mapping contains all labels. A
+                sample whose vectors have several labels gets the maximum of its
+                per-label scores.
             label_value: Label to select when `label_key` is provided. If None,
                 all labels in `label_key` are returned with per-label
                 normalization.
@@ -1466,11 +1468,6 @@ class GoldDensityWeigher(GoldDoerWithTable):
             else:
                 label_values = [label_value]
 
-        if not label_values:
-            raise RuntimeError(
-                "No scores found for the specified index key and label filter."
-            )
-
         scores: dict[int, float] = {}
         for selected_label in label_values:
             pool: Table | Query = table
@@ -1512,6 +1509,8 @@ class GoldDensityWeigher(GoldDoerWithTable):
                         idx: score / max_score for idx, score in group_scores.items()
                     }
 
-            scores.update(group_scores)
+            # A sample whose vectors carry several labels appears in several groups.
+            for idx, score in group_scores.items():
+                scores[idx] = max(score, scores.get(idx, score))
 
         return scores

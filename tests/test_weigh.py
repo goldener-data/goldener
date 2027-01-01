@@ -891,6 +891,28 @@ class TestGoldDensityWeigher:
             )
         assert per_label == pytest.approx(merged)
 
+    def test_getter_uses_max_score_for_samples_with_several_labels(self):
+        table = pxt.create_table(
+            "unit_test.multi_label_scores",
+            source=[
+                # sample 0 is in both labels; its score is the max in label b
+                {"idx": 0, "idx_vector": 0, "label": "a", "weight": 1.0},
+                {"idx": 0, "idx_vector": 1, "label": "b", "weight": 30.0},
+                {"idx": 1, "idx_vector": 2, "label": "a", "weight": 4.0},
+                {"idx": 2, "idx_vector": 3, "label": "b", "weight": 40.0},
+                # sample 3 is in both labels; its score is the max in label a
+                {"idx": 3, "idx_vector": 4, "label": "a", "weight": 2.0},
+                {"idx": 3, "idx_vector": 5, "label": "b", "weight": 10.0},
+            ],
+        )
+
+        assert GoldDensityWeigher.get_weights_per_idx(
+            table, label_key="label"
+        ) == pytest.approx({0: 0.75, 1: 1.0, 2: 1.0, 3: 0.5})
+        assert GoldDensityWeigher.get_weights_per_idx(
+            table, label_key="label", normalize=False
+        ) == {0: 30.0, 1: 4.0, 2: 40.0, 3: 10.0}
+
     @pytest.mark.parametrize("random_state", [None, 42], ids=["unseeded", "seeded"])
     @pytest.mark.parametrize("partial_chunk", [False, True], ids=["whole", "partial"])
     def test_interrupted_chunk_resume_skips_committed_tool_calls(
