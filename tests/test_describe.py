@@ -952,6 +952,12 @@ class TestGoldDescriptor:
 
 
 class TestEstimateComputationTime:
+    @pytest.fixture(autouse=True)
+    def restore_global_rng(self):
+        state = torch.get_rng_state()
+        yield
+        torch.set_rng_state(state)
+
     def setup_method(self):
         pxt.drop_dir("unit_test", force=True)
         pxt.create_dir("unit_test", if_exists="ignore")
