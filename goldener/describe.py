@@ -731,7 +731,8 @@ class GoldDescriptor(GoldDoerWithTable):
         are not counted, as `_sequential_describe` skips them when resuming. The estimate is
         extrapolated from the first batches only, so later batches can make the real
         description slower than estimated; and with `restrict_to` the real description can be
-        faster.
+        faster. The global PyTorch RNG state is restored afterwards, so the timed batches do
+        not change later random choices.
 
         Args:
             dataset: The Dataset or PixelTable Table to estimate the description time
@@ -757,11 +758,17 @@ class GoldDescriptor(GoldDoerWithTable):
         batch_idx = 0
         already_described: set[int] = set()
         batches_measured = 0
+        rng_state = torch.get_rng_state()
 
         start = time.perf_counter()
-        for batch in islice(dataloader, self.estimation_time_batch_count):
-            self._compute_batch(batch, batch_idx, start_idx, False, already_described)
-            batches_measured += 1
+        try:
+            for batch in islice(dataloader, self.estimation_time_batch_count):
+                self._compute_batch(
+                    batch, batch_idx, start_idx, False, already_described
+                )
+                batches_measured += 1
+        finally:
+            torch.set_rng_state(rng_state)
         elapsed = time.perf_counter() - start
 
         if batches_measured == 0:
