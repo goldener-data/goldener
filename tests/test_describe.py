@@ -12,7 +12,11 @@ from pixeltable import Error
 from goldener.describe import GoldDescriptor
 from goldener.embed import GoldTorchEmbeddingToolConfig, GoldTorchEmbeddingTool
 from goldener.torch_utils import collate_keeping_sequences_as_sequences
-from goldener.vectorize import GoldTensorVectorizationTool
+from goldener.vectorize import (
+    Filter2DWithCount,
+    FilterLocation,
+    GoldTensorVectorizationTool,
+)
 
 
 class DummyModel(torch.nn.Module):
@@ -1091,3 +1095,64 @@ class TestEstimateComputationTime:
 
         assert estimate is not None
         assert estimate > 0
+
+    def test_estimate_preserves_global_rng_state(self, embedder):
+        def make_vectorizer() -> GoldTensorVectorizationTool:
+            return GoldTensorVectorizationTool(
+                random=Filter2DWithCount(
+                    filter_count=2,
+                    filter_location=FilterLocation.RANDOM,
+                    keep=True,
+                )
+            )
+
+        embeddings = torch.arange(2 * 4 * 8 * 8, dtype=torch.float32).reshape(
+            2, 4, 8, 8
+        )
+        torch.manual_seed(7)
+        expected = make_vectorizer().vectorize(embeddings).vectors
+
+        vectorizer = make_vectorizer()
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_global_rng",
+            embedder=embedder,
+            vectorizer=vectorizer,
+            batch_size=2,
+            estimation_time_batch_count=2,
+        )
+
+        torch.manual_seed(7)
+        state_before = torch.get_rng_state()
+        estimate = desc.estimate_computation_time(DummyDataset(dataset_len=6))
+
+        assert estimate is not None
+        assert torch.equal(torch.get_rng_state(), state_before)
+        assert torch.equal(vectorizer.vectorize(embeddings).vectors, expected)
+
+    def test_estimate_restores_global_rng_state_when_iteration_fails(self, embedder):
+        class FailingDataset(DummyDataset):
+            def __getitem__(self, idx):
+                if idx >= 2:
+                    raise RuntimeError("boom")
+                return super().__getitem__(idx)
+
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_global_rng_fail",
+            embedder=embedder,
+            vectorizer=GoldTensorVectorizationTool(
+                random=Filter2DWithCount(
+                    filter_count=2,
+                    filter_location=FilterLocation.RANDOM,
+                    keep=True,
+                )
+            ),
+            batch_size=2,
+            estimation_time_batch_count=2,
+        )
+
+        torch.manual_seed(7)
+        state_before = torch.get_rng_state()
+        with pytest.raises(RuntimeError, match="boom"):
+            desc.estimate_computation_time(FailingDataset(dataset_len=6))
+
+        assert torch.equal(torch.get_rng_state(), state_before)
