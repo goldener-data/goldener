@@ -1103,7 +1103,9 @@ class GoldVectorizer(GoldDoerWithTable):
         are not counted, as `_sequential_vectorize` skips them when resuming.
 
         When the vectorizer includes a random filter, its generator state is restored
-        afterwards so the timed batches do not change later vector selection.
+        afterwards so the timed batches do not change later vector selection. The global
+        PyTorch RNG state is restored as well, so a filter without a generator also keeps
+        its later selection unchanged.
 
         Args:
             dataset: The Dataset to estimate the vectorization time for.
@@ -1118,6 +1120,7 @@ class GoldVectorizer(GoldDoerWithTable):
         generator_state = (
             random_filter.generator_state if random_filter is not None else None
         )
+        rng_state = torch.get_rng_state()
         try:
             dataloader = DataLoader(
                 dataset,
@@ -1162,6 +1165,7 @@ class GoldVectorizer(GoldDoerWithTable):
             )
             return None
         finally:
+            torch.set_rng_state(rng_state)
             if random_filter is not None and generator_state is not None:
                 random_filter.update_generator_state(generator_state)
 
