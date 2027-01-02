@@ -1439,3 +1439,60 @@ class TestEstimateComputationTime:
 
         assert state_before is not None
         assert torch.equal(random_filter.generator_state, state_before)
+
+    def test_estimate_preserves_global_rng_state(self):
+        def make_tool() -> GoldTensorVectorizationTool:
+            return GoldTensorVectorizationTool(
+                random=Filter2DWithCount(
+                    filter_count=2,
+                    filter_location=FilterLocation.RANDOM,
+                    keep=True,
+                )
+            )
+
+        x = torch.arange(48, dtype=torch.float32).reshape(2, 3, 8)
+        torch.manual_seed(7)
+        expected = make_tool().vectorize(x).vectors
+
+        tool = make_tool()
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_estimate_global_rng",
+            vectorizer=tool,
+            batch_size=2,
+            estimation_time_batch_count=2,
+        )
+
+        torch.manual_seed(7)
+        state_before = torch.get_rng_state()
+        estimate = gv.estimate_computation_time(DummyDataset(dataset_len=6))
+
+        assert estimate is not None
+        assert torch.equal(torch.get_rng_state(), state_before)
+        assert torch.equal(tool.vectorize(x).vectors, expected)
+
+    def test_estimate_restores_global_rng_state_when_iteration_fails(self):
+        class FailingDataset(DummyDataset):
+            def __getitem__(self, idx: int) -> dict[str, torch.Tensor | int | str]:
+                if idx >= 2:
+                    raise RuntimeError("boom")
+                return super().__getitem__(idx)
+
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_estimate_global_rng_fail",
+            vectorizer=GoldTensorVectorizationTool(
+                random=Filter2DWithCount(
+                    filter_count=2,
+                    filter_location=FilterLocation.RANDOM,
+                    keep=True,
+                )
+            ),
+            batch_size=2,
+            estimation_time_batch_count=2,
+        )
+
+        torch.manual_seed(7)
+        state_before = torch.get_rng_state()
+        with pytest.raises(RuntimeError, match="boom"):
+            gv.estimate_computation_time(FailingDataset(dataset_len=6))
+
+        assert torch.equal(torch.get_rng_state(), state_before)
